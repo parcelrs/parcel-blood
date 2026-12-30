@@ -1,0 +1,133 @@
+/// Files open in the editor: read, drawn, saved and noticed when something else changes them.
+namespace parcel
+
+/// Draws the file into its pane.
+priv fn draw_edit(mut m: Model, i: u64, follow: bool, now: u64) {
+    let .Some(e) = std.mem.take(mut m.tabs[i].edit) else { return }
+    let codes: str = e.draw(follow)
+    m.tabs[i].edit = .Some(move e)
+    let none: Vec<ui.terminal.PaneAction> = []
+    m.tabs[i].pane.feed(std.bytes.of_str(codes).view_of(), now, mut none)
+    m.dirty = true
+}
+
+priv fn size_edit(mut m: Model, i: u64, rows: u64, cols: u64, now: u64) {
+    let .Some(e) = std.mem.take(mut m.tabs[i].edit) else { return }
+    e.rows = rows
+    e.cols = cols
+    m.tabs[i].edit = .Some(move e)
+    draw_edit(mut m, i, true, now)
+}
+
+/// What the pane would send to a program goes to the editor.
+priv fn edit_input(mut m: Model, i: u64, bytes: [u8], now: u64) {
+    let .Some(e) = std.mem.take(mut m.tabs[i].edit) else { return }
+    let (top, row, col) = (e.top, e.row, e.col)
+    let drawn: bool = e.input(bytes)
+    let text: str = std.text.from_utf8_lossy(bytes)
+    if text.starts_with("\x1b[<0;") && text.ends_with("M") {
+        let again: bool = text == m.tabs[i].press && now.saturating_sub(m.tabs[i].press_ns) < 400_000_000
+        m.tabs[i].presses = if again { m.tabs[i].presses + 1 } else { 1 }
+        m.tabs[i].press = text
+        m.tabs[i].press_ns = now
+        if m.tabs[i].presses == 2 { e.widen(false) } else if m.tabs[i].presses >= 3 { e.widen(true) }
+    }
+    // Scrolled with the wheel, the view leaves the caret where it is.
+    let follow: bool = !(e.top != top && e.row == row && e.col == col)
+    m.tabs[i].edit = .Some(move e)
+    if drawn { draw_edit(mut m, i, follow, now) }
+}
+
+/// What a path leads to, through links.
+priv fn led_to(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(path)).ok() ?? path }
+
+priv fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(led_to(path))).ok() { .Some(st) => st.modified.ns, .None => 0 }
+}
+
+/// Writes the file in tab `i`. When something else changed it since, it asks once more. True when it was written.
+priv fn save_edit(mut m: Model, i: u64, now: u64) -> bool needs { std.sys.Fs } {
+    let .Some(e) = std.mem.take(mut m.tabs[i].edit) else { return false }
+    let there: i64 = stamp_of(e.path)
+    let done: bool = false
+    if there != 0 && there != e.stamp && !e.clash {
+        e.clash = true
+        e.note = "Something else changed this file too. ⌘S again puts yours in its place"
+    } else {
+        let text: str = e.text()
+        let data: Vec<u8> = []
+        data.push_str(text)
+        match try std.sys.Fs.write(e.path, data) {
+            .Ok(_) => { e.was_saved(stamp_of(e.path)); done = true }
+            .Err(err) => e.note = "Couldn't save: $err"
+        }
+    }
+    m.tabs[i].edit = .Some(move e)
+    draw_edit(mut m, i, false, now)
+    done
+}
+
+/// The file in front changed on disk (an agent wrote it): it is read again, unless there are unsaved changes.
+priv fn look_at_edit(mut m: Model, mut side: Side, now: u64) needs { std.sys.Fs } {
+    if now.saturating_sub(side.edit_ns) < 900_000_000 { return }
+    side.edit_ns = now
+    let .Some(i) = m.active() else { return }
+    let path: str = match m.tabs[i].edit { .Some(e) => e.path.clone(), .None => return }
+    let there: i64 = stamp_of(path)
+    let .Some(e) = std.mem.take(mut m.tabs[i].edit) else { return }
+    let draws: bool = there != 0 && there != e.stamp && !e.clash
+    if draws {
+        if e.changed() { e.note = "Something else changed this file too" ; draws = false }
+        else if (try std.sys.Fs.read_text(path)).ok() is .Some(text) { e.reload(text, there) }
+    }
+    m.tabs[i].edit = .Some(move e)
+    if draws { draw_edit(mut m, i, false, now); if m.tabs[i].rich { lay_page(mut m, i) } }
+}
+
+/// Opens a file to read and change it, or goes to its tab. What isn't text opens in its own app.
+priv fn edit_tab(mut m: Model, sh: ui.Window, fonts: Fonts, mut next: u64, path: str, line: u64, now: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    m.grid = false
+    m.goals = false; m.disk.open = false
+    for i in 0..m.tabs.len() {
+        let same: bool = m.tabs[i].later == path || m.tabs[i].sight == path || match m.tabs[i].edit { .Some(e) => e.path == path, .None => false }
+        if !same || m.tabs[i].path != m.path { continue }
+        m.front.insert(m.path.clone(), m.tabs[i].id)
+        if line > 0 {
+            if std.mem.take(mut m.tabs[i].edit) is .Some(e) {
+                e.row = std.num.min(line - 1, e.lines.len() - 1)
+                e.col = 0
+                e.from_row = e.row
+                e.from_col = 0
+                m.tabs[i].edit = .Some(move e)
+            }
+            draw_edit(mut m, i, true, now)
+        }
+        return
+    }
+    m.front.insert(m.path.clone(), next)
+    m.tabs.push(Tab { id: next, path: m.path.clone(), title: base_name(path), agent: .Viewer, later: path.clone(), pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+    next += 1
+    let i: u64 = m.tabs.len() - 1
+    fill_file(mut m, sh, fonts, i, line, now)
+}
+
+/// Reads the file tab `i` was opened for: into the editor, or its preview when it isn't text.
+priv fn fill_file(mut m: Model, sh: ui.Window, fonts: Fonts, i: u64, line: u64, now: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let path: str = std.mem.replace(mut m.tabs[i].later, "")
+    let st = (try std.sys.Fs.stat(led_to(path))).ok()
+    let small: bool = match st { .Some(s) => s.kind is .File && s.len <= 8_388_608, .None => false }
+    let text: Option<str> = if small && family_of(path) == .Text { (try std.sys.Fs.read_text(path)).ok() } else { .None }
+    let plain: bool = match text { .Some(t) => !t.contains("\x00"), .None => false }
+    if !plain { m.tabs[i].sight = path; m.tabs[i].rich = false; return }
+    let e = Editor.open(path, text ?? "", line.saturating_sub(1))
+    e.dark = m.dark
+    e.stamp = stamp_of(path)
+    m.tabs[i].edit = .Some(move e)
+    // Markdown opens as the page it makes, unless a line of it was asked for.
+    if line == 0 && rich_kind(path) == 1 && !(text ?? "").trim().is_empty() { m.tabs[i].rich = true }
+    if m.tabs[i].rich { lay_page(mut m, i) }
+    m.tabs[i].pane = new_pane(m, sh, fonts, i)
+    let (w, h) = m.pane_size(i)
+    let size: vt.GridSize = cells_of(m, fonts, i).grid_for(w, h)
+    size_edit(mut m, i, size.rows, size.cols, now)
+}

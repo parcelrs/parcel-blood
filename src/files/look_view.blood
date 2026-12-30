@@ -1,0 +1,132 @@
+/// The tab of a file that is only looked at, the card beside a row of Files or Changes, and a page read as it will look.
+namespace parcel
+
+pub const CARD_W: f32 = 300.0
+priv const CARD_H: f32 = 320.0
+/// How long the pointer rests on a row before its card opens.
+pub const CARD_NS: u64 = 350_000_000
+/// More of a page than this is left to its source.
+priv const PAGE_BLOCKS: u64 = 1200
+
+/// The hint of a row that has a card: the file, or the file as a commit has it. The first letter keeps it from being words.
+pub fn card_of(path: str) -> str { "\x01$path" }
+pub fn card_at(root: str, hash: str, path: str) -> str { "\x01$path\x1f$root\x1f$hash" }
+pub fn card_gone(path: str, note: str) -> str { "\x01$path\x1f\x1f\x1f$note" }
+/// A hint opens after a moment, a card a little sooner.
+pub fn Tip.wait(t: Tip) -> u64 { if t.label.starts_with("\x01") { CARD_NS } else { TIP_NS } }
+
+/// The picture's name among those loaded.
+pub fn sight_key(key: str) -> str { "sight:$key" }
+
+priv fn size_note(s: Option<u64>) -> str { match s { .Some(n) => " · ${size_text(n)}", .None => "" } }
+
+priv fn draw_sight_card(m: Model, p: Palette, t: Tip, mut v: ui.View<Msg>) {
+    let part: Vec<str> = t.label[1u64..t.label.len()].clone().split("\x1f")
+    let name: str = base_name(part[0])
+    let w: f32 = std.num.clamp(m.win_w - 16.0, 160.0, CARD_W)
+    let x: f32 = std.num.max(t.rect.x - 12.0 - w, 8.0)
+    let y: f32 = std.num.max(std.num.min(t.rect.y, m.win_h - CARD_H - 8.0), TITLE_H + 8.0)
+    let gone: str = if part.len() > 3 { part[3].clone() } else { "" }
+    let size: str = match m.sights.get_view(t.label) { .Some(k) => size_note(k.size), .None => "" }
+    let inner: f32 = w - 26.0
+    v.col("sight-at", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, blocks_input: false, radius: 10.0, bg: .Some(p.peek), border_w: 1.0, border: .Some(peek_border(p)), clip_children: true, fade_enter: true, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if p.dark { 0.35 } else { 0.14 } })
+        v.col("sight", ui.Box { w: fixed(w), max_h: CARD_H, gap: 8.0, pad: ui.Insets.xy(13.0, 11.0), style: st }) { mut v =>
+            v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                picture(m, mut v, "i", "lu:${file_symbol(name, false, false)}", 14.0)
+                v.text_box("t", name, .Fill, .Hug, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+            }
+            v.text_box("k", "${kind_words(name)}$size", fixed(inner), .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+            if !gone.is_empty() { v.text_box("g", gone, fixed(inner), .Hug, prose(mut v, p.muted, 11.5, ui.FACE_REGULAR, 16.0)); return }
+            let .Some(k) = m.sights.get_view(t.label) else { sight_wait(m, p, "Loading…", 64.0, mut v); return }
+            match k.is {
+                .Wait => sight_wait(m, p, "Loading…", 64.0, mut v)
+                .Picture => {
+                    let (pw, ph) = fit(k.w, k.h, inner, 200.0)
+                    v.row("p", ui.Box { w: fixed(inner), h: fixed(200.0), align: .Center, justify: .Center }) { mut v => if m.images.lookup(sight_key(t.label)) is .Some(id) { v.image("x", ui.Size { w: pw, h: ph }, id) } }
+                }
+                .Words => v.col("w", ui.Box { w: fixed(inner), gap: 0.0 }) { mut v =>
+                    for i in 0..k.lines.len() { v.row_ix(i, ui.Box { w: fixed(inner), h: fixed(15.0), align: .Center }) { mut v => v.text_box("t", k.lines[i], fixed(inner), .Hug, ink(mut v, p.muted, 10.5, ui.FACE_MONO)) } }
+                }
+                .Note => v.text_box("o", k.note, fixed(inner), .Hug, prose(mut v, p.muted, 11.5, ui.FACE_REGULAR, 16.5))
+                .Empty => v.text_box("e", "Empty file", fixed(inner), .Hug, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+priv fn sight_wait(m: Model, p: Palette, words: str, h: f32, mut v: ui.View<Msg>) {
+    v.row("wait", ui.Box { h: fixed(h), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        ui.kit.spinner(mut v, "s", if h > 50.0 { 12.0 } else { 18.0 }, p.muted)
+        v.text("t", words, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+/// The whole tab: a bar with what it is and the ways out of here, and the file under it.
+priv fn draw_sight(m: Model, p: Palette, t: Tab, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let name: str = base_name(t.sight)
+    let key: str = "tab${card_of(t.sight)}"
+    let size: str = match m.sights.get_view(key) { .Some(k) => size_note(k.size), .None => "" }
+    v.col("sight", ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
+        v.row("bar", ui.Box { w: fixed(w), h: fixed(FILE_BAR), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            lucide(m, mut v, "i", file_symbol(name, false, false), 15.0, 15.0, "i")
+            v.text("n", name, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+            v.text_box("k", "${kind_words(name)}$size", .Fill, .Hug, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR))
+            bar_word(mut v, p, "open", "Open in default app", .OpenOutside(t.sight.clone()))
+            if t.far_id.is_empty() { bar_word(mut v, p, "show", "Reveal in Finder", .ShowInFinder(t.sight.clone())) }
+        }
+        v.rect("line", ui.Box { w: fixed(w), h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+        let room: f32 = h - FILE_BAR - 1.0
+        let ground = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(p.card_hover, 0.5)), clip_children: true })
+        let k: Sight = match m.sights.get_view(key) { .Some(s) => Sight { is: s.is, w: s.w, h: s.h, lines: s.lines.clone(), note: s.note.clone(), size: s.size, stamp: s.stamp }, .None => Sight {} }
+        if k.is == .Words {
+            v.scroll("words", ui.Box { w: fixed(w), h: fixed(room), gap: 1.0, pad: ui.Insets.all(12.0), style: ground }) { mut v =>
+                for i in 0..k.lines.len() { v.row_ix(i, ui.Box { w: fixed(w - 24.0), h: fixed(17.0), align: .Center }) { mut v => v.text_box("t", k.lines[i], fixed(w - 24.0), .Hug, ink(mut v, p.text, 12.0, ui.FACE_MONO)) } }
+                if k.lines.len() >= LOOK_LINES { v.text("more", "First ${k.lines.len()} lines", ink(mut v, p.faint, 11.5, ui.FACE_REGULAR)) }
+            }
+            return
+        }
+        v.col("in", ui.Box { w: fixed(w), h: fixed(room), gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.all(24.0), style: ground }) { mut v =>
+            match k.is {
+                .Picture => {
+                    let (pw, ph) = fit(k.w, k.h, std.num.max(w - 48.0, 1.0), std.num.max(room - 48.0, 1.0))
+                    if m.images.lookup(sight_key(key)) is .Some(id) { v.image("x", ui.Size { w: pw, h: ph }, id) }
+                }
+                .Wait => sight_wait(m, p, "Preparing preview…", 40.0, mut v)
+                _ => {
+                    lucide(m, mut v, "i", file_symbol(name, false, false), 48.0, 48.0, "f")
+                    v.text("n", name, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                    v.text("k", if k.is == .Empty { "${kind_words(name)} · empty" } else { "${kind_words(name)}$size" }, ink(mut v, p.muted, 11.5, ui.FACE_REGULAR))
+                    if !k.note.is_empty() { v.text("o", k.note, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR)) }
+                }
+            }
+        }
+    }
+}
+
+/// Words in a bar that do something.
+priv fn bar_word(mut v: ui.View<Msg>, p: Palette, key: str, label: str, msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        v.text("t", label, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+    }
+}
+
+/// A Markdown or HTML file as the page it makes.
+priv fn draw_page(m: Model, p: Palette, t: Tab, w: f32, h: f32, mut v: ui.View<Msg>) {
+    v.scroll("rich", ui.Box { w: fixed(w), h: fixed(h), pad: ui.Insets { left: 32.0, right: 32.0, top: 24.0, bottom: 24.0 }, gap: 12.0 }) { mut v =>
+        let wide: f32 = std.num.max(std.num.min(w - 64.0, 796.0), 80.0)
+        draw_blocks(m, p, t.leaf, wide, mut v)
+        if t.leaf.is_empty() { v.text("none", "Nothing to show. The source has it all.", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) }
+        else if t.leaf.len() >= PAGE_BLOCKS { v.text("more", "A long file: the rest is in Source.", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) }
+    }
+}
+
+/// The page is made once, when it is asked for or its file changed.
+priv fn lay_page(mut m: Model, i: u64) {
+    let leaf: Vec<Block> = []
+    if m.tabs[i].rich && m.tabs[i].edit is .Some(e) { leaf = page_of(e.path, e.text()) }
+    if leaf.len() > PAGE_BLOCKS { leaf.truncate(PAGE_BLOCKS) }
+    m.tabs[i].leaf = move leaf
+}

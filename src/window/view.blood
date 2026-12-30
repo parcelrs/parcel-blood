@@ -1,0 +1,2470 @@
+/// What the window shows, drawn after Parcel's own window. Everything here is pure: it reads the model and sends
+/// messages.
+namespace parcel
+
+pub const TITLE_H: f32 = 44.0
+pub const BOTTOM_H: f32 = 44.0
+/// The strip of a project behind the card, and how much of each deeper one shows.
+pub const DECK_EDGE: f32 = 26.0
+pub const DECK_STEP: f32 = 14.0
+pub const TABS_H: f32 = 30.0
+/// Ground between the card and the panels beside it.
+pub const GAP: f32 = 4.0
+pub const LEFT_W: f32 = 224.0
+pub const RIGHT_W: f32 = 279.0
+/// The terminal stops short of the card's rounded bottom corners.
+pub const PANE_FOOT: f32 = 5.0
+/// Ground between the card and the bottom terminal under it.
+pub const DOCK_GAP: f32 = 8.0
+pub const BUSY_NS: u64 = 1_200_000_000
+priv const TAB_MAX: f32 = 170.0
+
+@derive(Copy, Eq) pub enum Agent { Shell, Claude, Codex, Viewer, OpenCode, Copilot, Cursor, Droid, Qwen, Kimi, Grok, Agy, Kiro }
+
+pub enum Msg {
+    Project(u64), Workspace(i64), New(Agent), Select(u64), Close(u64), Quit
+    /// The right panel's page: Files, Changes, History.
+    Page(u64)
+    File(u64), Change(u64), Commit(u64)
+    Left, Right, Reveal
+    Stage(Vec<str>), Unstage(Vec<str>)
+    /// Commits what is staged, or every change when nothing is; `true` pushes too.
+    Save(bool)
+    Push, Pull, Stop, Fetch, Sync
+    /// The box a commit message is written in, over the button that opens it; the other things git can do.
+    Gh(Gh), ShipShow, Disk(DiskAct), Dev(DevDo), ShipBox(bool), ShipCommit, ShipWrite, Routing(u64), Reroute { action: str, part: str, value: str }, RouteScope { action: str, here: bool }, ShipMenu, ShipTo(str), ShipFiles(str)
+    /// The Changes view: a file folded or all of them, one ticked off, which changes it shows (and the menu of that), lines in one
+    /// column or two, read again; one change of a file staged or taken back, the last asked first.
+    DiffFold(u64), DiffFoldAll, DiffSeen(u64), DiffScopes, DiffScope(u64), DiffSplit(bool), DiffRead(u64), Graph(GraphDo), Bring(BringDo)
+    Hunk { what: str, path: str, heading: str }, AskHunk { what: str, path: str, heading: str }, Nothing
+    /// An agent is asked to commit what changed.
+    AgentCommit
+    /// Changes as folders or as a list, and a section or folder of it folded.
+    ChangesTree, FoldPart(str)
+    /// History: how far back (0 today, 1 the week, 2 all), more of it, one commit unfolded, one of its files, what is done with one.
+    HistoryRange(u64), HistoryMore, OpenCommit(str), CommitFile { hash: str, path: str }, CommitMenu(str), AskCommit { what: str, hash: str }, CommitDo { what: str, hash: str }
+    /// The pointer rests on a control: what it does, where it is, and the tab it belongs to (0 for none).
+    Tip { label: str, rect: ui.Rect, tab: u64 }, TipEnd
+    /// A file opened to be looked at; its page or its source.
+    Look(str), Rich(bool)
+    /// A panel's edge is dragged to this x.
+    LeftEdge(f32), RightEdge(f32), Pulled
+    TabDrag { id: u64, at: f32, slot: u64 }, TabDrop
+    ProjectDrag { path: str, slot: u64 }, ProjectDrop
+    TabMenu(u64), ProjectMenu(u64), FileMenu(u64), ChangeMenu(u64), MenuPick(u64), MenuClose
+    Search, Find(ui.FieldChange), FindMove(i64), FindPick(u64), FindClose, FindFiles, FindAt(u64)
+    /// What the agents are doing: the list shown, the session under the pointer and where its row is.
+    ActTab(u64), ActOver { id: u64, y: f32 }, ActOut(u64)
+    /// A worktree's menu, whether to delete it, deleting it; a new one from the list of branches. A folder taken off the list, its tools looked for again.
+    TreeMenu(str), AskTree(str), DropTree(str), TreeFrom(str), Unlist(str), Rescan(str)
+    CopyIt { text: str, say: str }
+    /// The panel beside a project: opened for it, its field, and one of its rows taken.
+    PickOpen(str), PickFind(ui.FieldChange), PickTake(u64), PickMove(i64), PickClose
+    /// Goes to a project, and to one of its tabs when it isn't 0.
+    Go { path: str, tab: u64 }
+    NewIn { path: str, agent: Agent }
+    CloseOthers(u64), Reopen, StepTab(i64), StepProject(i64), NextWaiting
+    ShowInFinder(str), CopyPath(str), ViewFile(str), ViewAt { path: str, line: u64 }
+    Font(i64)
+    /// The settings: a page (1 is the first), 0 closes them, and `Prefs` opens or closes. A choice, a number moved by one step, a text being typed.
+    Settings(u64), Prefs, Choose { key: str, value: str }, Nudge { key: str, by: i64 }, FontName(ui.FieldChange), ShellName(ui.FieldChange), RelayName(ui.FieldChange), TryNote
+    /// Keeping the Mac awake, and the phone.
+    Awake(AwakeDo), Phone(PhoneDo)
+    /// Workspaces in the settings: what is being done to one (see `ws_edit`), its name being typed and taken, its icon,
+    /// folders to choose for it, one of them taken out, and the workspace itself removed.
+    SpaceEdit { id: str, what: u64 }, SpaceName(ui.FieldChange), SpaceNamed, SpaceIcon { id: str, icon: str }, SpaceAdd(str), SpaceDrop { id: str, path: str }, SpaceDelete(str)
+    /// The project's tests: all or only what failed last, and stopped; one unfolded; the place one failed at; one given to an agent.
+    RunTests(bool), StopTests, OpenTest(str), TestAt { file: str, line: u64 }, FixTest(str)
+    /// The menus over the projects, and how the workspace shown is sorted from now on.
+    SortBy, ShowOnly, Sort(str)
+    /// The bottom terminal: open or close it, one more, its top edge dragged to this y.
+    Dock, DockNew, DockPick(u64), DockEdge(f32)
+    /// A menu under the control at this point.
+    More, Kinds, Workspaces, Activity
+    /// What the agents cost and how much of their plans is left.
+    Spend(SpendMsg)
+    /// Something gets a name; the file in front is opened elsewhere.
+    Name(Ask), OpenMenu, OpenWith { app: str, path: str }
+    /// Files on their way to and from servers.
+    Haul(HaulMsg)
+    WorkspacePick(u64), Mode(str), Reload, AddFolder
+    /// Unfolds a project in the sidebar, or folds it.
+    Unfold(str), FoldAll
+    NewAt { path: str, cwd: str, agent: Agent }
+    /// Every project with agents on one page, and every project's goal.
+    Grid, Goals, Home
+    /// The start page: 1 what to open, 2 the dashboard, 3 the setup; 0 closes it, and `House` opens or closes. `Began` ends the setup.
+    Start(u64), House, Began, AddServer, ImportServers
+    /// Everything about servers, and about what a project runs.
+    Srv(Srv), Act(Act)
+    /// The branch this one merges into: the list to choose it from, one chosen, and its new commits brought in.
+    Bases, Base(str), UpdateBranch
+    /// Newer versions of the agents: the list, taken, put aside.
+    Updates, UpdateAll, SkipUpdates
+    /// The app's own update.
+    Renew(RenewDo)
+    /// Another window, and the page that says what this app is.
+    NewWindow, About
+    Recent, FoldFiles
+    /// The field over the files: 1 a new file, 2 a new folder, 3 a search; 0 puts it away.
+    Ask(u64), Answer(ui.FieldChange), Answered
+    /// The same field for a file: 1 and 2 make something in the folder `path`, 4 renames `path`.
+    AskFor { kind: u64, path: str }
+    Duplicate(str), Trash(str), OpenOutside(str)
+    /// A key of the editor in front ("save", "undo", "copy"…).
+    EditKey(str)
+    /// A file with unsaved changes is closed, or the app is left with some: the question and the answers.
+    AskClose(u64), CloseNow(u64), SaveClose(u64), AskQuit, QuitNow, SaveQuit
+    /// The list of branches, and what is done with one.
+    Branches, Switch(str), NewBranch(str)
+    /// Undoes changes: first the question, then the answer.
+    AskDiscard(Vec<str>), Discard(Vec<str>)
+    /// A tab as its conversation or as its terminal; `ToggleChat` is the one in front.
+    ShowChat { id: u64, on: bool }, ToggleChat
+    /// The message being written, and what is done with it.
+    ChatDraft(ui.FieldChange), ChatSend, ChatStop, ChatRecall(i64), ChatPut(str), ChatMode, ChatDictate, ChatModels, ChatMenu, ChatAttach, ChatLog, ChatSay(str), ChatTab, ChatExtend(i64), ChatBreak, GoTab(u64)
+    /// Opens or closes a turn, answers the question with this choice, shows older turns, goes to the end.
+    ChatOpen(u64), ChatPick(u64), ChatMore, ChatLatest
+    /// A second opinion on what an agent did.
+    Rev(Rev)
+}
+
+pub struct Tip { label: str, rect: ui.Rect, tab: u64, at_ns: u64 }
+
+/// A panel that opens and closes: 0 is away, 1 is all of it.
+@derive(Copy) pub struct Slide { open: f32 = 1.0, from: f32 = 1.0, since_ns: u64 = 0 }
+
+/// A tab under the pointer: the left edge it has now, and when it was let go.
+@derive(Copy) pub struct Drag { id: u64, at: f32, dropped_ns: u64 = 0 }
+
+pub struct MenuItem { label: str, icon: str, msg: Msg, line: bool = false, on: bool = false, detail: str = "", head: str = "", tick: bool = false, after: str = "" }
+/// `after` is an icon at the row's end; `head` stands over a row that starts a group; `tick` shows the chosen one in a column at the left, without icons.
+/// `ship` is the menu grown out of the button that commits: its colour, its width, its foot at `y`.
+/// `file` is the one the "Open in…" menu is about. `title` and `about` stand over the rows, when there is something to explain.
+pub struct Menu { x: f32, y: f32, items: Vec<MenuItem>, ship: bool = false, title: str = "", about: str = "", wide: f32 = 0.0, spaces: bool = false, file: str = "" }
+
+/// One line of the search: a tab, a project or something to do.
+/// A project behind the card: what its agents are doing, 0 waiting for you, 1 working, 2 idle.
+pub struct Card { path: str, name: str, rank: u64, count: u64, tab: u64, title: str }
+
+pub struct Hit { title: str, detail: str, icon: str, agent: Agent = .Viewer, msg: Msg, part: str = "" }
+
+pub struct Tab {
+    id: u64
+    path: str
+    title: str
+    agent: Agent
+    pane: ui.terminal.PaneState
+    last_out_ns: u64 = 0
+    exited: bool = false
+    /// Its title was given by hand; what its program calls itself.
+    named: bool = false
+    said_title: str = ""
+    /// The command it was started for, in the terminal below; and the tool whose page it is.
+    run: str = ""
+    tool: str = ""
+    /// The process its terminal started, for telling what else came from it.
+    pid: u64 = 0
+    /// Drew something and went quiet while another tab was in front.
+    unseen: bool = false
+    /// What the agent itself said last: 0 nothing yet, else `WORKING`, `ASKING` or `DONE`; and what it asks.
+    live: u64 = 0
+    ask: str = ""
+    /// Where it says so, and how far that file was read.
+    live_file: str = ""
+    live_read: u64 = 0
+    /// Folder it runs in, when it isn't the project's own.
+    cwd: str = ""
+    /// Remembered from before and not opened yet: nothing runs for it.
+    asleep: bool = false
+    /// The conversation it holds, and the one it is a copy of.
+    session: str = ""
+    origin: str = ""
+    /// When it last came to the front, as a count.
+    used: u64 = 0
+    /// The file it edits, and the last press in it, to tell two clicks from one.
+    edit: Option<Editor> = Option.None
+    /// What changed, when that is what it shows.
+    diff: Option<Diff> = Option.None
+    /// The Commit Graph.
+    graph: Option<Graph> = Option.None
+    /// The file it only shows; a file from before that is opened once it is in front; its page instead of its source.
+    sight: str = ""
+    later: str = ""
+    /// For an agent that says nothing about itself: when it started (in seconds since 1970), and when its conversation was last looked for.
+    born: i64 = 0
+    /// The model it was started with, when that isn't its own choice.
+    model: str = ""
+    book_ns: u64 = 0
+    /// Since when it draws without a break; its conversation is to be read though nobody looks at it.
+    hum_ns: u64 = 0
+    want_book: bool = false
+    rich: bool = false
+    leaf: Vec<Block> = []
+    press: str = ""
+    press_ns: u64 = 0
+    presses: u64 = 0
+    chat: Chat = Chat {}
+    /// When its turn began.
+    turn_ns: u64 = 0
+    /// What it is asked as it starts, once, and with which flags.
+    first: str = ""
+    flags: str = ""
+    /// Turns it finished here; it had a conversation before it started; when the person last sent it something or stopped it.
+    turns: u64 = 0
+    talked: bool = false
+    typed_ns: u64 = 0
+    /// The project's own page. One such tab goes from project to project.
+    home: bool = false
+    /// The server it shows.
+    far: Option<Far> = Option.None
+    /// The file on a server its editor holds a copy of: whose, where, how it was then; saved here but not there yet, and closed once it is.
+    far_id: str = "", far_path: str = "", far_size: u64 = 0, far_at: i64 = 0, far_dirty: bool = false, far_close: bool = false
+}
+
+/// Its file has changes that aren't saved.
+pub fn Tab.unsaved(t: Tab) -> bool { match t.edit { .Some(e) => e.changed() || t.far_dirty, .None => false } }
+
+/// It shows something of its own over its terminal.
+pub fn Tab.flat(t: Tab) -> bool { t.chat.on || t.home || !t.tool.is_empty() || t.diff is .Some(_) || t.graph is .Some(_) || t.far is .Some(_) || t.rich || !t.sight.is_empty() }
+
+pub struct Model {
+    workspaces: Vec<Workspace>
+    ws: u64 = 0
+    /// Folder of the project in front.
+    path: str
+    home: str = ""
+    /// What the agents cost, by folder, when that was counted, and Codex's limits (all in seconds since 1970).
+    costs_at: i64 = 0
+    limits: Vec<Limit> = []
+    clock: i64 = 0
+    /// Where agents write what they are doing; empty when it couldn't be made.
+    live_dir: str = ""
+    tabs: Vec<Tab>
+    /// The tab in front of each project, so coming back finds it.
+    front: Map<str, u64>
+    queue: Vec<Msg>
+    /// Each project's last known git state, so coming back shows it at once.
+    git: Map<str, Git>
+    /// The picture of each changed file, by project, in the order of its changes.
+    change_icons: Map<str, Vec<str>>
+    files: Vec<FileRow>
+    images: Map<str, ui.ImageId>
+    /// Files looked at, and the order they came in.
+    sights: Map<str, Sight> = Map.new()
+    sight_order: Vec<str> = []
+    /// How steps go to agents (see `Route`): chosen here, and in the other Parcel; the one looked at in the settings.
+    routes: Map<str, str> = Map.new()
+    routes_base: Map<str, str> = Map.new()
+    route_at: u64 = 0
+    /// Plan limits that were told of.
+    warned: Vec<str> = []
+    /// The agents that can be started, once known.
+    here: Vec<Agent> = []
+    /// In which look each icon was last wanted, by `icon_place`, and which look this is.
+    seen: Vec<std.sync.Atomic<u64>> = []
+    look: u64 = 1
+    page: u64 = 0
+    /// The projects with agents, the one in front left out: what waits first, then the one used last.
+    deck: Vec<Card> = []
+    pick: Pick = Pick {}
+    /// Projects unfolded in the sidebar, and the apps found in each.
+    unfolded: Vec<str> = []
+    folded: bool = false
+    apps: Map<str, Vec<App>> = Map.new()
+    grid: bool = false
+    goals: bool = false
+    disk: DiskPage = DiskPage {}
+    devs: DevPage = DevPage {}
+    /// The models the installed Claude knows.
+    models: Vec<(str, str)> = []
+    /// The second opinions under way, and the tab whose list of reviewers is open.
+    reviews: Vec<Review> = []
+    review_menu: u64 = 0
+    /// The page of `Msg.Start` that shows, since when, and what it knows.
+    start: u64 = 0
+    start_ns: u64 = 0
+    dash: Vec<Dash> = []
+    dashing: bool = false
+    runs: Vec<RunRecord> = []
+    own_runs: Vec<RunRecord> = []
+    /// What each project can run, the environments chosen (by tool), what runs now; the part of the page that shows and the groups shown whole.
+    targets: Map<str, Vec<Target>> = Map.new()
+    envs: Map<str, str> = Map.new()
+    /// Where each project's button ships to: "git", "conn:<id>" or "deploy:<id>".
+    ships: Map<str, str> = Map.new()
+    started: Vec<Started> = []
+    /// The project a worktree is being made for.
+    treeing: str = ""
+    home_part: u64 = 0
+    more: Vec<str> = []
+    /// Each project's to-dos and notes, the text of the ones read last, and the box that adds to them.
+    todos: Map<str, Todos> = Map.new()
+    notes_text: str = ""
+    jotting: bool = false
+    jot: ui.TextField = ui.TextField {}
+    jot_given: bool = true
+    updates: Vec<Update> = []
+    updates_open: bool = false
+    renew: Renew = Renew {}
+    acts: Acts = Acts {}
+    /// The files the search found, whether they are still looked for; the row chosen with the keys, and to be scrolled to.
+    finds: Vec<FileRow> = []
+    finding: bool = false
+    chose: bool = false
+    show_row: bool = false
+    spend: Spend = Spend {}
+    skipped: Vec<str> = []
+    /// The branches chosen to merge into, by project; the search chooses one.
+    bases: Map<str, str> = Map.new()
+    basing: bool = false
+    /// A hidden sidebar while the pointer is at its edge.
+    peek_l: Slide = Slide { open: 0.0, from: 0.0 }
+    peek_r: Slide = Slide { open: 0.0, from: 0.0 }
+    peeks_l: bool = false
+    peeks_r: bool = false
+    /// Swipes over the sidebar and the right panel, and what they showed last.
+    swipe_l: Swipe = Swipe {}
+    swipe_r: Swipe = Swipe {}
+    ws_was: u64 = 0
+    page_was: u64 = 0
+    prefs: Prefs = Prefs {}
+    /// The other Parcel's connections, those of each project's files, and those added here; the passwords typed, by server.
+    shared: Vec<Server> = []
+    project_servers: Map<str, Vec<Server>> = Map.new()
+    own_servers: Vec<OwnServer> = []
+    secrets: Map<str, str> = Map.new()
+    /// Servers whose password the user chose to keep in the keychain; those asked for in this run; and what is still to
+    /// be written there: a password, or "" for one to be taken out.
+    kept: Vec<str> = []
+    kept_asked: Vec<str> = []
+    vault: Vec<(str, str)> = []
+    servers_folded: bool = false
+    groups_folded: Vec<str> = []
+    /// The panel over the window, whether its field and that of a server's tab got the keys, and what a transfer says.
+    sheet: Option<Sheet> = Option.None
+    sheet_given: bool = true
+    far_given: bool = true
+    toast: Option<Toast> = Option.None
+    hauls: Hauls = Hauls {}
+    /// Names given to projects and worktrees here, a branch that is being renamed, and the apps files open in.
+    names: Map<str, str> = Map.new()
+    labels: Map<str, str> = Map.new()
+    renaming: bool = false
+    openers: Vec<Opener> = []
+    /// Pictures of the programs connections can be taken from, by their app.
+    client_icons: Map<str, str> = Map.new()
+    /// Projects other programs know, what came from them, and whether the setup shows them.
+    bring: Bring = Bring {}
+    brought: Vec<Brought> = []
+    bring_shown: bool = false
+    /// Names this run's files among those of others.
+    run_id: str = ""
+    /// Some files and the pictures they have now, for the settings.
+    samples: Vec<(str, str)> = []
+    far_scroll: f32 = 0.0
+    /// Held as the button went down.
+    with_cmd: bool = false
+    with_shift: bool = false
+    with_alt: bool = false
+    /// The page of the settings, 0 while they are closed, and their fields.
+    settings: u64 = 0
+    font_name: ui.TextField = ui.TextField {}
+    shell_name: ui.TextField = ui.TextField {}
+    awake: Awake = Awake {}
+    phone: PhonePage = PhonePage {}
+    /// What was typed names a font this computer has, and a program.
+    font_ok: bool = true
+    shell_ok: bool = true
+    /// What runs each project's tests, their last run, the project whose tests run now, and what is unfolded there.
+    plans: Map<str, TestPlan> = Map.new()
+    tests: Map<str, TestRun> = Map.new()
+    testing: str = ""
+    tests_open: Vec<str> = []
+    /// Workspaces made or changed here; what is being done to the one with the id `ws_at` (1 naming it, 2 choosing its
+    /// icon, 3 asked before it is removed, 4 naming a new one), its name field, and the one made last.
+    spaces: Vec<OwnSpace> = []
+    ws_edit: u64 = 0
+    ws_at: str = ""
+    ws_name: ui.TextField = ui.TextField {}
+    ws_asked: bool = false
+    ws_new: str = ""
+    /// How the last notification went, for the settings.
+    note_said: str = ""
+    /// "light", "dark" or "system".
+    mode: str = "system"
+    /// What the new-tab button opens: the kind opened last.
+    last_new: Agent = .Claude
+    recent: Map<str, Vec<str>> = Map.new()
+    recent_open: bool = false
+    tree_open: bool = false
+    asking: u64 = 0
+    /// Its field was given the keys.
+    asked: bool = false
+    /// Folders added here that the other Parcel doesn't have.
+    added: Vec<str> = []
+    answer: ui.TextField = ui.TextField {}
+    /// The folder something new is made in, or the file being renamed; empty for the project's own folder.
+    target: str = ""
+    /// Why the last thing done to a file didn't work.
+    note: str = ""
+    /// The search lists branches.
+    picking: bool = false
+    /// What the search over the files found, and whether their names are still being read.
+    found: Vec<FileRow> = []
+    reading: bool = false
+    reloaded_ns: u64 = 0
+    /// Commit messages being written, by project.
+    drafts: Map<str, ui.TextField>
+    /// What git is doing now ("Pushing…") and in which project.
+    doing: str = ""
+    doing_path: str = ""
+    /// The desktop shows faintly through the window's ground.
+    clear: bool = false
+    /// The commit box is open.
+    /// Sections and folders folded in Changes.
+    parts_folded: Vec<str> = []
+    /// The commit unfolded in History, all of its message and its files, and how many pages show.
+    commit_open: str = ""
+    commit_text: str = ""
+    commit_files: Vec<Change> = []
+    history_more: u64 = 0
+    /// Why the last command failed, by project.
+    errors: Map<str, Vec<str>>
+    left_hidden: bool = false
+    right_hidden: bool = false
+    left_w: f32 = LEFT_W
+    right_w: f32 = RIGHT_W
+    left: Slide = Slide {}
+    right: Slide = Slide {}
+    /// Projects whose bottom terminal is open, how much of it shows, its height, and whether it has the keys.
+    docks: Vec<str> = []
+    dock: Slide = Slide { open: 0.0, from: 0.0 }
+    dock_h: f32 = 230.0
+    in_dock: bool = false
+    tip: Option<Tip> = Option.None
+    drag: Option<Drag> = Option.None
+    /// What GitHub said about each project; what is said when the git command under way worked, and whether it takes a worktree away.
+    hubs: Map<str, Hub> = Map.new()
+    doing_said: str = ""
+    doing_tree: bool = false
+    /// The worktree being deleted from its menu.
+    tree_gone: str = ""
+    pad_on: bool = false
+    /// What another app drags over the window.
+    drop: Drop = Drop {}
+    moving: str = ""
+    menu: Option<Menu> = Option.None
+    /// The search is open: what was typed, and the line chosen.
+    searching: bool = false
+    query: ui.TextField = ui.TextField {}
+    chosen: u64 = 0
+    /// How far the sidebar's list is scrolled.
+    list_scroll: f32 = 0.0
+    /// How far the changes in front are scrolled.
+    diff_scroll: f32 = 0.0
+    graph_scroll: f32 = 0.0, graph_given: bool = true
+    /// The panel edge under the pointer, as `edge_at` says.
+    edge: u64 = 0
+    /// The edge being dragged, 0 for none.
+    pulled: u64 = 0
+    mouse_x: f32 = 0.0
+    mouse_y: f32 = 0.0
+    font_pt: f32 = 12.0
+    /// How large the window is drawn now (see `Model.ui_size`).
+    drawn: f32 = 1.0
+    /// Tabs closed a moment ago, the last one at the end.
+    closed: Vec<OwnTab> = []
+    count: u64 = 0
+    /// Conversations of the other Parcel closed here, and the workspaces whose order was changed here.
+    dropped: Vec<str> = []
+    ordered: Vec<str> = []
+    resorted: Vec<str> = []
+    /// Projects' folders by their number on the disk, and those renamed since (see moved.blood).
+    ids: Vec<OwnPref> = []
+    moves: Vec<OwnPref> = []
+    /// The projects were read again.
+    reread: bool = false
+    /// The terminal that asked for the clipboard, and the file that stands for it while something is tried out.
+    paste_to: u64 = std.u64.MAX, trial: str = ""
+    /// When projects were last used here, in seconds since 1970.
+    used_here: Map<str, u64> = Map.new()
+    /// The window has the keys.
+    focused: bool = true
+    /// The blood at the top edge.
+    drip: Drip = Drip {}
+    /// The caret of the message being written: shown now, where it was, and since when.
+    caret_on: bool = true
+    caret_tab: u64 = 0
+    caret_at: u64 = 0
+    caret_ns: u64 = 0
+    dark: bool = false
+    win_w: f32
+    win_h: f32
+    now_ns: u64 = 0
+    dirty: bool = true
+    /// When the conversation was last scrolled by hand. A wheel moves it over several frames.
+    scrolled_ns: u64 = 0
+}
+
+/// The tab in front, when it is shown as a conversation.
+pub fn Model.chatting(m: Model) -> Option<u64> {
+    let .Some(i) = m.active() else { return .None }
+    if m.tabs[i].chat.on { .Some(i) } else { .None }
+}
+
+/// The editor's text, apart from the terminals'.
+pub fn Model.code_pt(m: Model) -> f32 { std.num.clamp(m.prefs.number("editor_font_size").to_f32(), 9.0, 24.0) }
+
+/// Over the terminal's corner: Terminal or Chat.
+pub const SWITCH_W: f32 = 128.0
+/// The row of buttons under the message being written.
+pub const TOOLS_H: f32 = 24.0
+/// Where the message being written stands.
+pub fn Model.goal_open(m: Model, path: str) -> bool {
+    for pr in m.workspaces[0].projects { if pr.path == path { return match pr.goal { .Some(g) => !g.reached, .None => false } } }
+    false
+}
+
+pub fn Model.words_place(m: Model, i: u64) -> ui.Rect {
+    let (px, py, pw, ph) = m.pane()
+    let w: f32 = std.num.min(pw - 28.0, 860.0)
+    let tall: f32 = m.tabs[i].chat.writing.tall()
+    ui.Rect.new(px + (pw - w) / 2.0 + 13.0, py + ph - tall - TOOLS_H, w - 26.0, tall - 24.0)
+}
+pub fn Model.on_switch(m: Model, x: f32, y: f32) -> bool {
+    let .Some(i) = m.active() else { return false }
+    let (px, py, pw, _) = m.pane()
+    (m.tabs[i].can_chat() || corner_of(m, m.tabs[i]) is .Some(_)) && x >= px + pw - m.corner_w(m.tabs[i]) && x < px + pw && y >= py && y < py + 34.0
+}
+
+pub fn Agent.label(a: Agent) -> str {
+    match a { .Shell => "Terminal", .Claude => "Claude", .Codex => "Codex", .Viewer => "View", .OpenCode => "OpenCode", .Copilot => "Copilot", .Cursor => "Cursor", .Droid => "Droid", .Qwen => "Qwen Code", .Kimi => "Kimi", .Grok => "Grok", .Agy => "Antigravity", .Kiro => "Kiro" }
+}
+
+pub const WORKING: u64 = 1
+pub const ASKING: u64 = 2
+pub const DONE: u64 = 3
+/// A working agent turns its spinner all the time; quiet for this long it was stopped, or it asks something.
+pub const QUIET_NS: u64 = 4_000_000_000
+
+/// Working now: as the agent says, or by what it draws while it hasn't said anything.
+pub fn Tab.busy(t: Tab, now_ns: u64) -> bool {
+    if t.live == 0 || t.exited { return is_busy(t.agent, t.exited, t.last_out_ns, now_ns) }
+    t.live == WORKING && now_ns.saturating_sub(t.last_out_ns) < QUIET_NS
+}
+
+/// Something in it is for you: a question, or an answer that wasn't seen yet.
+pub fn Tab.waits(t: Tab) -> bool { t.unseen || (t.live == ASKING && !t.exited) }
+
+/// An agent that drew something a moment ago is working.
+pub fn is_busy(agent: Agent, exited: bool, last_out_ns: u64, now_ns: u64) -> bool {
+    agent.smart() && !exited && last_out_ns > 0 && now_ns.saturating_sub(last_out_ns) < BUSY_NS
+}
+
+pub fn Model.index_of(m: Model, id: u64) -> Option<u64> {
+    for i in 0..m.tabs.len() { if m.tabs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Index of the tab in front, if the project in front has one.
+pub fn Model.active(m: Model) -> Option<u64> {
+    if m.grid || m.goals || m.disk.open || m.start > 0 || m.settings > 0 { return .None }
+    let .Some(id) = m.front.lookup(m.path) else { return .None }
+    m.index_of(id)
+}
+
+priv const SLIDE_NS: u64 = 190_000_000
+/// How long the pointer rests before a hint shows.
+pub const TIP_NS: u64 = 450_000_000
+pub const DROP_NS: u64 = 130_000_000
+
+/// Moves the panel towards `target`. True while it is on its way.
+pub fn Slide.step(mut s: Slide, target: f32, now_ns: u64) -> bool {
+    if s.open == target { s.since_ns = 0; return false }
+    if s.since_ns == 0 { s.since_ns = now_ns; s.from = s.open }
+    let t: f32 = now_ns.saturating_sub(s.since_ns).to_f32() / SLIDE_NS.to_f32()
+    if t >= 1.0 { s.open = target; s.since_ns = 0; return false }
+    let left: f32 = 1.0 - t
+    s.open = s.from + (target - s.from) * (1.0 - left * left * left)
+    true
+}
+
+/// Ground a panel takes at `open`; a closed one leaves the card a margin.
+priv fn side_room(width: f32, open: f32) -> f32 { 8.0 + (width + GAP - 8.0) * open }
+
+/// What the strips behind the card take above it.
+pub fn deck_room(strips: u64) -> f32 { if strips == 0 { 0.0 } else { DECK_EDGE + DECK_STEP * (std.num.min(strips, 2) - 1).to_f32() } }
+
+/// Strips showing now; the pages that replace the card have none.
+pub fn Model.strips(m: Model) -> u64 { if m.grid || m.settings > 0 { 0 } else { std.num.min(m.deck.len(), 2) } }
+
+/// What the card and the bottom terminal share.
+priv fn Model.body_h(m: Model) -> f32 { m.win_h - TITLE_H - BOTTOM_H - deck_room(m.strips()) }
+
+/// The card: x, y, width and height.
+pub fn Model.card(m: Model) -> (f32, f32, f32, f32) {
+    let left: f32 = side_room(m.left_w, m.left.open)
+    // The settings take the whole window but the categories.
+    if m.settings > 0 { return (left, TITLE_H, std.num.max(m.win_w - left - 8.0, 120.0), std.num.max(m.body_h(), 120.0)) }
+    let right: f32 = side_room(m.right_w, m.right.open)
+    (left, TITLE_H + deck_room(m.strips()), std.num.max(m.win_w - left - right, 120.0), std.num.max(m.body_h() - (DOCK_GAP + m.dock_room()) * m.dock.open, 120.0))
+}
+
+pub const DOCK_HEAD: f32 = 28.0
+
+/// The bottom terminal shows, or should, in the project in front.
+/// How much larger than its own size the window is drawn, from the text size in the settings.
+pub fn Model.ui_size(m: Model) -> f32 { std.num.clamp(m.prefs.number("ui_font_size"), 11.0, 18.0).to_f32() / 13.0 }
+
+pub fn Model.docked(m: Model) -> bool { m.settings == 0 && m.docks.contains(m.path) && m.front.contains(dock_key(m.path)) }
+
+/// Its tab in front, while any of it shows.
+pub fn Model.dock_tab(m: Model) -> Option<u64> {
+    if m.settings > 0 || m.dock.open <= 0.0 && !m.docked() { return .None }
+    let .Some(id) = m.front.lookup(dock_key(m.path)) else { return .None }
+    m.index_of(id)
+}
+
+/// The tab that gets the keys.
+pub fn Model.keyed(m: Model) -> Option<u64> { if m.in_dock && m.docked() { m.dock_tab() } else { m.active() } }
+
+/// Its height, leaving the terminal above it some room.
+pub fn Model.dock_room(m: Model) -> f32 { std.num.min(m.dock_h, std.num.max(m.body_h() - DOCK_GAP - TABS_H - 130.0, 90.0)) }
+
+/// The terminal inside the card: x, y, width and height.
+pub fn Model.pane(m: Model) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = m.card()
+    let bar: f32 = if m.goals || m.disk.open { 0.0 } else { match m.active() { .Some(i) => m.bar_over(i), .None => 0.0 } }
+    (x + 1.0, y + 1.0 + TABS_H + bar, w - 2.0, h - 2.0 - TABS_H - PANE_FOOT - bar)
+}
+
+/// How much the bar over the file in tab `i` takes.
+pub fn Model.bar_over(m: Model, i: u64) -> f32 { match m.tabs[i].edit { .Some(_) => FILE_BAR + 1.0, .None => 0.0 } }
+
+/// The bottom terminal's own place: under the card, on the window's ground, below its header.
+pub fn Model.dock_pane(m: Model) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = m.card()
+    (x, y + h + DOCK_GAP + DOCK_HEAD, w, std.num.max(m.dock_room() - DOCK_HEAD, 40.0))
+}
+
+/// The place of the tab at `i`.
+pub fn Model.place(m: Model, i: u64) -> (f32, f32, f32, f32) {
+    if m.tabs[i].path.starts_with("dock:") { return m.dock_pane() }
+    let (x, y, w, h) = m.card()
+    let bar: f32 = m.bar_over(i)
+    (x + 1.0, y + 1.0 + TABS_H + bar, w - 2.0, h - 2.0 - TABS_H - PANE_FOOT - bar)
+}
+
+/// The size a terminal is given. While a panel moves it is the larger of now and then, so its lines are laid out
+/// once and are never missing.
+pub fn Model.pane_size(m: Model, i: u64) -> (f32, f32) {
+    let (_, _, w, h) = m.place(i)
+    if !m.tabs[i].path.starts_with("dock:") {
+        let rest: f32 = m.body_h() - (if m.docked() { m.dock_room() + DOCK_GAP } else { 0.0 }) - 2.0 - TABS_H - PANE_FOOT - m.bar_over(i)
+        if rest > h { h = rest }
+    }
+    let left: f32 = side_room(m.left_w, if m.left_hidden { 0.0 } else { 1.0 })
+    let right: f32 = side_room(m.right_w, if m.right_hidden { 0.0 } else { 1.0 })
+    (std.num.max(w, std.num.max(m.win_w - left - right, 120.0) - (if m.tabs[i].path.starts_with("dock:") { 0.0 } else { 2.0 })), h)
+}
+
+/// The panel whose edge is at this point: 1 left, 2 right, 3 the bottom terminal's top, 0 none.
+pub fn Model.edge_at(m: Model, x: f32, y: f32) -> u64 {
+    let (cx, cy, cw, ch) = m.card()
+    if m.docked() && m.dock.open == 1.0 && x > cx + 6.0 && x < cx + cw - 6.0 && y >= cy + ch - 2.0 && y < cy + ch + DOCK_GAP { return 3 }
+    if y < TITLE_H || y >= m.win_h - BOTTOM_H { return 0 }
+    if !m.left_hidden && x >= cx - 5.0 && x < cx + 2.0 { return 1 }
+    if !m.right_hidden && m.settings == 0 && x >= cx + cw - 2.0 && x < cx + cw + 5.0 { return 2 }
+    0
+}
+
+/// Whether a hint should show now.
+pub fn Model.tip_shown(m: Model) -> bool {
+    m.menu is .None && !m.searching && !m.acts.open && m.sheet is .None && match m.tip { .Some(t) => m.now_ns >= t.at_ns.saturating_add(t.wait()), .None => false }
+}
+
+/// A terminal's title without the marks programs put before it ("✳ Fix tabs").
+pub fn clean_title(title: str) -> str {
+    let i: u64 = 0
+    while i < title.len() {
+        let b: u8 = title.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 47u8 || b == 126u8 || b == 46u8 { break }
+        // A letter such as "İ" or "ş" starts a word too; signs and dingbats start with a byte from 0xE2 up.
+        if b >= 0xC3u8 && b < 0xE2u8 { break }
+        i += 1
+    }
+    if i >= title.len() { title.clone() } else { title[i..title.len()].clone() }
+}
+
+/// `path` with the home folder as "~".
+pub fn short_path(path: str, home: str) -> str {
+    if !home.is_empty() && path.starts_with("$home/") { return "~${path[home.len()..path.len()]}" }
+    path.clone()
+}
+
+pub fn first_letter(name: str) -> str {
+    if name.is_empty() { return "" }
+    // The rest of a letter written in more than one byte.
+    let end: u64 = 1
+    while end < name.len() && name.byte(end) >= 0x80u8 && name.byte(end) < 0xC0u8 { end += 1 }
+    name[0u64..end].upper()
+}
+
+pub fn letter_hue(name: str) -> u64 {
+    let h: u64 = 7
+    for b in std.bytes.of_str(name) { h = (h * 31 + b.to_u64()) % 4294967296 }
+    h % 360
+}
+
+/// Hue 0–360, saturation and lightness 0–1.
+pub fn hsl(h: f32, s: f32, l: f32) -> ui.Color {
+    ui.Color.srgb(channel(h, s, l, 0.0), channel(h, s, l, 8.0), channel(h, s, l, 4.0), 1.0)
+}
+
+priv fn channel(h: f32, s: f32, l: f32, n: f32) -> u8 {
+    let k: f32 = n + h / 30.0
+    while k >= 12.0 { k -= 12.0 }
+    let v: f32 = l - s * std.num.min(l, 1.0 - l) * std.num.max(std.num.min(std.num.min(k - 3.0, 9.0 - k), 1.0), -1.0)
+    (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+@derive(Copy) priv struct Palette {
+    dark: bool
+    window: ui.Color, card: ui.Color, peek: ui.Color
+    text: ui.Color, muted: ui.Color, faint: ui.Color, icon: ui.Color
+    /// Laid over the window's ground and over the card, already mixed.
+    border: ui.Color, card_line: ui.Color, peek_line: ui.Color
+    row_hover: ui.Color, row_active: ui.Color
+    hover: ui.Color, press: ui.Color
+    /// The faint grounds of tracks and pills.
+    soft: ui.Color, strong: ui.Color
+    /// The colours of what is waiting to be shared: its text, and the button that commits; and of updates.
+    ship: ui.Color, amber: ui.Color, update: ui.Color, update_over: ui.Color
+    card_hover: ui.Color, card_press: ui.Color
+    accent: ui.Color, success: ui.Color, warning: ui.Color, danger: ui.Color
+}
+
+/// `clear`: the desktop shows faintly through the ground, which darkens it a little; what lies on it is mixed for that.
+priv fn palette(dark: bool, clear: bool) -> Palette {
+    let ink: ui.Color = if dark { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { hsl(240.0, 0.10, 0.10) }
+    let row: ui.Color = if dark { ink } else { hsl(240.0, 0.12, 0.20) }
+    let window: ui.Color = if dark { hsl(240.0, 0.027, 0.145) } else if clear { hsl(240.0, 0.03, 0.938) } else { hsl(240.0, 0.06, 0.967) }
+    let card: ui.Color = if dark { hsl(240.0, 0.03, 0.115) } else { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+    Palette {
+        dark, window, card
+        peek: if dark { hsl(240.0, 0.03, 0.19) } else { hsl(240.0, 0.10, 0.975) }
+        text: if dark { hsl(0.0, 0.0, 0.93) } else { hsl(240.0, 0.10, 0.12) }
+        muted: if dark { hsl(0.0, 0.0, 0.62) } else { hsl(240.0, 0.05, 0.42) }
+        faint: if dark { hsl(0.0, 0.0, 0.45) } else { hsl(240.0, 0.04, 0.58) }
+        icon: if dark { hsl(0.0, 0.0, 0.60) } else { hsl(240.0, 0.04, 0.50) }
+        border: ui.Color.over_srgb(window, ink, 0.08), card_line: ui.Color.over_srgb(card, ink, if dark { 0.07 } else { 0.06 }), peek_line: ui.Color.over_srgb(if dark { hsl(240.0, 0.03, 0.19) } else { hsl(240.0, 0.10, 0.975) }, ink, 0.08)
+        row_hover: ui.Color.over_srgb(window, row, 0.045), row_active: ui.Color.over_srgb(window, row, 0.065)
+        hover: ui.Color.over_srgb(window, ink, 0.10), press: ui.Color.over_srgb(window, ink, 0.16)
+        soft: ui.Color.over_srgb(window, ink, if dark { 0.035 } else { 0.028 }), strong: ui.Color.over_srgb(window, ink, if dark { 0.065 } else { 0.058 })
+        ship: if dark { hsl(35.0, 0.65, 0.62) } else { hsl(32.0, 0.70, 0.38) }, amber: hsl(40.0, 0.58, if dark { 0.42 } else { 0.36 })
+        update: if dark { hsl(226.0, 0.38, 0.52) } else { hsl(226.0, 0.40, 0.64) }, update_over: if dark { hsl(226.0, 0.40, 0.47) } else { hsl(226.0, 0.42, 0.58) }
+        card_hover: ui.Color.over_srgb(card, ink, 0.045), card_press: ui.Color.over_srgb(card, ink, 0.10)
+        accent: if dark { hsl(252.0, 0.65, 0.72) } else { hsl(252.0, 0.55, 0.55) }
+        success: if dark { hsl(137.0, 0.50, 0.55) } else { hsl(137.0, 0.55, 0.38) }
+        warning: if dark { hsl(36.0, 0.75, 0.60) } else { hsl(32.0, 0.80, 0.45) }
+        danger: if dark { hsl(0.0, 0.70, 0.62) } else { hsl(0.0, 0.65, 0.50) }
+    }
+}
+
+/// The colours icons come in, as `#rrggbb`: icon, text, faint, accent, warning, white.
+pub fn icon_tones(dark: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = if dark { [("i", "#999999"), ("t", "#ededed"), ("f", "#737373"), ("a", "#a18ae6"), ("w", "#e6a64d"), ("r", "#e25a5a"), ("g", "#53c671"), ("x", "#ffffff"), ("s", "#ddab5f")] }
+    else { [("i", "#7a7a85"), ("t", "#1c1c22"), ("f", "#90909a"), ("a", "#6446cc"), ("w", "#cf7217"), ("r", "#d22d2d"), ("g", "#2c9649"), ("x", "#ffffff"), ("s", "#a5661d")] }
+    // The hues a server's globe comes in, one for each eighth of the circle.
+    let hex: str = "0123456789abcdef"
+    for k in 0..8u64 {
+        let text: str = "#"
+        for n in [0.0f32, 8.0f32, 4.0f32] { let c: u64 = channel(k.to_f32() * 45.0 + 22.0, 0.50, if dark { 0.80 } else { 0.35 }, n).to_u64(); text = "$text${hex[(c / 16u64)..(c / 16u64 + 1u64)]}${hex[(c % 16u64)..(c % 16u64 + 1u64)]}" }
+        out.push(("h$k", text))
+    }
+    // On a light button in the dark theme.
+    out.push(("k", if dark { "#232326" } else { "#ffffff" }))
+    out
+}
+
+/// Where an icon in a tone is noted in `Model.seen`.
+pub fn icon_place(name: str, tone: str) -> Option<u64> {
+    let k: u64 = match tone { "i" => 0, "t" => 1, "f" => 2, "a" => 3, "w" => 4, "r" => 5, "g" => 6, "x" => 7, "s" => 8, "h0" => 9, "h1" => 10, "h2" => 11, "h3" => 12, "h4" => 13, "h5" => 14, "h6" => 15, "h7" => 16, "k" => 17, _ => return .None }
+    for i in 0..LUCIDE.len() { if LUCIDE[i].0 == name { return .Some(i * 18 + k) } }
+    .None
+}
+
+priv fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+priv fn ink(mut v: ui.View<Msg>, color: ui.Color, pt: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(pt, face), text_trim: .Cap })
+}
+
+/// One of Lucide's icons in one of `icon_tones`: "i" icon, "t" text, "f" faint, "a" accent, "w" warning, "r" danger, "g" success.
+priv fn lucide(m: Model, mut v: ui.View<Msg>, key: str, name: str, box_pt: f32, pt: f32, tone: str) {
+    let id: str = "lu:$name:$tone:${if m.dark { "d" } else { "l" }}"
+    v.row(key, ui.Box { w: fixed(box_pt), h: fixed(box_pt), align: .Center, justify: .Center }) { mut v => picture(m, mut v, "p", id, pt) }
+}
+
+priv fn symbol(m: Model, mut v: ui.View<Msg>, key: str, name: str, box_pt: f32, pt: f32) {
+    match name {
+        "claude" => agent_icon(m, mut v, key, .Claude, pt)
+        "codex" => agent_icon(m, mut v, key, .Codex, pt)
+        "opencode" | "copilot" | "cursor-agent" | "droid" | "qwen" | "kimi" | "grok" | "agy" | "kiro-cli" => agent_icon(m, mut v, key, kind_named(name), pt)
+        _ => lucide(m, mut v, key, name, box_pt, pt, "i")
+    }
+}
+
+/// Shows the name of the control that was just closed when the pointer rests on it.
+priv fn hint(mut v: ui.View<Msg>, label: str, tab: u64) {
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), |move e| match e.kind {
+        .Move => ui.Reply.Send(Msg.Tip { label: label.clone(), rect: e.rect, tab })
+        _ => ui.Reply.Send(Msg.TipEnd)
+    })
+}
+
+/// 24 with a 14 icon in bars, 22 with 13 in rows, 20 with 12 over a row's end.
+/// 24 with a 14 icon in bars, 22 with 13 in rows, 20 with 12 over a row's end.
+priv fn icon_button(m: Model, mut v: ui.View<Msg>, p: Palette, key: str, name: str, label: str, box_pt: f32, msg: Msg) {
+    let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) })
+    v.row(key, ui.Box { w: fixed(box_pt), h: fixed(box_pt), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        lucide(m, mut v, "i", name, box_pt - 4.0, if box_pt >= 24.0 { 14.0 } else if box_pt >= 22.0 { 13.0 } else { 12.0 }, "i")
+    }
+    hint(mut v, label, 0)
+}
+
+/// A picture that was already loaded, or nothing in its place yet.
+priv fn picture(m: Model, mut v: ui.View<Msg>, key: str, path: str, pt: f32) {
+    // A file's own icon comes as "lu:name", without a tone.
+    let name: str = if path.starts_with("lu:") && path.split(":").len() == 2 { "$path:i:${if m.dark { "d" } else { "l" }}" } else { path.clone() }
+    if name.starts_with("lu:") {
+        let part: Vec<str> = name.split(":")
+        if part.len() > 2 && icon_place(part[1], part[2]) is .Some(at) { if at < m.seen.len() { m.seen[at].store(m.look, .Relaxed) } }
+    }
+    match m.images.lookup(name) {
+        .Some(id) => v.image(key, ui.Size { w: pt, h: pt }, id)
+        .None => v.spacer(key, fixed(pt), fixed(pt))
+    }
+}
+
+priv fn avatar(m: Model, p: Palette, mut v: ui.View<Msg>, pr: Project, size: f32) {
+    let radius: f32 = size * 0.23
+    let loaded: bool = !pr.icon.is_empty() && m.images.contains(pr.icon)
+    if loaded && !pr.logo {
+        picture(m, mut v, "av", pr.icon, size)
+    } else if loaded {
+        v.row("av", ui.Box { w: fixed(size), h: fixed(size), align: .Center, justify: .Center, style: v.style(ui.Style { radius, bg: .Some(p.row_hover) }) }) { mut v =>
+            picture(m, mut v, "l", pr.icon, size * 0.72)
+        }
+    } else {
+        let hue: f32 = letter_hue(pr.name).to_f32()
+        let bg: ui.Color = hsl(hue, 0.45, if p.dark { 0.28 } else { 0.91 })
+        let fg: ui.Color = hsl(hue, 0.50, if p.dark { 0.80 } else { 0.32 })
+        let first: str = first_letter(pr.name)
+        v.row("av", ui.Box { w: fixed(size), h: fixed(size), align: .Center, justify: .Center, style: v.style(ui.Style { radius, bg: .Some(bg) }) }) { mut v =>
+            v.text("l", first, ink(mut v, fg, std.num.max(size * 0.5, 11.0), ui.FACE_BOLD))
+        }
+    }
+}
+
+priv fn agent_icon(m: Model, mut v: ui.View<Msg>, key: str, a: Agent, pt: f32) {
+    match a {
+        .Claude => picture(m, mut v, key, "claude", pt)
+        .Codex => picture(m, mut v, key, if m.dark { "codex-dark" } else { "codex-light" }, pt)
+        .Shell => lucide(m, mut v, key, "square-terminal", pt, pt, "i")
+        .Viewer => lucide(m, mut v, key, "file-text", pt, pt, "i")
+        _ => picture(m, mut v, key, "brand:${agent_name(a)}:${if m.dark { "d" } else { "l" }}", pt)
+    }
+}
+
+/// The project in front; a folder outside the workspaces gets a plain one.
+priv fn current(m: Model) -> Project {
+    for w in m.workspaces { for pr in w.projects { if pr.path == m.path { return pr.clone() } } }
+    Project { name: base_name(m.path), path: m.path.clone() }
+}
+
+/// What the agents are doing in every project: working, waiting for you, and all of them.
+pub fn Model.agents(m: Model) -> (u64, u64, u64) {
+    let running: u64 = 0
+    let waiting: u64 = 0
+    let all: u64 = 0
+    for t in m.tabs {
+        if t.exited || !t.agent.smart() { continue }
+        all += 1
+        if t.busy(m.now_ns) { running += 1 } else if t.waits() { waiting += 1 }
+    }
+    (running, waiting, all)
+}
+
+pub fn agents_line(running: u64, waiting: u64, all: u64) -> str {
+    if running > 0 && waiting > 0 { return "$running running · $waiting waiting" }
+    if running > 0 { return if running == 1 { "1 agent running" } else { "$running agents running" } }
+    if waiting > 0 { return "$waiting waiting for you" }
+    if all == 0 { "" } else if all == 1 { "1 agent" } else { "$all agents" }
+}
+
+priv fn draw_title(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let (x, _, cw, _) = m.card()
+    let strips: u64 = m.strips()
+    let inset: f32 = 12.0 * strips.to_f32()
+    // The buttons of the left group need this much; the small gap before the update button gives way first.
+    let used: f32 = std.num.max(230.0 + (m.left_w + 8.0 - 230.0) * m.left.open, if m.updates.is_empty() { 188.0 } else { 210.0 })
+    v.row("title", ui.Box { h: fixed(TITLE_H), align: .Center }) { mut v =>
+        // Beside the window's own buttons, with reload at the right end of the sidebar's column.
+        v.row("left", ui.Box { w: fixed(used), gap: 4.0, align: .Center, pad: ui.Insets { left: 92.0, right: 8.0 } }) { mut v =>
+            if m.renew.stage == .Ready {
+                // Over the buttons, as wide as the column allows.
+                let wide: bool = used >= 226.0
+                v.row("new", ui.Box { w: .Hug, h: fixed(24.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(if wide { 9.0 } else { 6.0 }, 0.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.update), hover_bg: .Some(p.update_over), pressed_bg: .Some(p.update_over), fade_enter: true }) }) { mut v =>
+                    v.on_click(.Renew(.Restart))
+                    v.describe_label("Restart to update")
+                    lucide(m, mut v, "i", "download", 13.0, 13.0, "x")
+                    if wide { v.text("t", if used >= 260.0 { "Restart to update" } else { "Restart" }, ink(mut v, white(), 12.5, ui.FACE_REGULAR)) }
+                }
+                hint(mut v, "Restart to update to ${m.renew.version}", 0)
+            } else {
+                icon_button(m, mut v, p, "toggle", "panel-left", if m.left_hidden { "Show sidebar  ⌘B" } else { "Hide sidebar  ⌘B" }, 24.0, .Left)
+                icon_button(m, mut v, p, "find", "search", "Search  ⌘K", 24.0, .Search)
+                v.spacer("sep", fixed(std.num.clamp(used - (if m.updates.is_empty() { 188.0 } else { 214.0 }), 0.0, 6.0)), fixed(1.0))
+                if !m.updates.is_empty() {
+                    let busy: bool = false
+                    for u in m.updates { if u.state == 1 { busy = true } }
+                    v.row("upd", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(if m.updates_open { p.press } else { p.strong }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+                        v.on_click(.Updates)
+                        v.describe_label("Updates")
+                        if busy { ui.kit.spinner(mut v, "s", 12.0, p.muted) } else { agent_icon(m, mut v, "i", kind_named(m.updates[0].key), 13.0) }
+                    }
+                    hint(mut v, if m.updates.len() == 1 { "${m.updates[0].name} ${m.updates[0].latest} is available" } else { "${m.updates.len()} updates available" }, 0)
+                }
+            }
+            v.space()
+            if m.now_ns < m.reloaded_ns + 600_000_000 {
+                v.row("spin", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "s", 14.0, p.icon) }
+            } else { icon_button(m, mut v, p, "reload", "refresh-cw", "Reload projects", 24.0, .Reload) }
+        }
+        // In line with the ends of the top strip, so the stack reads as one shape.
+        let (running, waiting, all): (u64, u64, u64) = if m.settings > 0 { (0, 0, 0) } else { m.agents() }
+        let pill: str = agents_line(running, waiting, all)
+        let mid: f32 = std.num.max(x + cw - used, 40.0)
+        v.row("mid", ui.Box { w: fixed(mid), gap: 4.0, align: .Center, pad: ui.Insets { left: if strips > 0 { inset } else { 16.0 }, right: std.num.max(inset, x + cw - m.win_w + 70.0) } }) { mut v =>
+            if m.settings > 0 {
+                v.row("back", ui.Box { w: .Hug, h: fixed(22.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 4.0, right: 8.0 }, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.strong), pressed_bg: .Some(p.hover) }) }) { mut v =>
+                    v.on_click(.Prefs)
+                    v.describe_label("Back to projects")
+                    lucide(m, mut v, "i", "chevron-left", 15.0, 15.0, "i")
+                    v.text("t", "Back to projects", ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                }
+                hint(mut v, "Back  Esc", 0)
+            }
+            if all > 0 {
+                let st = v.style(ui.Style { radius: 6.0, bg: if m.grid { .Some(p.press) } else { .None }, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) })
+                v.row("grid", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                    v.on_click(.Grid)
+                    v.describe_label("All agents")
+                    lucide(m, mut v, "i", "layout-grid", 18.0, 13.0, if m.grid { "t" } else { "i" })
+                }
+                hint(mut v, if m.grid { "Back to the card  Esc" } else { "All agents on one screen  ⌥⌘O" }, 0)
+                v.row("agents", ui.Box { w: .Hug, h: fixed(22.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+                    v.on_click(.Activity)
+                    v.describe_label(pill)
+                    if running > 0 { ui.kit.spinner(mut v, "s", 12.0, p.muted) }
+                    else if waiting > 0 { v.rect("d", ui.Box { w: fixed(7.0), h: fixed(7.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.warning) }) }) }
+                    v.text("t", pill, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                }
+            }
+            // Where the tab works, when it isn't the project's own folder.
+            let at: str = match m.active() { .Some(i) if !m.tabs[i].cwd.is_empty() && m.tabs[i].cwd != m.path => m.tabs[i].cwd.clone(), _ => "" }
+            if !at.is_empty() && m.settings == 0 { v.text_box("t", if at.starts_with("${m.path}/") { at[(m.path.len() + 1u64)..at.len()].clone() } else { short_path(at, m.home) }, .Fill, .Hug, ink(mut v, p.muted, 13.0, ui.FACE_REGULAR)) }
+            else { v.space() }
+            // In line with the strip's other end.
+            if m.settings == 0 { draw_pill(m, p, mut v) }
+            draw_hauls_pill(m, p, mut v)
+        }
+        // As wide as the panel under it, so the two buttons stay where they are while it opens.
+        v.row("right", ui.Box { w: if m.right.open > 0.0 && m.settings == 0 { .Fill } else { .Hug }, justify: .End, align: .Center, pad: ui.Insets { right: 10.0 } }) { mut v =>
+            icon_button(m, mut v, p, "more", "ellipsis", "More", 24.0, .More)
+            icon_button(m, mut v, p, "toggle", "panel-right", if m.right_hidden { "Show panel  ⌥⌘B" } else { "Hide panel  ⌥⌘B" }, 24.0, .Right)
+        }
+    }
+}
+
+/// Buttons over the end of a row while the pointer is on it, on a fade into the row's own ground.
+priv fn over_end(mut v: ui.View<Msg>, ground: ui.Color, radius: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.row("over", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.row("fade", ui.Box { w: fixed(18.0), h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.with_alpha(ground, 0.0), to: ground }) }) }) { _v => }
+        v.row("x", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { right: 4.0 }, style: v.style(ui.Style { bg: .Some(ground), radii: .Some(ui.CornerRadii { tl: 0.0, tr: radius, br: radius, bl: 0.0 }) }) }) { mut v => body(mut v) }
+    }
+}
+
+/// Rows a project has under it while it is unfolded.
+priv fn kids(m: Model, pr: Project) -> u64 {
+    if !m.unfolded.contains(pr.path) { return 0 }
+    pr.trees.len() + std.num.min((match m.apps.get_view(pr.path) { .Some(a) => a.len(), .None => 0 }), 5) + m.near(pr.path).len()
+}
+
+priv fn has_kids(m: Model, pr: Project) -> bool { !pr.trees.is_empty() || (match m.apps.get_view(pr.path) { .Some(a) => !a.is_empty(), .None => false }) || !m.near(pr.path).is_empty() }
+
+priv fn draw_kid(m: Model, p: Palette, mut v: ui.View<Msg>, key: str, icon: str, title: str, more: str, tip: str, on: bool, deep: f32, msg: Msg) {
+    v.row(key, ui.Box { h: fixed(30.0), pad: ui.Insets { left: 7.0 + deep, top: 2.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 7.0, clip_children: true, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) })
+        v.row("r", ui.Box { h: fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+            v.on_click(msg.clone())
+            if key.starts_with("t/") { v.on_right_click(.TreeMenu(key[1u64..key.len()].clone())) }
+            v.describe_label(title)
+            if icon.starts_with("lu:") { lucide(m, mut v, "i", icon[3u64..icon.len()].clone(), 15.0, 13.0, if on { "t" } else { "i" }) } else { picture(m, mut v, "i", icon, 15.0) }
+            if more.is_empty() { v.text_box("n", title, .Fill, .Hug, ink(mut v, if on { p.text } else { p.muted }, 12.5, if on { ui.FACE_REGULAR } else { ui.FACE_REGULAR })) }
+            else {
+                v.text("n", title, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+                v.text_box("k", "· $more", .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+            }
+        }
+        hint(mut v, tip, 0)
+    }
+}
+
+/// `tops` is where each row shown starts in the list and `places` which project it is, for a drag to know whose place the pointer is over.
+priv fn draw_project(m: Model, p: Palette, i: u64, pr: Project, tops: Vec<f32>, places: Vec<u64>, mut v: ui.View<Msg>) {
+    let on: bool = pr.path == m.path && !m.goals && !m.disk.open
+    let hovered: bool = v.hover_within(v.scope_id().child("p${pr.path}")) && m.moving.is_empty()
+    let picked: bool = m.pick.key == pr.path
+    let ground: ui.Color = if on || picked { p.row_active } else { p.row_hover }
+    let st = v.style(ui.Style {
+        radius: 8.0, clip_children: true
+        animate: !m.moving.is_empty(), opacity: if m.moving == pr.path { 0.6 } else { 1.0 }
+        bg: if on || picked { .Some(p.row_active) } else { .None }
+        hover_bg: .Some(ground), pressed_bg: .Some(p.row_active)
+    })
+    v.stack("p${pr.path}", ui.Box { h: fixed(30.0), style: st }) { mut v =>
+        v.on_click(.Project(i))
+        v.on_right_click(.ProjectMenu(i))
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .Cancel { return .Some(.ProjectDrop) }
+            // The drag takes the press, so a release without a move is the click.
+            let far: f32 = if ev.dy < 0.0 { -ev.dy } else { ev.dy }
+            if ev.kind is .End { return .Some(if m.moving == pr.path || far >= 5.0 { .ProjectDrop } else { .Project(i) }) }
+            if m.moving != pr.path && far < 5.0 { return .None }
+            // The row takes the place of the project the pointer is over.
+            let y: f32 = ev.y - LIST_TOP + m.list_scroll
+            let slot: u64 = i
+            for k in 0..tops.len() { if k == 0 || y >= tops[k] { slot = places[k] } }
+            .Some(.ProjectDrag { path: pr.path.clone(), slot })
+        })
+        v.describe_label(pr.name)
+        v.row("r", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            // The icon's own slot; it stands over the row, so the name doesn't move when it grows.
+            v.spacer("s", fixed(22.0), fixed(1.0))
+            let full: f32 = v.measure_text(pr.name, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0
+            let buttons: f32 = (2.0 + (if has_kids(m, pr) { 1.0 } else { 0.0 }) + (if pr.branch.is_empty() { 0.0 } else { 1.0 })) * 20.0 + 14.0
+            if full > m.left_w - 8.0 - 40.0 {
+                // A long name glides along to show its end, clear of the buttons.
+                let room: f32 = std.num.max(m.left_w - 8.0 - 34.0 - (if hovered { buttons } else { 6.0 }), 20.0)
+                v.row("long", ui.Box { w: fixed(room), h: .Fill, align: .Center, justify: if hovered { .End } else { .Start }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    v.text_box("n", pr.name, fixed(if hovered { full } else { room }), .Hug, v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR), animate: true, text_trim: .Cap }))
+                }
+            } else { v.text_box("n", pr.name, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR)) }
+        }
+        let grown: f32 = v.spring("grow", if hovered { 30.0 } else { 22.0 }, motion.SWIFT)
+        v.row("icon", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 6.0 + (22.0 - grown) / 2.0 } }) { mut v => avatar(m, p, mut v, pr, grown) }
+        let making: bool = m.treeing == pr.path
+        if hovered || picked || making {
+            over_end(mut v, ground, 8.0) { mut v =>
+                if has_kids(m, pr) {
+                    let open: bool = m.unfolded.contains(pr.path)
+                    let trees: bool = pr.trees.len() > 1
+                    icon_button(m, mut v, p, "c", if open { "chevron-down" } else { "chevron-right" }, if open { if trees { "Hide worktrees" } else { "Hide apps" } } else if trees { "Show worktrees" } else { "Show apps" }, 20.0, .Unfold(pr.path.clone()))
+                }
+                if making { v.row("w", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "s", 12.0, p.icon) } }
+                else if !pr.branch.is_empty() { icon_button(m, mut v, p, "w", "git-branch-plus", "New worktree", 20.0, .Act(.Tree(pr.path.clone()))) }
+                icon_button(m, mut v, p, "m", "ellipsis", "More", 20.0, .ProjectMenu(i))
+                icon_button(m, mut v, p, "n", "plus", "Add server", 20.0, .Srv(.New(pr.path.clone())))
+            }
+        }
+    }
+}
+
+/// The worktrees and the apps of an unfolded project.
+priv fn draw_kids(m: Model, p: Palette, pr: Project, mut v: ui.View<Msg>) {
+    let none: Vec<App> = []
+    let apps = m.apps.get_view(pr.path) ?? none
+    for k in 0..pr.trees.len() {
+        let t = pr.trees[k]
+        draw_kid(m, p, mut v, "t${t.path}", if t.main { "lu:house" } else { "lu:git-branch" }, t.title, "", short_path(t.path, m.home), t.main, 0.0, if t.main { .Go { path: pr.path.clone(), tab: 0 } } else { .NewAt { path: pr.path.clone(), cwd: t.path.clone(), agent: m.last_new } })
+        if t.main { for i in 0..std.num.min(apps.len(), 5) { draw_app(m, p, pr, apps[i], 7.0, mut v) } }
+    }
+    if pr.trees.is_empty() { for i in 0..std.num.min(apps.len(), 5) { draw_app(m, p, pr, apps[i], 0.0, mut v) } }
+    for s in m.near(pr.path) { draw_near(m, p, s, pr.path, mut v) }
+}
+
+/// A folder with tools of its own: a click shows what they can do; over its end, what starts it, puts it online, and its file.
+priv fn draw_app(m: Model, p: Palette, pr: Project, a: App, deep: f32, mut v: ui.View<Msg>) {
+    let rel: str = a.path[(pr.path.len() + 1u64)..a.path.len()].clone()
+    let list: Vec<Target> = []
+    let kinds: str = ""
+    for t in m.tools(pr.path) { if t.dir == a.path { kinds = if kinds.is_empty() { t.kind.clone() } else { "$kinds · ${t.kind}" }; list.push(t.clone()) } }
+    let icon: str = if a.icon.is_empty() || !m.images.contains(a.icon) { "lu:square-terminal" } else { a.icon.clone() }
+    if list.is_empty() { draw_kid(m, p, mut v, "a${a.path}", icon, a.name, a.kind, "Terminal in $rel", false, deep, .NewAt { path: pr.path.clone(), cwd: a.path.clone(), agent: .Shell }); return }
+    let live: str = ""
+    for t in list { for c in t.cmds { if live.is_empty() && m.running(a.path, c.line) is .Some(_) { live = c.label.clone() } } }
+    let on: bool = match m.active() { .Some(i) => list.any({ t => t.id == m.tabs[i].tool }), .None => false }
+    let hovered: bool = v.hover_within(v.scope_id().child("a${a.path}").child("r"))
+    let ground: ui.Color = if on { p.row_active } else { p.row_hover }
+    v.row("a${a.path}", ui.Box { h: fixed(30.0), pad: ui.Insets { left: 7.0 + deep, top: 2.0 } }) { mut v =>
+        v.stack("r", ui.Box { h: fixed(28.0), style: v.style(ui.Style { radius: 7.0, clip_children: true, bg: if on { .Some(p.row_active) } else { .None }, hover_bg: .Some(ground), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+            v.on_click(.Act(.There { path: pr.path.clone(), id: list[0].id.clone(), line: "" }))
+            v.describe_label(a.name)
+            v.row("in", ui.Box { h: fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                tool_logo(m, mut v, "i", list[0], 15.0)
+                v.text("n", a.name, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+                v.text_box("k", "· ${match list[0].kind { "Cargo" => "Rust", "Node" => "Node.js", k => k.clone() }}", .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                if !live.is_empty() && !hovered {
+                    v.row("live", ui.Box { w: .Hug, h: fixed(16.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.soft) }) }) { mut v =>
+                        v.rect("d", ui.Box { w: fixed(6.0), h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.accent) }) })
+                        v.text("t", live, ink(mut v, p.muted, 10.5, ui.FACE_REGULAR))
+                    }
+                }
+            }
+            if hovered {
+                over_end(mut v, ground, 7.0) { mut v =>
+                    if run_pick(list, a.path) is .Some(r) { row_act(m, mut v, p, "run", "play", "g", "Run · ${list[r.0].cmds[r.1].label}", .Act(.There { path: pr.path.clone(), id: list[r.0].id.clone(), line: list[r.0].cmds[r.1].line.clone() })) }
+                    if deploy_pick(list, a.path) is .Some(r) { row_act(m, mut v, p, "ship", "rocket", "i", "Deploy · ${list[r.0].cmds[r.1].label}", .Act(.There { path: pr.path.clone(), id: list[r.0].id.clone(), line: list[r.0].cmds[r.1].line.clone() })) }
+                    row_act(m, mut v, p, "file", "file-cog", "i", "Open config", .ViewFile(list[0].file.clone()))
+                }
+            }
+        }
+        hint(mut v, "$rel · $kinds", 0)
+    }
+}
+
+priv fn row_act(m: Model, mut v: ui.View<Msg>, p: Palette, key: str, icon: str, tone: str, label: str, msg: Msg) {
+    v.row(key, ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        lucide(m, mut v, "i", icon, 14.0, 12.0, tone)
+    }
+    hint(mut v, label, 0)
+}
+
+/// Where the first project's row is in the window, with the list at its top.
+priv const LIST_TOP: f32 = 146.0
+
+/// The projects of the workspace shown that the filter keeps; the one in front always shows.
+pub fn listed(m: Model) -> Vec<u64> {
+    let only: str = m.prefs.text("project_filter")
+    let out: Vec<u64> = []
+    for i in 0..m.workspaces[m.ws].projects.len() {
+        let path: str = m.workspaces[m.ws].projects[i].path.clone()
+        let keep: bool = path == m.path || only != "Open" && only != "Agents" && only != "Servers" || only == "Servers" && !m.near(path).is_empty()
+        if !keep && only != "Servers" { for t in m.tabs { if t.path == path && !t.home && (only == "Open" || t.agent.smart()) { keep = true; break } } }
+        if keep { out.push(i) }
+    }
+    if m.workspaces[m.ws].how == "MostConnections" {
+        let order: Vec<(u64, u64)> = []
+        for i in out { order.push((m.near(m.workspaces[m.ws].projects[i].path).len(), i)) }
+        order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+        out = []
+        for o in order { out.push(o.1) }
+    }
+    out
+}
+
+priv fn head_button(m: Model, mut v: ui.View<Msg>, p: Palette, key: str, name: str, label: str, on: bool, msg: Msg) {
+    v.row(key, ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        lucide(m, mut v, "i", name, 18.0, 13.0, if on { "a" } else { "f" })
+    }
+    hint(mut v, label, 0)
+}
+
+/// A larger, thinner + than the icon's.
+priv fn thin_plus(mut v: ui.View<Msg>, p: Palette, key: str, label: str, msg: Msg) {
+    v.stack(key, ui.Box { w: fixed(26.0), h: fixed(26.0), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.strong), pressed_bg: .Some(p.hover) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        let st = v.style(ui.Style { corners: .Capsule, bg: .Some(p.icon) })
+        v.row("a", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center }) { mut v => v.rect("r", ui.Box { w: fixed(12.0), h: fixed(1.1), style: st }) }
+        v.row("b", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center }) { mut v => v.rect("r", ui.Box { w: fixed(1.1), h: fixed(12.0), style: st }) }
+    }
+    hint(mut v, label, 0)
+}
+
+priv fn draw_sidebar(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let ws = m.workspaces[m.ws]
+    v.col("side", ui.Box { w: fixed(m.left_w), h: .Fill }) { mut v =>
+        let (sx, shows) = m.swipe_l.place(if m.workspaces.len() < 2 { 0.12 } else { 0.45 }, m.now_ns)
+        moved(mut v, m.left_w, sx, shows) { mut v =>
+            v.row("ws", ui.Box { h: fixed(36.0), align: .Center, gap: 2.0, pad: ui.Insets { left: 10.0, right: 12.0 } }) { mut v =>
+                v.row("i", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                    if ws.icon.is_empty() { lucide(m, mut v, "i", "layout-grid", 16.0, 15.0, "i") } else { v.text("e", ws.icon, ink(mut v, p.text, 14.0, ui.FACE_REGULAR)) }
+                }
+                v.row("n", ui.Box { w: .Hug, h: fixed(24.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(3.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+                    v.on_click(.Workspaces)
+                    v.describe_label("Switch workspace")
+                    let w: f32 = std.num.min(v.measure_text(ws.name, ui.Font.sized(13.5, ui.FACE_REGULAR)) + 1.0, m.left_w - 60.0)
+                    v.text_box("t", ws.name, fixed(w), .Hug, ink(mut v, p.text, 13.5, ui.FACE_REGULAR))
+                }
+                hint(mut v, "Switch workspace", 0)
+            }
+            v.scroll("list${m.ws}", ui.Box { h: .Fill, gap: 0.0, pad: ui.Insets { left: 4.0, right: 4.0, bottom: 12.0 } }) { mut v =>
+                v.row("goals", ui.Box { h: fixed(34.0), pad: ui.Insets { top: 4.0 } }) { mut v =>
+                    let st = v.style(ui.Style { radius: 8.0, bg: if m.goals { .Some(p.row_active) } else { .None }, hover_bg: .Some(if m.goals { p.row_active } else { p.row_hover }), pressed_bg: .Some(p.row_active) })
+                    v.row("r", ui.Box { h: fixed(30.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+                        v.on_click(.Goals)
+                        v.describe_label("Goals")
+                        lucide(m, mut v, "i", "goal", 22.0, 15.0, if m.goals { "t" } else { "i" })
+                        v.text_box("t", "Goals", .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                        let open: u64 = 0
+                        for pr in m.workspaces[0].projects { if pr.goal is .Some(g) { if !g.reached { open += 1 } } }
+                        if open > 0 { v.text("c", "$open / ${m.prefs.text("max_open_goals")}", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+                    }
+                }
+                v.row("head", ui.Box { h: fixed(32.0), pad: ui.Insets { top: 4.0 } }) { mut v =>
+                    v.row("r", ui.Box { h: fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 6.0, right: 4.0 } }) { mut v =>
+                        v.on_click(.FoldAll)
+                        v.describe_label("Projects")
+                        v.text("t", "Projects", ink(mut v, p.muted, 13.0, ui.FACE_REGULAR))
+                        if m.folded || v.hover_within(v.scope_id()) { lucide(m, mut v, "c", if m.folded { "chevron-right" } else { "chevron-down" }, 12.0, 12.0, "f") }
+                        if m.folded { v.text("n", "${ws.projects.len()}", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+                        v.space()
+                        // In the accent while the list isn't the plain one, so a shortened list never looks whole.
+                        let sorted: bool = ws.how != "Manual"
+                        let some: bool = m.prefs.text("project_filter") == "Open" || m.prefs.text("project_filter") == "Agents" || m.prefs.text("project_filter") == "Servers"
+                        if !m.folded && (some || m.menu is .Some(_) || m.mouse_x > 0.0 && m.mouse_x < m.left_w + GAP + 6.0 && m.mouse_y > TITLE_H && m.mouse_y < m.win_h - BOTTOM_H) {
+                            head_button(m, mut v, p, "sort", "arrow-up-down", "Sort projects", sorted, .SortBy)
+                            head_button(m, mut v, p, "some", "funnel", "Show only…", some, .ShowOnly)
+                        }
+                        thin_plus(mut v, p, "add", "Add a project folder  ⌘O", .AddFolder)
+                    }
+                }
+                if !m.folded {
+                    let places: Vec<u64> = listed(m)
+                    let tops: Vec<f32> = []
+                    let y: f32 = 0.0
+                    for i in places { tops.push(y); y += 31.0 + 30.0 * kids(m, ws.projects[i]).to_f32() }
+                    for i in places {
+                        let pr = ws.projects[i]
+                        v.spacer("gap$i", .Fill, fixed(1.0))
+                        draw_project(m, p, i, pr, tops, places, mut v)
+                        if m.unfolded.contains(pr.path) { draw_kids(m, p, pr, mut v) }
+                    }
+                    if places.is_empty() {
+                        v.row("none", ui.Box { h: fixed(30.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+                            let bare: bool = ws.projects.is_empty()
+                            v.on_click(if bare { .AddFolder } else { .Choose { key: "project_filter", value: "All" } })
+                            v.describe_label(if bare { "Add a project folder" } else { "Show every project" })
+                            lucide(m, mut v, "i", if bare { "folder-plus" } else { "funnel" }, 22.0, 13.0, if bare { "i" } else { "f" })
+                            v.text_box("t", if bare { "Add a project folder" } else { "No project matches · Show all" }, .Fill, .Hug, ink(mut v, p.muted, 12.5, ui.FACE_REGULAR))
+                        }
+                    }
+                }
+                draw_connections(m, p, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_tab(m: Model, p: Palette, t: Tab, on: bool, k: u64, widths: Vec<f32>, pad: f32, bar_x: f32, closes: bool, mut v: ui.View<Msg>) {
+    let hovered: bool = v.hover_within(v.scope_id().index(t.id)) && m.drag is .None
+    let busy: bool = t.busy(m.now_ns)
+    let held: bool = match m.drag { .Some(d) => d.id == t.id, .None => false }
+    let dropped: bool = match m.drag { .Some(d) => d.dropped_ns > 0, .None => false }
+    let st = v.style(ui.Style { clip_children: true, bg: if held { .Some(p.card) } else { .None } })
+    v.stack_ix(t.id, ui.Box { w: fixed(widths[k]), h: fixed(TABS_H - 3.0), style: st }) { mut v =>
+        v.on_click(.Select(t.id))
+        v.on_right_click(.TabMenu(t.id))
+        v.describe_label(t.title)
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .Cancel { return .Some(.TabDrop) }
+            if ev.kind is .End { return .Some(if held && !dropped || ev.dx >= 4.0 || ev.dx <= -4.0 { .TabDrop } else { .Select(t.id) }) }
+            if m.drag is .None && ev.dx < 4.0 && ev.dx > -4.0 { return .None }
+            let sum: f32 = 0.0
+            for w in widths { sum += w }
+            let at: f32 = std.num.clamp(ev.rect.x - bar_x + ev.dx, 0.0, std.num.max(sum - widths[k], 0.0))
+            .Some(.TabDrag { id: t.id, at, slot: tab_slot(widths, k, at) })
+        })
+        v.row("r", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+            // Without its icon the name gets the room, and the dot still says what the agent does.
+            let bare: bool = t.agent.smart() && !m.prefs.on("tab_agent_icons")
+            let marked: bool = busy || t.waits() || t.unsaved()
+            if bare { if marked { v.rect("dot", ui.Box { w: fixed(7.0), h: fixed(7.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(if busy { p.accent } else { p.warning }) }) }) } } else {
+            v.stack("ic", ui.Box { w: fixed(18.0), h: fixed(18.0) }) { mut v =>
+                v.row("at", ui.Box { w: fixed(18.0), h: fixed(18.0), align: .Center }) { mut v =>
+                    if t.home { avatar(m, p, mut v, current(m), 15.0) }
+                    else if !t.tool.is_empty() { if m.tool(t.path, t.tool) is .Some(k) { tool_logo(m, mut v, "i", k, 15.0) } }
+                    else if t.agent == .Shell || t.agent == .Viewer { lucide(m, mut v, "i", if t.agent == .Shell { "square-terminal" } else if t.far is .Some(_) || t.title.starts_with("SSH · ") { "server" } else if t.diff is .Some(_) { "file-diff" } else if t.graph is .Some(_) { "git-graph" } else { "file-text" }, 16.0, 16.0, if on { "t" } else { "f" }) }
+                    else { agent_icon(m, mut v, "i", t.agent, 16.0) }
+                }
+                if marked {
+                    v.row("dot", ui.Box { h: fixed(7.0), justify: .End }) { mut v =>
+                        v.rect("d", ui.Box { w: fixed(7.0), h: fixed(7.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(if busy { p.accent } else { p.warning }), border_w: 1.0, border: .Some(p.card) }) })
+                    }
+                }
+            }
+            }
+            v.text_box("n", t.title, .Fill, .Hug, ink(mut v, if t.waits() && !busy { p.warning } else if on { p.text } else { p.muted }, 13.0, ui.FACE_REGULAR))
+        }
+        // Over the end of the tab, so the title keeps its width.
+        if hovered && closes { over_end(mut v, p.card, 0.0) { mut v => icon_button(m, mut v, p, "b", "x", "Close tab  ⌘W", 18.0, .Close(t.id)) } }
+    }
+    hint(mut v, if t.live == ASKING && !t.ask.is_empty() { "${t.title} · ${t.ask}" } else { t.title }, t.id)
+}
+
+priv fn draw_tabs(m: Model, p: Palette, room: f32, mut v: ui.View<Msg>) {
+    let ids: Vec<u64> = []
+    let widths: Vec<f32> = []
+    let sum: f32 = 0.0
+    let front: u64 = m.active() ?? std.u64.MAX
+    for i in 0..m.tabs.len() {
+        if m.tabs[i].path != m.path { continue }
+        ids.push(i)
+        let w: f32 = std.num.clamp(v.measure_text(m.tabs[i].title, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0, 8.0, TAB_MAX)
+        widths.push(w)
+        sum += w
+    }
+    // The space beside the names goes first, then the names get shorter.
+    let alone: bool = ids.len() == 1 && m.tabs[ids[0]].home
+    let space: f32 = std.num.max(room - 60.0, 40.0)
+    let names: f32 = sum
+    let pad: f32 = 8.0
+    for tight in [8.0f32, 6.0, 5.0, 4.0] {
+        pad = tight
+        sum = 0.0
+        for w in widths { sum += std.num.min(w + 24.0 + tight * 2.0, TAB_MAX) }
+        if sum <= space { break }
+    }
+    let _ = names
+    let fit: f32 = std.num.min(1.0, space / std.num.max(sum, 1.0))
+    for w in mut widths { w = std.num.min(w + 24.0 + pad * 2.0, TAB_MAX) * fit }
+    let (card_x, _, _, _) = m.card()
+    let bar_x: f32 = card_x + 9.0
+    v.row("bar", ui.Box { h: fixed(TABS_H), gap: 2.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0, top: 3.0 } }) { mut v =>
+        v.stack("tabs", ui.Box { w: fixed(sum * fit), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            let line_x: f32 = 0.0
+            let line_w: f32 = 0.0
+            // The one under the pointer is drawn last, over the others.
+            for above in [false, true] {
+                let x: f32 = 0.0
+                for k in 0..ids.len() {
+                    let t = m.tabs[ids[k]]
+                    let held: Option<Drag> = match m.drag { .Some(d) if d.id == t.id => .Some(d), _ => .None }
+                    if (held is .Some(_)) == above {
+                        let at: f32 = v.spring("x${t.id}", x, motion.GLIDE)
+                        if held is .Some(d) {
+                            // Let go, it settles into its place.
+                            let done: f32 = if d.dropped_ns == 0 { 0.0 } else { std.num.min(m.now_ns.saturating_sub(d.dropped_ns).to_f32() / DROP_NS.to_f32(), 1.0) }
+                            at = d.at + (x - d.at) * done
+                        }
+                        if ids[k] == front { line_x = at; line_w = widths[k] }
+                        v.row("lane${t.id}", ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(at, 0.0) } }) { mut v =>
+                            draw_tab(m, p, t, ids[k] == front, k, widths, pad, bar_x, !alone, mut v)
+                        }
+                    }
+                    x += widths[k]
+                }
+            }
+            if line_w > 0.0 {
+                // One line that slides to the tab in front. Keyed by project, so changing projects doesn't slide it.
+                let to: f32 = line_x + pad
+                let at: f32 = v.spring("x${m.path}", to, motion.GLIDE)
+                if m.drag is .Some(_) { at = to }
+                let w: f32 = v.spring("w${m.path}", std.num.max(line_w - pad * 2.0, 8.0), motion.GLIDE)
+                v.col("line", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                    v.row("at", ui.Box { h: fixed(2.0) }) { mut v =>
+                        v.spacer("gap", fixed(std.num.max(at, 0.0)), fixed(2.0))
+                        v.rect("l", ui.Box { w: fixed(std.num.max(w, 1.0)), h: fixed(2.0), style: v.style(ui.Style { radius: 1.0, bg: .Some(p.text) }) })
+                    }
+                }
+                v.decorative()
+            }
+        }
+        // Right after the last tab: the kind opened last, and the others behind the arrow. One control in two halves.
+        v.row("new", ui.Box { w: .Hug, h: fixed(22.0), align: .Center }) { mut v =>
+            let on: bool = v.hover_within(v.scope_id())
+            for half in [0u64, 1u64] {
+                let r: ui.CornerRadii = if half == 0 { ui.CornerRadii { tl: 6.0, tr: 0.0, br: 0.0, bl: 6.0 } } else { ui.CornerRadii { tl: 0.0, tr: 6.0, br: 6.0, bl: 0.0 } }
+                let st = v.style(ui.Style { radii: .Some(r), bg: if on { .Some(p.card_press) } else { .None }, pressed_bg: .Some(p.press) })
+                v.row_ix(half, ui.Box { w: fixed(if half == 0 { 22.0 } else { 14.0 }), h: fixed(22.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                    v.on_click(if half == 0 { .New(m.last_new) } else { .Kinds })
+                    v.describe_label(if half == 0 { "New ${m.last_new.label()} tab" } else { "Other agents and terminals" })
+                    if half == 0 { agent_icon(m, mut v, "i", m.last_new, 13.0) } else { lucide(m, mut v, "i", "chevron-down", 10.0, 10.0, "f") }
+                }
+                hint(mut v, if half == 0 { "New ${m.last_new.label()} tab  ⌘T" } else { "Other agents and terminals" }, 0)
+            }
+        }
+    }
+}
+
+/// The projects with agents, behind the card: the front strip has room for a name, the next shows its edge.
+priv fn draw_deck(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let (_, _, w, _) = m.card()
+    let n: u64 = m.strips()
+    let room: f32 = deck_room(n)
+    for back in 0..n {
+        let k: u64 = n - 1 - back
+        let c = m.deck[k]
+        let kf: f32 = k.to_f32()
+        let side: f32 = 12.0 * (kf + 1.0)
+        let up: f32 = v.spring("u${c.path}", if v.hover_within(v.scope_id().child("d${c.path}").child("s")) { 3.0 } else { 0.0 }, motion.GLIDE)
+        let dot: ui.Color = match c.rank { 0 => p.warning, 1 => p.success, _ => p.faint }
+        v.row("d${c.path}", ui.Box { w: fixed(w), pad: ui.Insets { left: side, right: side, top: std.num.max(room - DECK_EDGE - DECK_STEP * kf - up, 0.0) } }) { mut v =>
+            let st = v.style(ui.Style { radius: 12.0, bg: .Some(p.peek), border_w: 1.0, border: .Some(p.peek_line), opacity: 1.0 - 0.14 * kf, shadow_blur: 8.0, shadow_dy: 1.0, shadow_alpha: 0.04 })
+            v.col("s", ui.Box { h: fixed(DECK_EDGE + DECK_STEP * kf + 14.0 + up), style: st }) { mut v =>
+                v.on_click(.Go { path: c.path.clone(), tab: c.tab })
+                v.describe_label(c.name)
+                if k == 0 {
+                    v.row("r", ui.Box { h: fixed(DECK_EDGE - 2.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 10.0, right: 12.0 } }) { mut v =>
+                        avatar(m, p, mut v, project_at(m, c.path), 14.0)
+                        v.text("n", c.name, ink(mut v, p.text, 12.0, ui.FACE_REGULAR))
+                        let place: str = workspace_of(m, c.path)
+                        if place.is_empty() { v.space() } else { v.text_box("w", place, .Fill, .Hug, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+                        if c.count > 1 { v.text("c", "${c.count}", ink(mut v, p.muted, 11.0, ui.FACE_REGULAR)) }
+                        if c.rank == 1 { ui.kit.spinner(mut v, "s", 10.0, p.muted) } else { v.rect("d", ui.Box { w: fixed(6.0), h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(dot) }) }) }
+                    }
+                } else {
+                    v.row("r", ui.Box { h: fixed(DECK_STEP), gap: 5.0, align: .Center, justify: .End, pad: ui.Insets { right: 14.0 } }) { mut v =>
+                        if m.deck.len() > 2 { v.text("more", "+${m.deck.len() - 2}", ink(mut v, p.faint, 9.0, ui.FACE_REGULAR)) }
+                        v.rect("d", ui.Box { w: fixed(6.0), h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(dot) }) })
+                    }
+                }
+            }
+            hint(mut v, if c.title.is_empty() { "Switch to ${c.name}" } else { "Switch to ${c.name} · ${c.title}" }, 0)
+        }
+    }
+}
+
+priv fn project_at(m: Model, path: str) -> Project {
+    for w in m.workspaces { for pr in w.projects { if pr.path == path { return pr.clone() } } }
+    Project { name: base_name(path), path: path.clone() }
+}
+
+/// The workspace a project belongs to, for a strip that comes from another one.
+priv fn workspace_of(m: Model, path: str) -> str {
+    for i in 1..m.workspaces.len() { for pr in m.workspaces[i].projects { if pr.path == path { return m.workspaces[i].name.clone() } } }
+    m.workspaces[0].name.clone()
+}
+
+/// What the deck holds, from the tabs: projects with an agent, what waits for you first, then the one used last.
+pub fn deck_of(m: Model) -> Vec<Card> {
+    // Every workspace's, or only what the one in the sidebar holds.
+    let near: bool = m.prefs.text("deck_scope") != "workspace" || m.ws >= m.workspaces.len()
+    let here: Vec<str> = []
+    if !near { for pr in m.workspaces[m.ws].projects { here.push(pr.path.clone()) } }
+    let out: Vec<Card> = []
+    let used: Vec<u64> = []
+    for t in m.tabs {
+        if t.exited || !t.agent.smart() || t.path == m.path || !near && !here.contains(t.path) { continue }
+        let rank: u64 = if t.busy(m.now_ns) { 1 } else if t.waits() { 0 } else { 2 }
+        let at: u64 = out.len()
+        for k in 0..out.len() { if out[k].path == t.path { at = k } }
+        if at == out.len() {
+            out.push(Card { path: t.path.clone(), name: name_of(m, t.path), rank, count: 1, tab: t.id, title: t.title.clone() })
+            used.push(t.used)
+            continue
+        }
+        let better: bool = rank < out[at].rank
+        out[at] = Card { count: out[at].count + 1, rank: if better { rank } else { out[at].rank }, tab: if better { t.id } else { out[at].tab }, title: if better { t.title.clone() } else { out[at].title.clone() }, path: t.path.clone(), name: out[at].name.clone() }
+        if t.used > used[at] { used[at] = t.used }
+    }
+    let order: Vec<(bool, u64, u64)> = []
+    for k in 0..out.len() { order.push((out[k].rank == 0, used[k], k)) }
+    order.sort_by { a, b => if a.0 != b.0 { return if a.0 { .Less } else { .Greater } }
+        if a.1 != b.1 { return if a.1 > b.1 { .Less } else { .Greater } }
+        if a.2 < b.2 { .Less } else { .Greater } }
+    let done: Vec<Card> = []
+    for o in order { done.push(out[o.2].clone()) }
+    done
+}
+
+/// Every project with agents as a card with its sessions, in the deck's order.
+priv fn draw_grid(m: Model, p: Palette, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let paths: Vec<str> = []
+    if !m.path.is_empty() { for t in m.tabs { if t.path == m.path && t.agent.smart() { paths.push(m.path.clone()); break } } }
+    for c in m.deck { paths.push(c.path.clone()) }
+    let cols: u64 = std.num.clamp(((w - 12.0) / 292.0).to_u64(), 1, 6)
+    let cell: f32 = (w - 24.0 - 12.0 * (cols - 1).to_f32()) / cols.to_f32()
+    v.col("grid", ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
+        v.row("head", ui.Box { h: fixed(30.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            v.text_box("t", if paths.len() == 1 { "1 project with agents" } else { "${paths.len()} projects with agents" }, .Fill, .Hug, ink(mut v, p.text, 11.0, ui.FACE_REGULAR))
+            v.text("e", "Click a card to open it · Esc closes", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+        }
+        v.scroll("page", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+            let rows: u64 = (paths.len() + cols - 1) / cols
+            for r in 0..rows {
+                v.row_ix(r, ui.Box { gap: 12.0 }) { mut v =>
+                    for c in 0..cols {
+                        let k: u64 = r * cols + c
+                        if k >= paths.len() { continue }
+                        let pr = project_at(m, paths[k])
+                        let st = v.style(ui.Style { radius: 12.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border), clip_children: true })
+                        v.col_ix(k, ui.Box { w: fixed(cell), h: fixed(166.0), pad: ui.Insets.all(8.0), style: st }) { mut v =>
+                            v.on_click(.Go { path: pr.path.clone(), tab: 0 })
+                            v.describe_label(pr.name)
+                            v.row("h", ui.Box { h: fixed(26.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                                avatar(m, p, mut v, pr, 18.0)
+                                v.text_box("n", pr.name, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                            }
+                            let shown: u64 = 0
+                            for t in m.tabs {
+                                if t.path != pr.path || !t.agent.smart() { continue }
+                                shown += 1
+                                if shown > 4 { continue }
+                                let busy: bool = t.busy(m.now_ns)
+                                v.row_ix(t.id, ui.Box { h: fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press), clip_children: true }) }) { mut v =>
+                                    v.on_click(.Go { path: pr.path.clone(), tab: t.id })
+                                    v.describe_label(t.title)
+                                    agent_icon(m, mut v, "i", t.agent, 14.0)
+                                    v.text_box("n", t.title, .Fill, .Hug, ink(mut v, if t.waits() && !busy { p.warning } else { p.muted }, 12.0, ui.FACE_REGULAR))
+                                    if busy { ui.kit.spinner(mut v, "s", 10.0, p.muted) }
+                                }
+                            }
+                            if shown > 4 { note(mut v, p, "more", "${shown - 4} more") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Each project's goal and how far it is.
+priv fn draw_goals(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    v.scroll("goals", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("head", ui.Box { h: fixed(34.0), gap: 8.0, align: .Center }) { mut v => v.text("t", "Goals", ink(mut v, p.text, 17.0, ui.FACE_BOLD)) }
+        let any: bool = false
+        for reached in [false, true] {
+            for pr in m.workspaces[0].projects {
+                let .Some(g) = pr.goal else { continue }
+                if g.reached != reached { continue }
+                any = true
+                v.row("g${pr.path}", ui.Box { h: fixed(46.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press), opacity: if reached { 0.55 } else { 1.0 } }) }) { mut v =>
+                    v.on_click(.Go { path: pr.path.clone(), tab: 0 })
+                    v.describe_label(g.title)
+                    avatar(m, p, mut v, pr, 22.0)
+                    v.col("t", ui.Box { gap: 6.0 }) { mut v =>
+                        v.text_box("a", g.title, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                        v.text_box("b", if g.due.is_empty() { pr.name.clone() } else { "${pr.name} · due ${g.due}" }, .Fill, .Hug, ink(mut v, p.muted, 11.5, ui.FACE_REGULAR))
+                    }
+                    if g.steps > 0 {
+                        v.text("n", "${g.done} / ${g.steps}", ink(mut v, p.muted, 11.5, ui.FACE_REGULAR))
+                        v.stack("bar", ui.Box { w: fixed(90.0), h: fixed(4.0), style: v.style(ui.Style { radius: 2.0, bg: .Some(p.card_press), clip_children: true }) }) { mut v =>
+                            v.rect("f", ui.Box { w: fixed(std.num.max(90.0 * g.done.to_f32() / g.steps.to_f32(), 0.5)), h: fixed(4.0), style: v.style(ui.Style { radius: 2.0, bg: .Some(p.accent) }) })
+                        }
+                    }
+                }
+            }
+        }
+        if !any { note(mut v, p, "none", "No project has a goal yet. A goal is kept in the project's .parcel/goal.md") }
+    }
+}
+
+priv fn draw_card(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let (_, _, w, h) = m.card()
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.card_line), clip_children: true, shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: if p.dark { 0.28 } else { 0.09 } })
+    let (_, _, pw, ph) = m.pane()
+    v.col("card", ui.Box { w: fixed(w), h: fixed(h), pad: ui.Insets.all(1.0), style: st }) { mut v =>
+        let any: bool = false
+        for t in m.tabs { if t.path == m.path { any = true; break } }
+        if m.start > 0 { draw_start(m, p, w - 2.0, h - 2.0, mut v); return }
+        if any && !m.goals && !m.disk.open { draw_tabs(m, p, w - 2.0, mut v) }
+        if m.disk.open { draw_disk(m, p, mut v); return }
+        if m.goals { draw_goals(m, p, mut v); return }
+        match m.active() {
+            .Some(i) => {
+                if m.tabs[i].edit is .Some(_) { draw_file_bar(m, p, i, pw, mut v) }
+                v.stack("pane${m.tabs[i].id}", ui.Box { w: fixed(pw), h: fixed(ph), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    if m.tabs[i].home { v.col("home", ui.Box { w: fixed(pw), h: fixed(ph) }) { mut v => draw_home(m, p, pw, mut v) } } else if !m.tabs[i].tool.is_empty() { draw_tool(m, p, m.tabs[i].tool, pw, mut v) } else if m.tabs[i].far is .Some(f) { draw_far(m, p, m.tabs[i], f, pw, ph, mut v) } else if !m.tabs[i].sight.is_empty() { draw_sight(m, p, m.tabs[i], pw, ph, mut v) } else if m.tabs[i].rich { draw_page(m, p, m.tabs[i], pw, ph, mut v) } else if m.tabs[i].diff is .Some(d) { draw_diff(m, p, m.tabs[i], d, pw, ph, mut v) } else if m.tabs[i].graph is .Some(g) { draw_graph_tab(m, p, m.tabs[i], g, pw, ph, mut v) } else if m.tabs[i].chat.on { draw_chat(m, p, m.tabs[i], pw, ph, mut v) } else { ui.terminal.view_pane(m.tabs[i].pane, mut v) }
+                    if m.tabs[i].can_chat() { draw_switch(m, p, m.tabs[i], mut v) }
+                }
+            }
+            .None => v.col("home", ui.Box { w: fixed(pw), h: fixed(std.num.max(if any { ph } else { ph + TABS_H }, 40.0)), style: v.style(ui.Style { clip_children: true }) }) { mut v => draw_home(m, p, pw, mut v) }
+        }
+    }
+}
+
+/// The bottom terminal: its tabs, then the terminal itself.
+/// The bottom terminal: its tabs, then the terminal itself, on the window's own ground.
+priv fn draw_dock(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let key: str = dock_key(m.path)
+    let (_, _, w, h) = m.dock_pane()
+    let front: Option<u64> = m.dock_tab()
+    v.col("dock", ui.Box { w: fixed(w), h: fixed((m.dock_room() + DOCK_GAP) * m.dock.open), pad: ui.Insets { top: DOCK_GAP }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.row("head", ui.Box { h: fixed(DOCK_HEAD), gap: 2.0, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            for i in 0..m.tabs.len() {
+                let t = m.tabs[i]
+                if t.path != key { continue }
+                let on: bool = front == .Some(i)
+                let hovered: bool = v.hover_within(v.scope_id().index(t.id))
+                let tw: f32 = std.num.clamp(v.measure_text(t.title, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 60.0, 64.0, 180.0)
+                let ground: ui.Color = if on { p.row_active } else { p.row_hover }
+                let st = v.style(ui.Style { radius: 6.0, clip_children: true, bg: if on { .Some(p.row_active) } else { .None }, hover_bg: .Some(ground) })
+                v.stack_ix(t.id, ui.Box { w: fixed(tw), h: fixed(24.0), style: st }) { mut v =>
+                    v.on_click(.DockPick(t.id))
+                    v.describe_label(t.title)
+                    v.row("r", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        if !t.run.is_empty() && !t.exited { ui.kit.spinner(mut v, "i", 11.0, p.icon) } else { lucide(m, mut v, "i", "square-terminal", 12.0, 12.0, "i") }
+                        v.text_box("n", t.title, .Fill, .Hug, ink(mut v, if on { p.text } else { p.muted }, 12.0, ui.FACE_REGULAR))
+                        if on && !hovered { v.spacer("x", fixed(12.0), fixed(12.0)) }
+                    }
+                    if hovered || on { over_end(mut v, ground, 6.0) { mut v => icon_button(m, mut v, p, "b", "x", "Close terminal", 18.0, .Close(t.id)) } }
+                }
+                hint(mut v, if t.live == ASKING && !t.ask.is_empty() { "${t.title} · ${t.ask}" } else { t.title }, t.id)
+            }
+            icon_button(m, mut v, p, "new", "plus", "New terminal", 24.0, .DockNew)
+            v.space()
+            icon_button(m, mut v, p, "hide", "x", "Hide terminal  ⌃`", 22.0, .Dock)
+        }
+        if front is .Some(i) {
+            v.stack("pane${m.tabs[i].id}", ui.Box { w: fixed(w), h: fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v => ui.terminal.view_pane(m.tabs[i].pane, mut v) }
+        }
+    }
+}
+
+/// Parcel's segmented control: one pill that slides to the chosen page.
+priv fn segmented(mut v: ui.View<Msg>, p: Palette, pt: f32, labels: Vec<str>, chosen: u64, send: |u64| -> Msg) {
+    let widths: Vec<f32> = []
+    let sum: f32 = 0.0
+    let x: f32 = 0.0
+    for i in 0..labels.len() {
+        let w: f32 = v.measure_text(labels[i], ui.Font.sized(pt, ui.FACE_REGULAR)) + 16.0
+        if i < chosen { x += w + 4.0 }
+        widths.push(w)
+        sum += w + (if i > 0 { 4.0 } else { 0.0 })
+    }
+    v.stack("seg", ui.Box { w: fixed(sum), h: fixed(24.0) }) { mut v =>
+        let at: f32 = v.spring("x", x, motion.MORPH)
+        let w: f32 = v.spring("w", widths[chosen], motion.MORPH)
+        v.row("under", ui.Box { h: fixed(24.0) }) { mut v =>
+            v.spacer("gap", fixed(std.num.max(at, 0.0)), fixed(24.0))
+            v.rect("pill", ui.Box { w: fixed(std.num.max(w, 1.0)), h: fixed(24.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.05 }) })
+        }
+        v.decorative()
+        v.row("items", ui.Box { h: fixed(24.0), gap: 4.0 }) { mut v =>
+            for i in 0..labels.len() {
+                v.row_ix(i, ui.Box { w: fixed(widths[i]), h: fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(send(i))
+                    v.describe_label(labels[i])
+                    v.text("t", labels[i], ink(mut v, if i == chosen { p.text } else { p.muted }, pt, ui.FACE_REGULAR))
+                }
+            }
+        }
+    }
+}
+
+/// The same with a ground of its own, for a choice that stands among other things.
+priv fn tracked(mut v: ui.View<Msg>, p: Palette, key: str, pt: f32, ground: ui.Color, labels: Vec<str>, chosen: u64, send: |u64| -> Msg) {
+    let h: f32 = pt + 9.0
+    let widths: Vec<f32> = []
+    let x: f32 = 2.0
+    let sum: f32 = 2.0
+    for i in 0..labels.len() {
+        let w: f32 = v.measure_text(labels[i], ui.Font.sized(pt, ui.FACE_REGULAR)) + 16.0
+        if i < chosen { x += w + 2.0 }
+        widths.push(w)
+        sum += w + 2.0
+    }
+    v.stack(key, ui.Box { w: fixed(sum), h: fixed(h + 4.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(ground) }) }) { mut v =>
+        let at: f32 = v.spring("x", x, motion.MORPH)
+        let w: f32 = v.spring("w", widths[chosen], motion.MORPH)
+        v.row("under", ui.Box { h: fixed(h + 4.0), pad: ui.Insets { left: std.num.max(at, 0.0), top: 2.0 } }) { mut v =>
+            v.rect("pill", ui.Box { w: fixed(std.num.max(w, 1.0)), h: fixed(h), style: v.style(ui.Style { radius: 6.0, bg: .Some(p.card), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: if p.dark { 0.3 } else { 0.08 } }) })
+        }
+        v.decorative()
+        v.row("items", ui.Box { h: fixed(h + 4.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            for i in 0..labels.len() {
+                v.row_ix(i, ui.Box { w: fixed(widths[i]), h: fixed(h), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(send(i))
+                    v.describe_label(labels[i])
+                    v.text("t", labels[i], ink(mut v, if i == chosen { p.text } else { p.muted }, pt, ui.FACE_REGULAR))
+                }
+            }
+        }
+    }
+}
+
+priv fn note(mut v: ui.View<Msg>, p: Palette, key: str, text: str) {
+    v.row(key, ui.Box { h: fixed(30.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.text_box("t", text, .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+/// The field over the files, for scenes to give the keys to.
+pub fn answer_field(m: Model) -> ui.Id {
+    let at: ui.Id = if m.right.open > 0.0 { ui.Id.root().child("root").child("main").child("body").child("r") } else { ui.Id.root().child("root").child("peek-r").child("card") }
+    at.child("right").child("in").child("c").child("ask").child("box").child(ANSWER_KEY)
+}
+/// The sidebar's list, for how far it is scrolled.
+pub fn projects_list(m: Model) -> ui.Id {
+    let at: ui.Id = if m.left.open > 0.0 { ui.Id.root().child("root").child("main").child("body").child("l") } else { ui.Id.root().child("root").child("peek-l").child("card") }
+    at.child("side").child("in").child("c").child("list${m.ws}")
+}
+
+/// Content that follows a swipe, or slides in after one, `x` beside its place.
+priv fn moved(mut v: ui.View<Msg>, w: f32, x: f32, shows: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.row("in", ui.Box { w: fixed(w), h: .Fill, justify: if x < 0.0 { .End } else { .Start }, pad: ui.Insets { left: std.num.max(x, 0.0), right: std.num.max(-x, 0.0) }, style: v.style(ui.Style { clip_children: x != 0.0, opacity: shows }) }) { mut v =>
+        v.col("c", ui.Box { w: fixed(w), h: .Fill }) { mut v => body(mut v) }
+    }
+}
+pub const ANSWER_KEY: str = "answer"
+
+/// What stands over the tree: the files opened last with the buttons, or the field one of them opened.
+priv fn draw_files_top(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    draw_files_bar(m, p, mut v)
+    if !m.note.is_empty() {
+        v.row("note", ui.Box { h: fixed(24.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text_box("t", m.note, .Fill, .Hug, ink(mut v, p.danger, 12.0, ui.FACE_REGULAR)) }
+    }
+}
+
+priv fn draw_files_bar(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    if m.asking > 0 {
+        v.row("ask", ui.Box { h: fixed(36.0), pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 2.0 } }) { mut v =>
+            v.row("box", ui.Box { h: fixed(30.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+                lucide(m, mut v, "i", match m.asking { 1 => "file-plus", 2 => "folder-plus", 4 => "pencil", _ => "search" }, 14.0, 13.0, "i")
+                let st = v.style(ui.Style { pad: ui.Insets.xy(2.0, 2.0), bg: .Some(p.card), color: .Some(if m.answer.value.is_empty() && m.answer.marked_line.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+                v.text_field(ANSWER_KEY, if m.asking == 4 { "New name" } else if m.asking == 3 { "Search files" } else if m.asking == 5 { "Search commits" } else { "${if m.asking == 1 { "New file" } else { "New folder" }} in ${if m.target.is_empty() { base_name(m.path) } else { base_name(m.target) }}" }, m.answer, ui.FieldSpec { h: fixed(24.0), style: st }, { move c => .Answer(move c) })
+                v.on_key(.Enter, ui.Mods {}, .Answered)
+                icon_button(m, mut v, p, "x", "x", "Close  Esc", 20.0, .Ask(0))
+            }
+        }
+        return
+    }
+    let count: u64 = match m.recent.get_view(m.path) { .Some(r) => r.len(), .None => 0 }
+    v.row("top", ui.Box { h: fixed(28.0), gap: 2.0, align: .Center, pad: ui.Insets { left: 6.0, right: 6.0, top: 2.0 } }) { mut v =>
+        v.row("recent", ui.Box { w: .Hug, h: fixed(22.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.row_hover) }) }) { mut v =>
+            v.on_click(.Recent)
+            v.describe_label("Recent files")
+            lucide(m, mut v, "c", if m.recent_open && count > 0 { "chevron-down" } else { "chevron-right" }, 11.0, 11.0, "f")
+            v.text("t", if count == 0 { "No recent files" } else { "Recent $count" }, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR))
+        }
+        v.space()
+        icon_button(m, mut v, p, "file", "file-plus", "New file", 22.0, .Ask(1))
+        icon_button(m, mut v, p, "folder", "folder-plus", "New folder", 22.0, .Ask(2))
+        if m.tree_open { icon_button(m, mut v, p, "fold", "chevrons-down-up", "Collapse all folders", 22.0, .FoldFiles) }
+        icon_button(m, mut v, p, "find", "search", "Search files", 22.0, .Ask(3))
+    }
+}
+
+/// One file or folder: 26 of shade in a row of 28, so two shaded rows read as two.
+priv fn draw_file(m: Model, p: Palette, mut v: ui.View<Msg>, f: FileRow, under: str, msg: Msg, menu: Option<Msg>) {
+    v.row("f${f.path}", ui.Box { h: fixed(28.0), pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
+        let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active), clip_children: true })
+        v.row("r", ui.Box { h: fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 6.0 + f.depth.to_f32() * 14.0, right: 6.0 }, style: st }) { mut v =>
+            v.on_click(msg.clone())
+            if menu is .Some(k) { v.on_right_click(k.clone()) }
+            v.describe_label(f.name)
+            if f.dir { lucide(m, mut v, "c", if f.open { "chevron-down" } else { "chevron-right" }, 12.0, 12.0, "f") } else { v.spacer("c", fixed(12.0), fixed(12.0)) }
+            picture(m, mut v, "i", f.icon, 15.0)
+            if under.is_empty() { v.text_box("n", f.name, .Fill, .Hug, ink(mut v, p.text, 12.0, ui.FACE_REGULAR)) }
+            else {
+                let w: f32 = std.num.min(v.measure_text(f.name, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 1.0, m.right_w - 70.0)
+                v.text_box("n", f.name, fixed(w), .Hug, ink(mut v, p.text, 12.0, ui.FACE_REGULAR))
+                v.text_box("u", under, .Fill, .Hug, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR))
+            }
+        }
+        if !f.dir { hint(mut v, card_of(f.path), 0) }
+    }
+}
+
+/// The folder of `path` inside the project; empty at its root.
+pub fn folder_in(path: str, root: str) -> str {
+    let name: str = base_name(path)
+    let end: u64 = path.len() - name.len()
+    if !path.starts_with("$root/") || end <= root.len() + 1u64 { return "" }
+    path[(root.len() + 1u64)..(end - 1u64)].clone()
+}
+
+priv fn draw_files(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    if m.asking == 3 && !m.answer.value.trim().is_empty() {
+        for f in m.found { draw_file(m, p, mut v, f, folder_in(f.path, m.path), .ViewFile(f.path.clone()), .None) }
+        if m.found.is_empty() { note(mut v, p, "none", if m.reading { "Reading the project's files…" } else { "No matching files" }) }
+        return
+    }
+    if m.recent_open && m.recent.get_view(m.path) is .Some(list) {
+        if !list.is_empty() {
+            v.col("recents", ui.Box { }) { mut v =>
+                for path in list {
+                    let name: str = base_name(path)
+                    draw_file(m, p, mut v, FileRow { name, path: path.clone(), dir: false, open: false, depth: 0, icon: "lu:${file_symbol(name, false, false)}" }, folder_in(path, m.path), .ViewFile(path.clone()), .None)
+                }
+            }
+            v.col("rule", ui.Box { h: fixed(17.0), justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.rect("l", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) }) }
+        }
+    }
+    for i in 0..m.files.len() { draw_file(m, p, mut v, m.files[i], "", .File(i), .Some(.FileMenu(i))) }
+    if m.files.is_empty() { note(mut v, p, "none", "This folder is empty") }
+}
+
+/// The files of one section, with the old names of renamed ones; files in conflict are left out.
+pub fn paths_of(git: Git, staged: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in git.changes {
+        if c.staged != staged || c.conflict { continue }
+        out.push(c.path.clone())
+        if !c.from.is_empty() { out.push(c.from.clone()) }
+    }
+    out
+}
+
+priv fn text_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, primary: bool, enabled: bool, msg: Msg) {
+    let bg: ui.Color = if primary { p.text } else { p.card }
+    let fg: ui.Color = if primary { p.card } else { p.text }
+    let over: ui.Color = if primary { ui.Color.over_srgb(p.text, p.card, 0.14) } else { p.card_hover }
+    let st = v.style(ui.Style {
+        radius: 7.0, bg: .Some(bg), opacity: if enabled { 1.0 } else { 0.35 }
+        border_w: if primary { 0.0 } else { 1.0 }, border: .Some(p.border)
+        hover_bg: if enabled { .Some(over) } else { .None }, pressed_bg: if enabled { .Some(over) } else { .None }
+    })
+    v.row(key, ui.Box { w: .Hug, h: fixed(26.0), align: .Center, justify: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        if enabled { v.on_click(msg.clone()) }
+        v.describe_label(label)
+        v.text("t", label, ink(mut v, fg, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn draw_right(m: Model, p: Palette, icons: Vec<str>, mut v: ui.View<Msg>) {
+    let none = Git { changes: [], commits: [] }
+    let git = m.git.get_view(m.path) ?? none
+    let page: u64 = m.right_page()
+    v.col("right", ui.Box { w: fixed(m.right_w), h: .Fill }) { mut v =>
+        v.row("head", ui.Box { h: fixed(34.0), align: .Center, justify: .Center }) { mut v =>
+            let tabs: Vec<str> = right_tabs(m, git, mut v)
+            segmented(mut v, p, 11.0, tabs, page, { i => Msg.Page(i) })
+        }
+        let last: u64 = if m.has_tests() { 3 } else { 2 }
+        let (sx, shows) = m.swipe_r.place(0.45, m.now_ns)
+        // Nothing that way: it stays put.
+        if m.swipe_r.come_ns == 0 && (sx < 0.0 && page == last || sx > 0.0 && page == 0) { sx = 0.0; shows = 1.0 }
+        moved(mut v, m.right_w, sx, shows) { mut v =>
+            if page == 0 { draw_files_top(m, p, mut v) }
+            if page == 1 { draw_git_bar(m, p, git, mut v) }
+            if page == 2 { draw_history_top(m, p, git, mut v) }
+            v.scroll("page$page${m.path}", ui.Box { h: .Fill, gap: 0.0, pad: ui.Insets { left: 6.0, right: 6.0, top: if page == 3 { 4.0 } else { 0.0 }, bottom: 8.0 } }) { mut v =>
+                match page {
+                    0 => draw_files(m, p, mut v)
+                    1 => draw_changes(m, p, git, icons, mut v)
+                    3 => draw_tests(m, p, mut v)
+                    _ => draw_history(m, p, git, icons, mut v)
+                }
+            }
+            if page == 1 && !git.branch.is_empty() { draw_ship(m, p, git, mut v) }
+        }
+    }
+}
+
+/// Beside the branch: the commits its base has more, and on hover the base itself.
+priv fn draw_base(m: Model, p: Palette, git: Git, branch: str, beside: ui.Id, mut v: ui.View<Msg>) {
+    if git.base.is_empty() { return }
+    if git.late > 0 && git.base != branch {
+        v.row("late", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+            if m.doing == "Updating…" && m.doing_path == m.path { ui.kit.spinner(mut v, "s", 12.0, p.icon) } else {
+                v.on_click(.UpdateBranch)
+                v.describe_label("Update from ${git.base}")
+                lucide(m, mut v, "i", "arrow-down-to-line", 14.0, 14.0, "i")
+            }
+        }
+        hint(mut v, "Bring in ${git.late} ${if git.late == 1 { "commit" } else { "commits" }} from ${git.base}", 0)
+    }
+    let on: bool = v.hover_within(beside) || v.hover_within(v.scope_id().child("base")) || (m.searching && m.basing)
+    let w: f32 = std.num.min(v.measure_text(git.base, ui.Font.sized(12.0, ui.FACE_REGULAR)), 180.0) + 1.0
+    let shown: f32 = v.spring("base-w", if on { w + 44.0 } else { 0.0 }, motion.MORPH)
+    if shown < 1.0 { return }
+    v.row("base", ui.Box { w: fixed(shown), h: fixed(24.0), gap: 4.0, align: .Center, style: v.style(ui.Style { radius: 6.0, clip_children: true, opacity: std.num.clamp(shown / (w + 44.0), 0.0, 1.0), hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+        v.on_click(.Bases)
+        v.describe_label("Merges into ${git.base}")
+        lucide(m, mut v, "a", "arrow-right", 12.0, 12.0, "f")
+        v.text_box("n", git.base, fixed(w), .Hug, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+        lucide(m, mut v, "c", "chevron-up", 11.0, 11.0, "f")
+    }
+    hint(mut v, if git.base == branch { "Compared with ${git.base}. Pick the branch this one will merge into" } else { "Merges into ${git.base}: Committed changes compare with it" }, 0)
+}
+
+priv fn draw_bottom(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let (x, _, _, _) = m.card()
+    let none = Git { changes: [], commits: [] }
+    let git = m.git.get_view(m.path) ?? none
+    let branch: str = if git.branch.is_empty() { current(m).branch } else { git.branch.clone() }
+    let left: f32 = if m.left.open > 0.0 { std.num.max(x - GAP, 90.0) } else { 90.0 }
+    v.row("bottom", ui.Box { h: fixed(BOTTOM_H), align: .Center, pad: ui.Insets { right: 14.0 } }) { mut v =>
+        v.row("l", ui.Box { w: fixed(left), gap: 2.0, align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v =>
+            icon_button(m, mut v, p, "set", "settings", "Settings  ⌘,", 24.0, .Prefs)
+            v.row("home", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: if m.start > 0 { .Some(p.press) } else { .None }, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+                v.on_click(.House)
+                v.describe_label("Welcome and dashboard")
+                lucide(m, mut v, "i", "house", 20.0, 14.0, if m.start > 0 { "t" } else { "i" })
+            }
+            hint(mut v, "Welcome and dashboard", 0)
+        }
+        v.row("m", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: std.num.max(x + 12.0 - left, 12.0) } }) { mut v =>
+            let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) })
+            v.row("f", ui.Box { w: .Hug, h: fixed(24.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: st }) { mut v =>
+                v.on_click(.CopyPath(m.path.clone()))
+                v.describe_label("Copy path")
+                lucide(m, mut v, "i", "folder", 14.0, 14.0, "i")
+                v.text("n", base_name(m.path), ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+            }
+            hint(mut v, "${short_path(m.path, m.home)} · click to copy", 0)
+            if !branch.is_empty() {
+                v.row("b", ui.Box { w: .Hug, h: fixed(24.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+                    v.on_click(.Branches)
+                    v.describe_label("Branch $branch")
+                    lucide(m, mut v, "i", "git-branch", 14.0, 14.0, "i")
+                    v.text("n", branch, ink(mut v, p.text, 12.0, ui.FACE_REGULAR))
+                }
+                hint(mut v, "Switch branch", 0)
+                draw_base(m, p, git, branch, v.scope_id().child("b"), mut v)
+            }
+            v.space()
+            draw_standing(m, p, git, mut v)
+        }
+        v.row("t", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+            v.on_click(.Dock)
+            v.describe_label("Terminal")
+            lucide(m, mut v, "i", "square-terminal", 18.0, 15.0, if m.docked() { "t" } else { "i" })
+        }
+        hint(mut v, if m.docked() { "Hide terminal  ⌃`" } else { "Show terminal  ⌃`" }, 0)
+    }
+}
+
+/// What the search finds: tabs and projects, the one used last first, then things to do.
+pub fn hits(m: Model) -> Vec<Hit> {
+    let words: Vec<str> = m.query.value.lower().split(" ")
+    let out: Vec<Hit> = []
+    if m.picking {
+        let typed: str = m.query.value.trim()
+        let same: bool = false
+        if m.git.get_view(m.path) is .Some(git) {
+            for b in git.branches {
+                if b.name == typed { same = true }
+                if !matches(words, b.name) || out.len() >= 200 { continue }
+                let here: bool = b.name == git.branch
+                if m.basing {
+                    let name: str = if b.name.starts_with("origin/") { b.name[7u64..b.name.len()].clone() } else { b.name.clone() }
+                    out.push(Hit { title: name.clone(), icon: if name == git.base { "check" } else { "git-branch" }, detail: b.note.clone(), msg: .Base(name) })
+                    continue
+                }
+                out.push(Hit {
+                    title: b.name.clone(), icon: if here { "check" } else { "git-branch" }
+                    detail: if !here && !b.folder.is_empty() { if b.note.is_empty() { "other worktree" } else { "other worktree  ${b.note}" } } else { b.note.clone() }
+                    msg: if here { .FindClose } else if !b.folder.is_empty() { .NewAt { path: m.path.clone(), cwd: b.folder.clone(), agent: .Shell } } else { .Switch(b.name.clone()) }
+                })
+            }
+        }
+        if !typed.is_empty() && !same && !m.basing { out.push(Hit { title: "New branch “$typed”", detail: "from this one", icon: "plus", msg: .NewBranch(typed) }) }
+        return out
+    }
+    let any: bool = false
+    for w in words { if !w.is_empty() { any = true } }
+    let all: Vec<Project> = []
+    let seen: Vec<str> = []
+    for w in m.workspaces { for pr in w.projects { if !seen.contains(pr.path) { seen.push(pr.path.clone()); all.push(pr.clone()) } } }
+    for pr in all { for s in m.near(pr.path) { if matches(words, "${s.name} ${s.host} ${s.user} ${pr.name}") { out.push(Hit { title: s.name.clone(), detail: "${pr.name} · ${s.line()}", icon: "server", msg: .Srv(.Open(s.id.clone())), part: "Connections" }) } } }
+    for s in m.globals() { if matches(words, "${s.name} ${s.host} ${s.user}") { out.push(Hit { title: s.name.clone(), detail: s.line(), icon: "globe", msg: .Srv(.Open(s.id.clone())), part: "Connections" }) } }
+    for pr in all { for t in m.tools(pr.path) { if matches(words, "${t.name} ${t.kind} deploy") { out.push(Hit { title: t.name.clone(), detail: "${t.kind} · ${short_path(t.dir, m.home)}", icon: "cloud", msg: .Act(.There { path: pr.path.clone(), id: t.id.clone(), line: "" }), part: "Connections" }) } } }
+    // Projects used last first.
+    let ages: Vec<(u64, u64)> = []
+    for k in 0..all.len() {
+        if !matches(words, "${all[k].name} ${all[k].path}") { continue }
+        let age: u64 = 0
+        for t in m.tabs { if project_path(t.path) == all[k].path && t.used > age { age = t.used } }
+        ages.push((age, k))
+    }
+    ages.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+    for a in ages { out.push(Hit { title: all[a.1].name.clone(), detail: short_path(all[a.1].path, m.home), icon: "folder", msg: .Go { path: all[a.1].path.clone(), tab: 0 }, part: "Projects" }) }
+    // Sessions and things to do come once something is typed, over the files.
+    if any {
+        let tabs: Vec<(u64, u64)> = []
+        for i in 0..m.tabs.len() { tabs.push((m.tabs[i].used, i)) }
+        tabs.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+        let n: u64 = 0
+        for t in tabs {
+            let tab = m.tabs[t.1]
+            let name: str = name_of(m, project_path(tab.path))
+            if n < 12 && matches(words, "${tab.title} $name ${tab.agent.label()}") { n += 1; out.push(Hit { title: tab.title.clone(), detail: name, icon: "", agent: tab.agent, msg: .Go { path: project_path(tab.path), tab: tab.id }, part: "Tabs" }) }
+        }
+        for f in m.finds { if out.len() < 60 { out.push(Hit { title: f.name.clone(), detail: if f.path.starts_with("${m.path}/") { f.path[(m.path.len() + 1u64)..f.path.len()].clone() } else { f.path.clone() }, icon: f.icon.clone(), msg: .ViewFile(f.path.clone()), part: "Files" }) } }
+    }
+    for i in 0..m.workspaces.len() { if matches(words, m.workspaces[i].name) { out.push(Hit { title: m.workspaces[i].name.clone(), detail: "Workspace", icon: "layout-grid", msg: .WorkspacePick(i), part: "Workspaces" }) } }
+    if !any { while out.len() > 60 { let _ = out.try_remove(out.len() - 1) }; return out }
+    let doing: Vec<Hit> = [
+        Hit { title: "New Terminal tab", detail: "⌘T", icon: "", agent: .Shell, msg: .New(.Shell) }
+        Hit { title: "Show or hide the bottom terminal", detail: "⌃`", icon: "square-terminal", msg: .Dock }
+        Hit { title: "Reopen closed tab", detail: "⇧⌘T", icon: "undo-2", msg: .Reopen }
+        Hit { title: "All agents on one screen", detail: "⌥⌘O", icon: "layout-grid", msg: .Grid }
+        Hit { title: "Goals", detail: "", icon: "goal", msg: .Goals }
+        Hit { title: "Project page", detail: "", icon: "house", msg: .Home }
+        Hit { title: "Welcome", detail: "", icon: "house", msg: .Start(1) }
+        Hit { title: "Dashboard", detail: "", icon: "layout-grid", msg: .Start(2) }
+        Hit { title: "Setup", detail: "", icon: "list-checks", msg: .Start(3) }
+        Hit { title: "Switch branch", detail: "", icon: "git-branch", msg: .Branches }
+        Hit { title: "Show Files", detail: "", icon: "folder", msg: .Page(0) }
+        Hit { title: "Show Changes", detail: "", icon: "file-diff", msg: .Page(1) }
+        Hit { title: "Show History", detail: "", icon: "clock", msg: .Page(2) }
+        Hit { title: "Run tests", detail: "", icon: "play", msg: .RunTests(false) }
+        Hit { title: "Settings", detail: "⌘,", icon: "settings", msg: .Settings(1) }
+        Hit { title: "Edit workspaces", detail: "", icon: "layout-grid", msg: .Settings(page_no("Workspaces")) }
+        Hit { title: "Keyboard shortcuts", detail: "", icon: "keyboard", msg: .Settings(page_no("Keyboard")) }
+        Hit { title: "Show in Finder", detail: "", icon: "folder", msg: .Reveal }
+    ]
+    let news: Vec<Hit> = []
+    for a in m.kinds() { news.push(Hit { title: "New ${a.label()} tab", detail: "", icon: "", agent: a, msg: .New(a) }) }
+    if !m.has_tests() { doing.retain { h => h.title != "Run tests" } }
+    for h in doing { if matches(words, h.title) { out.push(Hit { title: h.title.clone(), detail: h.detail.clone(), icon: h.icon.clone(), agent: h.agent, msg: h.msg.clone(), part: "Actions" }) } }
+    out
+}
+
+priv fn matches(words: Vec<str>, text: str) -> bool {
+    let low: str = text.lower()
+    for w in words { if !w.is_empty() && !low.contains(w) { return false } }
+    true
+}
+
+priv fn name_of(m: Model, path: str) -> str {
+    for w in m.workspaces { for pr in w.projects { if pr.path == path { return pr.name.clone() } } }
+    base_name(path)
+}
+
+/// Where a menu opens: under the control it belongs to, or at the pointer for a right click.
+pub fn menu_at(m: Model, msg: Msg) -> (f32, f32) {
+    let (x, y, _, _) = m.card()
+    match msg {
+        .More => (m.win_w - 10.0 - MENU_W, TITLE_H - 2.0)
+        .Workspaces => (10.0, TITLE_H + 34.0)
+        // Under the heading's buttons, its right edge on theirs.
+        .SortBy | .ShowOnly => (std.num.max(m.left_w + 4.0 - 180.0, 8.0), LIST_TOP + 23.0)
+        .ProjectMenu(_) | .TreeMenu(_) => (menu_side(m), m.mouse_y)
+        .ShipMenu => (m.win_w - m.right_w - GAP + 12.0, m.win_h - BOTTOM_H - 34.0)
+        // Under its button at the end of the bar.
+        .OpenMenu => (x + m.card().2 - 252.0, m.pane().1 - 3.0)
+        .DiffScopes => (m.mouse_x - 40.0, m.pane().1 + 36.0)
+        .ChatModels | .ChatMenu => (m.mouse_x - 14.0, m.win_h - BOTTOM_H - TOOLS_H - 24.0)
+        .Kinds => (m.mouse_x - 42.0, m.mouse_y + 14.0)
+        // Under the tab that was clicked, or at the start of the tabs when it was the key.
+        .AskClose(_) => (if m.mouse_y >= y && m.mouse_y <= y + TABS_H { std.num.max(m.mouse_x - 40.0, x + 8.0) } else { x + 8.0 }, y + TABS_H)
+        .AskQuit => (m.win_w / 2.0 - MENU_W / 2.0, m.win_h / 3.0)
+        _ => (m.mouse_x + 1.0, m.mouse_y + 1.0)
+    }
+}
+
+/// The menu a right click opens at the pointer.
+pub fn menu_for(m: Model, msg: Msg) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    match msg {
+        .More => {
+            for k in [("light", "Light", "sun"), ("dark", "Dark", "moon"), ("system", "System", "monitor")] {
+                out.push(MenuItem { label: k.1.clone(), icon: k.2.clone(), msg: .Mode(k.0.clone()), on: m.mode == k.0 || (k.0 == "system" && m.mode != "light" && m.mode != "dark") })
+            }
+            out.push(MenuItem { label: "Welcome", icon: "house", msg: .Start(1), line: true })
+            out.push(MenuItem { label: "Dev Processes", icon: "server", msg: .Dev(.Show) })
+            out.push(MenuItem { label: "Disk Cleanup", icon: "hard-drive", msg: .Disk(.Show) })
+            out.push(MenuItem { label: "All Agents", icon: "layout-grid", msg: .Grid })
+            out.push(MenuItem { label: "Settings…", icon: "settings", msg: .Prefs })
+        }
+        .ChatModels => if m.chatting() is .Some(i) {
+            if !m.tabs[i].agent.quiet() { for k in models_of(m.tabs[i].agent == .Codex, m.models) { out.push(MenuItem { label: k.1.clone(), icon: "cpu", msg: .ChatSay("/model ${k.0}") }) } }
+            out.push(MenuItem { label: "Open the model picker…", icon: "ellipsis", msg: .ChatSay("/model"), line: true })
+        }
+        .ChatMenu => if m.chatting() is .Some(i) {
+            out.push(MenuItem { label: "Show terminal", icon: "square-terminal", msg: .ShowChat { id: m.tabs[i].id, on: false } })
+            out.push(MenuItem { label: "Attach files…", icon: "paperclip", msg: .ChatAttach })
+            if m.tabs[i].chat.turns.len() > m.tabs[i].chat.shown || m.tabs[i].chat.cut { out.push(MenuItem { label: "Show earlier messages", icon: "chevron-up", msg: .ChatMore }) }
+            out.push(MenuItem { label: "Clear the message", icon: "eraser", msg: .ChatPut("") })
+            out.push(MenuItem { label: "Show the session log", icon: "folder-open", msg: .ChatLog })
+        }
+        .Rev(.Menu(id)) => if m.index_of(id) is .Some(i) {
+            let own: Agent = m.tabs[i].agent
+            for a in reviewers(m.kinds(), m.prefs.text("review_agent"), own) { out.push(MenuItem { label: if a == own { "${a.full()} (new session)" } else { a.full() }, icon: agent_name(a), msg: .Rev(.Ask { id, agent: a }), detail: if a == m.reviewer_for(own) { "one click" } else { "" } }) }
+        }
+        .Kinds => {
+            out.push(MenuItem { label: "Terminal", icon: "square-terminal", msg: .New(.Shell) })
+            let found: Vec<Agent> = m.kinds()
+            for a in found { out.push(MenuItem { label: a.full(), icon: agent_name(a), msg: .New(a), head: if a == found[0] { "Agents" } else { "" } }) }
+            out.push(MenuItem { label: "Import connections…", icon: "download", msg: .ImportServers, line: true })
+            out.push(MenuItem { label: "New connection…", icon: "server", msg: .Srv(.New(m.path.clone())) })
+        }
+        .Workspaces => {
+            for i in 0..m.workspaces.len() { out.push(MenuItem { label: m.workspaces[i].name.clone(), icon: if i == 0 { "layout-grid" } else if m.workspaces[i].icon.is_empty() { "folder" } else { m.workspaces[i].icon.clone() }, msg: .WorkspacePick(i), on: i == m.ws, head: if i == 0 { "Workspaces" } else if i == 1 { "Local workspaces" } else { "" }, detail: "${m.workspaces[i].projects.len()}" }) }
+            out.push(MenuItem { label: "New workspace", icon: "plus", msg: .SpaceEdit { id: "", what: 4 }, line: true })
+        }
+        .SortBy => {
+            let w = m.workspaces[m.ws]
+            for k in [("Manual", "Order added", "list"), ("Own", "My order", "arrow-up-down"), ("RecentActivity", "Last used", "clock"), ("Name", "Name", "file-text"), ("MostConnections", "Most servers", "server")] {
+                // One's own order is there once projects were dragged into one.
+                if k.0 == "Own" && w.own.is_empty() && w.how != "Own" { continue }
+                out.push(MenuItem { label: k.1.clone(), icon: k.2.clone(), msg: .Sort(k.0.clone()), on: w.how == k.0, tick: true, head: if out.is_empty() { "Sort by" } else { "" } })
+            }
+        }
+        .ShowOnly => {
+            let now: str = m.prefs.text("project_filter")
+            for k in [("All", "All projects", "folder"), ("Open", "With open tabs", "square-terminal"), ("Agents", "With agents", "bot"), ("Servers", "With servers", "server")] {
+                out.push(MenuItem { label: k.1.clone(), icon: k.2.clone(), msg: .Choose { key: "project_filter", value: k.0.clone() }, on: now == k.0 || k.0 == "All" && now != "Open" && now != "Agents" && now != "Servers", tick: true, head: if out.is_empty() { "Show" } else { "" } })
+            }
+        }
+        .TabMenu(id) => {
+            let .Some(i) = m.index_of(id) else { return out }
+            let path: str = if m.tabs[i].cwd.is_empty() { m.tabs[i].path.clone() } else { m.tabs[i].cwd.clone() }
+            if m.tabs[i].can_chat() { out.push(MenuItem { label: if m.tabs[i].chat.on { "Show as terminal" } else { "Show as chat" }, icon: if m.tabs[i].chat.on { "square-terminal" } else { "message-square" }, msg: .ShowChat { id, on: !m.tabs[i].chat.on }, detail: "⇧⌘J" }) }
+            if m.tabs[i].agent != .Viewer { out.push(MenuItem { label: "Rename…", icon: "pencil", msg: .Name(.Tab(id)) }) }
+            out.push(MenuItem { label: "New Terminal here", icon: "square-terminal", msg: .New(.Shell) })
+            out.push(MenuItem { label: "Show in Finder", icon: "folder", msg: .ShowInFinder(path) })
+            out.push(MenuItem { label: "Close other tabs", icon: "circle-x", msg: .CloseOthers(id), line: true })
+            out.push(MenuItem { label: "Close tab", icon: "x", msg: .Close(id) })
+        }
+        .ProjectMenu(i) => {
+            if i >= m.workspaces[m.ws].projects.len() { return out }
+            let path: str = m.workspaces[m.ws].projects[i].path.clone()
+            out.push(MenuItem { label: "Add server", icon: "plus", msg: .Srv(.New(path.clone())) })
+            if !m.workspaces[m.ws].projects[i].branch.is_empty() && m.treeing.is_empty() { out.push(MenuItem { label: "New worktree", icon: "git-branch-plus", msg: .Act(.Tree(path.clone())) }) }
+            if !m.workspaces[m.ws].projects[i].branch.is_empty() && m.treeing.is_empty() { out.push(MenuItem { label: "New worktree from…", icon: "git-pull-request", msg: .Name(.TreeFrom(path.clone())) }) }
+            out.push(MenuItem { label: "Rename…", icon: "pencil", msg: .Name(.Project(path.clone())) })
+            out.push(MenuItem { label: "Open terminal here", icon: "square-terminal", msg: .NewIn { path: path.clone(), agent: .Shell } })
+            if path == m.path { out.push(MenuItem { label: "Add a note", icon: "notebook-pen", msg: .Act(.Notes) }) }
+            out.push(MenuItem { label: "Reveal in Finder", icon: "folder-search", msg: .ShowInFinder(path.clone()) })
+            out.push(MenuItem { label: "Copy path", icon: "clipboard", msg: .CopyIt { text: path.clone(), say: "Path copied" } })
+            out.push(MenuItem { label: "Rescan deploy targets", icon: "refresh-cw", msg: .Rescan(path.clone()) })
+            if m.added.contains(path) { out.push(MenuItem { label: "Remove from list", icon: "x", msg: .Unlist(path), line: true }) }
+        }
+        .TreeMenu(path) => {
+            for w in m.workspaces { for pr in w.projects { for t in pr.trees {
+                if t.path != path || !out.is_empty() { continue }
+                out.push(MenuItem { label: "Rename feature label…", icon: "pencil", msg: .Name(.Label(path.clone())) })
+                if !t.branch.is_empty() {
+                    out.push(MenuItem { label: "Rename branch…", icon: "git-branch", msg: .Name(.Branch(path.clone())) })
+                    out.push(MenuItem { label: "Copy branch name", icon: "copy", msg: .CopyIt { text: t.branch.clone(), say: "Branch name copied" } })
+                }
+                out.push(MenuItem { label: "Copy path", icon: "clipboard", msg: .CopyIt { text: path.clone(), say: "Path copied" } })
+                out.push(MenuItem { label: "Open terminal here", icon: "square-terminal", msg: .NewAt { path: pr.path.clone(), cwd: path.clone(), agent: .Shell } })
+                out.push(MenuItem { label: "Reveal in Finder", icon: "folder-search", msg: .ShowInFinder(path.clone()) })
+                if !t.main && pr.path == m.path { out.push(MenuItem { label: "Delete worktree…", icon: "trash", msg: .AskTree(path.clone()), line: true }) }
+            } } }
+        }
+        .OpenMenu => if m.active() is .Some(i) { return open_menu(m, i) }
+        .AskTree(path) => {
+            out.push(MenuItem { label: "Delete the folder ${base_name(path)}", icon: "trash", msg: .DropTree(path.clone()) })
+            out.push(MenuItem { label: "Keep it", icon: "x", msg: .MenuClose })
+        }
+        .FileMenu(i) => {
+            if i >= m.files.len() { return out }
+            let f = m.files[i]
+            let folder: str = if f.dir { f.path.clone() } else { f.path[0u64..(f.path.len() - f.name.len() - 1u64)].clone() }
+            if !f.dir {
+                out.push(MenuItem { label: "Open", icon: "file-text", msg: .ViewFile(f.path.clone()) })
+                out.push(MenuItem { label: "Open in its own app", icon: "file-pen", msg: .OpenOutside(f.path.clone()) })
+            }
+            out.push(MenuItem { label: "New file…", icon: "file-plus", msg: .AskFor { kind: 1, path: folder.clone() }, line: !f.dir })
+            out.push(MenuItem { label: "New folder…", icon: "folder-plus", msg: .AskFor { kind: 2, path: folder.clone() } })
+            out.push(MenuItem { label: "Terminal here", icon: "square-terminal", msg: .NewAt { path: m.path.clone(), cwd: folder, agent: .Shell } })
+            let first: bool = true
+            for s in m.near(m.path) {
+                if s.kind == "ssh" { continue }
+                out.push(MenuItem { label: "Upload to ${s.name}", icon: "upload", msg: .Srv(.Put { id: s.id.clone(), paths: [f.path.clone()] }), line: first })
+                first = false
+            }
+            out.push(MenuItem { label: "Rename…", icon: "pencil", msg: .AskFor { kind: 4, path: f.path.clone() }, line: true })
+            out.push(MenuItem { label: "Duplicate", icon: "copy-plus", msg: .Duplicate(f.path.clone()) })
+            out.push(MenuItem { label: "Show in Finder", icon: "folder", msg: .ShowInFinder(f.path.clone()), line: true })
+            out.push(MenuItem { label: "Copy path", icon: "copy", msg: .CopyPath(f.path.clone()) })
+            out.push(MenuItem { label: "Move to Trash", icon: "trash", msg: .Trash(f.path.clone()), line: true })
+        }
+        .CommitMenu(hash) => {
+            let .Some(c) = commit_of(m, hash) else { return out }
+            let mine: bool = !is_incoming(m, hash)
+            out.push(MenuItem { label: "Show changes", icon: "file-diff", msg: .CommitDo { what: "show", hash: hash.clone() } })
+            out.push(MenuItem { label: "Copy hash", icon: "copy", msg: .CommitDo { what: "hash", hash: hash.clone() } })
+            out.push(MenuItem { label: "Copy message", icon: "copy", msg: .CommitDo { what: "message", hash: hash.clone() } })
+            if !c.unpushed && m.git.get_view(m.path) is .Some(g) { if g.remote { out.push(MenuItem { label: "Open on GitHub", icon: "external-link", msg: .CommitDo { what: "web", hash: hash.clone() } }) } }
+            if mine && m.doing.is_empty() {
+                out.push(MenuItem { label: "New branch from here…", icon: "git-branch-plus", msg: .AskFor { kind: 6, path: hash.clone() }, line: true })
+                out.push(MenuItem { label: "Tag…", icon: "tag", msg: .AskFor { kind: 7, path: hash.clone() } })
+                out.push(MenuItem { label: "Revert commit…", icon: "rotate-ccw", msg: .AskCommit { what: "revert", hash: hash.clone() }, line: true })
+                if c.unpushed && c.head { out.push(MenuItem { label: "Undo commit…", icon: "undo-2", msg: .AskCommit { what: "undo", hash: hash.clone() } }) }
+                else if c.unpushed { out.push(MenuItem { label: "Reset branch to here…", icon: "rotate-ccw", msg: .AskCommit { what: "reset", hash: hash.clone() } }) }
+            }
+        }
+        .AskCommit { what, hash } => {
+            let label: str = match what { "revert" => "Undo it with a new commit", "undo" => "Undo it, keep its changes staged", _ => "Undo the commits after it, keep changes" }
+            out.push(MenuItem { label, icon: if what == "undo" { "undo-2" } else { "rotate-ccw" }, msg: .CommitDo { what: what.clone(), hash: hash.clone() } })
+            out.push(MenuItem { label: "Leave it", icon: "x", msg: .MenuClose })
+        }
+        .ShipMenu => {
+            let .Some(g) = m.git.get_view(m.path) else { return out }
+            let n: u64 = g.changes.len()
+            let staged: u64 = 0
+            for c in g.changes { if c.staged { staged += 1 } }
+            let files: str = plural(if staged > 0 { staged } else { n }, "file")
+            if n > 0 && g.remote { out.push(MenuItem { label: "Commit and push", icon: "arrow-up", msg: .ShipBox(true), detail: files.clone() }) }
+            if m.hub() is .Some(h) {
+                if m.next_step(g) is .Merge(k) { for way in h.ways { out.push(MenuItem { label: way_label(way), icon: "git-merge", msg: .Gh(.Way(way.clone())), detail: if way == m.merge_way() { "✓" } else { "#$k" } }) } }
+                if h.pull_of(g.branch) is .Some(x) {
+                    if x.draft { out.push(MenuItem { label: "Ready for review", icon: "git-pull-request", msg: .Gh(.Ready(x.number)), detail: "#${x.number}" }) }
+                    if x.review == "CHANGES_REQUESTED" { out.push(MenuItem { label: "Fix comments", icon: "sparkles", msg: .Gh(.FixComments(x.number)), detail: "#${x.number}" }) }
+                } else if !g.base.is_empty() && g.branch != g.base && g.remote && g.own > 0 { out.push(MenuItem { label: "Create pull request…", icon: "git-pull-request-create", msg: .Gh(.Form), detail: "into ${g.base}" }) }
+            }
+            if m.next_step(g) is .Deploy { .. } { out.push(MenuItem { label: "Skip deploying, clean up", icon: "trash", msg: .Gh(.Skip) }) }
+            let torn: u64 = 0
+            for c in g.changes { if c.conflict { torn += 1 } }
+            if torn > 0 { out.push(MenuItem { label: "Resolve with an agent", icon: "sparkles", msg: .Gh(.Resolve), detail: plural(torn, "file") }) }
+            if n > 0 { out.push(MenuItem { label: "Ask the agent to commit", icon: "sparkles", msg: .AgentCommit, detail: if g.remote { "and push" } else { "" } }) }
+            if n > 0 { out.push(MenuItem { label: if g.remote { "Commit only" } else { "Commit" }, icon: "git-branch", msg: .ShipBox(false), detail: files }) }
+            if g.remote && !g.upstream { out.push(MenuItem { label: "Publish branch", icon: "arrow-up", msg: .Push }) }
+            else if g.ahead > 0 { out.push(MenuItem { label: "Push", icon: "arrow-up", msg: .Push, detail: plural(g.ahead, "commit") }) }
+            if g.behind > 0 { out.push(MenuItem { label: "Pull", icon: "arrow-down", msg: .Pull, detail: plural(g.behind, "commit") }) }
+            if m.checks(g) is .Some(c) { if c.state == .Failing { out.push(MenuItem { label: "Fix CI (${c.failed} failing)", icon: "sparkles", msg: .Gh(.FixCi) }) } }
+            if g.remote && !g.base.is_empty() && g.branch != g.base { out.push(MenuItem { label: "Update branch", icon: "arrow-down", msg: .UpdateBranch, detail: if g.late > 0 { "${plural(g.late, "commit")} from ${g.base}" } else { "from ${g.base}" } }) }
+            if g.remote { out.push(MenuItem { label: "Fetch", icon: "refresh-cw", msg: .Fetch }) }
+            let now: str = m.ship_choice(g).key
+            for t in m.ship_targets(g) { out.push(MenuItem { label: t.name.clone(), icon: if t.kind == 0 { "git-branch" } else if t.kind == 1 { "server" } else { "cloud" }, msg: .ShipTo(t.key.clone()), detail: if t.kind == 0 { "Git" } else if t.kind == 1 { "Upload" } else { "Deploy" }, on: t.key == now, line: t.kind == 0 && !out.is_empty() }) }
+        }
+        .DiffScopes => {
+            let now: u64 = match m.active() { .Some(i) => match m.tabs[i].diff { .Some(d) => d.scope, .None => 0 }, .None => 0 }
+            let names: Vec<str> = ["All Changes", "Staged", "Uncommitted", "Committed"]
+            for k in 0..4 { out.push(MenuItem { label: names[k].clone(), icon: "", msg: .DiffScope(k), on: k == now }) }
+        }
+        .AskHunk { what, path, heading } => {
+            out.push(MenuItem { label: if what == "undo-file" { "Undo it in ${base_name(path)}" } else { "Revert this change" }, icon: "rotate-ccw", msg: .Hunk { what: what.clone(), path: path.clone(), heading: heading.clone() } })
+            out.push(MenuItem { label: "Leave it", icon: "x", msg: .MenuClose })
+        }
+        .ChangeMenu(i) => {
+            let .Some(g) = m.git.get_view(m.path) else { return out }
+            if i >= g.changes.len() { return out }
+            let c = g.changes[i]
+            let paths: Vec<str> = [c.path.clone()]
+            if !c.from.is_empty() { paths.push(c.from.clone()) }
+            out.push(MenuItem { label: "View changes", icon: "file-diff", msg: .Change(i) })
+            if !c.conflict && m.doing.is_empty() {
+                out.push(if c.staged { MenuItem { label: "Unstage", icon: "minus", msg: .Unstage(paths.clone()) } } else { MenuItem { label: "Stage", icon: "plus", msg: .Stage(paths.clone()) } })
+                out.push(MenuItem { label: "Discard changes…", icon: "undo-2", msg: .AskDiscard(move paths) })
+            }
+            if c.status != "D" { out.push(MenuItem { label: "Show in Finder", icon: "folder", msg: .ShowInFinder("${m.path}/${c.path}"), line: true }) }
+            out.push(MenuItem { label: "Copy path", icon: "copy", msg: .CopyPath("${m.path}/${c.path}"), line: c.status == "D" })
+        }
+        .AskClose(id) => {
+            let .Some(i) = m.index_of(id) else { return out }
+            out.push(MenuItem { label: "Save and close", icon: "check", msg: .SaveClose(id) })
+            out.push(MenuItem { label: "Close without saving", icon: "trash", msg: .CloseNow(id) })
+            out.push(MenuItem { label: "Keep ${m.tabs[i].title} open", icon: "x", msg: .MenuClose })
+        }
+        .AskQuit => {
+            let n: u64 = 0
+            for t in m.tabs { if t.unsaved() { n += 1 } }
+            out.push(MenuItem { label: if n == 1 { "Save the file and quit" } else { "Save $n files and quit" }, icon: "check", msg: .SaveQuit })
+            out.push(MenuItem { label: "Quit without saving", icon: "trash", msg: .QuitNow })
+            out.push(MenuItem { label: "Stay", icon: "x", msg: .MenuClose })
+        }
+        .AskDiscard(paths) => if !paths.is_empty() {
+            out.push(MenuItem { label: "Discard ${base_name(paths[0])}", icon: "undo-2", msg: .Discard(paths.clone()) })
+            out.push(MenuItem { label: "Keep the changes", icon: "x", msg: .MenuClose })
+        }
+        _ => {}
+    }
+    out
+}
+
+priv const MENU_W: f32 = 200.0
+/// Rows with something said at their end need more.
+fn menu_w(menu: Menu) -> f32 {
+    if !menu.about.is_empty() { return 248.0 }
+    for it in menu.items { if it.detail.len() > 16 { return 380.0 } }
+    for it in menu.items { if it.detail.len() > 12 { return 260.0 } }
+    MENU_W
+}
+
+priv fn raised(mut v: ui.View<Msg>, p: Palette, radius: f32, pad: f32) -> ui.StyleId {
+    v.style(ui.Style { overlay: true, radius, bg: .Some(p.peek), border_w: 1.0, border: .Some(if p.dark { ui.Color.over_srgb(p.peek, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.18) } else { p.border }), pad: ui.Insets.all(pad), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: if p.dark { 0.3 } else { 0.08 }, clip_children: true, fade_enter: true, enter_dy: -5.0 })
+}
+
+/// The name of the control the pointer rests on, next to it and never over it.
+priv fn draw_tip(m: Model, p: Palette, t: Tip, mut v: ui.View<Msg>) {
+    let w: f32 = std.num.min(v.measure_text(t.label, ui.Font.sized(11.5, ui.FACE_REGULAR)) + 17.0, 420.0)
+    let x: f32 = std.num.clamp(t.rect.x + t.rect.w / 2.0 - w / 2.0, 6.0, std.num.max(m.win_w - w - 6.0, 6.0))
+    let y: f32 = if t.rect.y + t.rect.h + 32.0 < m.win_h { t.rect.y + t.rect.h + 5.0 } else { t.rect.y - 28.0 }
+    v.col("tip", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: std.num.max(y, 0.0) }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, blocks_input: false, radius: 6.0, bg: .Some(if p.dark { hsl(240.0, 0.03, 0.24) } else { hsl(240.0, 0.05, 0.16) }), fade_enter: true, shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.18 })
+        v.row("box", ui.Box { w: fixed(w), h: fixed(23.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+            v.text_box("t", t.label, .Fill, .Hug, ink(mut v, ui.Color.srgb(255u8, 255u8, 255u8, 0.95), 11.5, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// A strip over a panel's edge that takes the drag; it shows only under the pointer.
+/// The mark on an edge that can be dragged: a small capsule with three dots that follows the pointer. The strip under
+/// it takes the drag, and two clicks put the panel back to its own size.
+priv fn draw_edge(m: Model, mut v: ui.View<Msg>, p: Palette, key: str, which: u64, x: f32, y: f32, w: f32, h: f32) {
+    let flat: bool = which == 3
+    v.row(key, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        let id: ui.Id = v.scope_id().child("grip")
+        let on: bool = v.hover_within(id) || m.pulled == which
+        v.stack("grip", ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                if ev.kind is .Cancel || ev.kind is .End { return .Some(.Pulled) }
+                .Some(match which { 1 => .LeftEdge(ev.x), 2 => .RightEdge(ev.x), _ => .DockEdge(ev.y) })
+            })
+            if on {
+                let held: bool = m.pulled == which
+                let long: f32 = v.spring("long", if held { 66.0 } else { 56.0 }, motion.GLIDE)
+                let thick: f32 = if held { 11.0 } else { 10.0 }
+                let at: f32 = if flat { std.num.clamp(m.mouse_x - x - long / 2.0, 6.0, std.num.max(w - long - 6.0, 6.0)) } else { std.num.clamp(m.mouse_y - y - long / 2.0, 6.0, std.num.max(h - long - 6.0, 6.0)) }
+                let pad: ui.Insets = if flat { ui.Insets { left: at, top: (h - thick) / 2.0 } } else { ui.Insets { left: (w - thick) / 2.0, top: at } }
+                v.col("at", ui.Box { w: fixed(w), h: fixed(h), pad }) { mut v =>
+                    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(p.card), border_w: 1.0, border: .Some(if held { ui.Color.with_alpha(p.accent, 0.55) } else { p.border }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.07 })
+                    let dot = v.style(ui.Style { corners: .Capsule, bg: .Some(if held { p.accent } else { p.press }) })
+                    let b = ui.Box { w: fixed(if flat { long } else { thick }), h: fixed(if flat { thick } else { long }), gap: 4.0, align: .Center, justify: .Center, style: st }
+                    if flat { v.row("pill", b) { mut v => for k in 0..3u64 { v.rect("d$k", ui.Box { w: fixed(3.0), h: fixed(3.0), style: dot }) } } }
+                    else { v.col("pill", b) { mut v => for k in 0..3u64 { v.rect("d$k", ui.Box { w: fixed(3.0), h: fixed(3.0), style: dot }) } } }
+                }
+                v.decorative()
+            }
+        }
+    }
+}
+
+/// A hidden sidebar over the window while the pointer is at its edge, with the button that keeps it.
+priv fn draw_peek(m: Model, p: Palette, left: bool, w: f32, open: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    // It comes in from beyond the edge: the part outside is cut by the row's end.
+    let at: f32 = 6.0 - 28.0 * (1.0 - open)
+    let gap: f32 = std.num.max(at, 0.0)
+    let whole: f32 = w + 10.0
+    v.row(if left { "peek-l" } else { "peek-r" }, ui.Box { h: .Fill, justify: if left { .Start } else { .End }, pad: ui.Insets { top: 6.0, bottom: 6.0, left: if left { gap } else { 0.0 }, right: if left { 0.0 } else { gap } }, style: v.style(ui.Style { overlay: true, blocks_input: false, opacity: open }) }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, radius: 12.0, bg: .Some(p.peek), border_w: 1.0, border: .Some(p.border), clip_children: true, shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.14 * open })
+        v.col("card", ui.Box { w: fixed(whole), h: .Fill, pad: ui.Insets.xy(5.0, 0.0), style: st }) { mut v =>
+            v.row("head", ui.Box { h: fixed(TITLE_H - 6.0), align: .Center, justify: if left { .Start } else { .End }, pad: ui.Insets { left: if left { 73.0 } else { 0.0 }, right: 3.0 } }) { mut v =>
+                icon_button(m, mut v, p, "pin", if left { "panel-left" } else { "panel-right" }, if left { "Keep sidebar open  ⌘B" } else { "Keep right panel open  ⌥⌘B" }, 24.0, if left { .Left } else { .Right })
+            }
+            body(mut v)
+        }
+    }
+}
+
+/// The agents' newer versions, under their button.
+priv fn draw_updates(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let (busy, failed): (u64, u64) = (0, 0)
+    for u in m.updates { if u.state == 1 { busy += 1 } else if u.state == 2 { failed += 1 } }
+    v.stack("updates", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.on_click(.Updates)
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left: 84.0, top: TITLE_H - 2.0 } }) { mut v =>
+            v.col("box", ui.Box { w: fixed(320.0), gap: 10.0, style: raised(mut v, p, 12.0, 14.0) }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { gap: 4.0 }) { mut v =>
+                    v.col("t", ui.Box { gap: 7.0 }) { mut v =>
+                        v.text("a", "Updates", ink(mut v, p.text, 13.5, ui.FACE_BOLD))
+                        v.text("b", if busy > 0 { "Updating $busy…" } else if failed > 0 { "$failed didn't finish" } else if m.updates.is_empty() { "Everything is up to date" } else { "${m.updates.len()} available" }, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+                    }
+                    if busy == 0 && !m.updates.is_empty() {
+                        v.row("skip", ui.Box { w: .Hug, h: fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { corners: .Capsule, hover_bg: .Some(p.hover) }) }) { mut v =>
+                            v.on_click(.SkipUpdates)
+                            v.describe_label("Skip")
+                            v.text("t", "Skip", ink(mut v, p.muted, 12.5, ui.FACE_REGULAR))
+                        }
+                        v.row("go", ui.Box { w: .Hug, h: fixed(24.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.update), hover_bg: .Some(p.update_over), pressed_bg: .Some(p.update_over) }) }) { mut v =>
+                            v.on_click(.UpdateAll)
+                            v.describe_label(if failed > 0 { "Retry" } else { "Update" })
+                            v.text("t", if failed > 0 { "Retry" } else { "Update" }, ink(mut v, white(), 12.5, ui.FACE_REGULAR))
+                        }
+                    }
+                }
+                for u in m.updates {
+                    v.row("u${u.key}", ui.Box { h: fixed(30.0), gap: 10.0, align: .Center }) { mut v =>
+                        v.row("i", ui.Box { w: fixed(16.0), h: fixed(16.0), align: .Center, justify: .Center }) { mut v => if u.state == 1 { ui.kit.spinner(mut v, "s", 14.0, p.muted) } else { agent_icon(m, mut v, "i", kind_named(u.key), 16.0) } }
+                        v.text_box("n", u.name, .Fill, .Hug, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+                        if u.state == 1 { v.text("s", "Updating…", ink(mut v, p.muted, 12.5, ui.FACE_REGULAR)) } else {
+                            v.text("f", "${u.now} →", ink(mut v, p.faint, 13.0, ui.FACE_REGULAR))
+                            v.text("l", u.latest, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                        }
+                    }
+                    if u.state == 2 { v.row("e${u.key}", ui.Box { h: fixed(18.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 26.0 } }) { mut v => lucide(m, mut v, "i", "circle-x", 12.0, 12.0, "r"); v.text_box("t", u.error, .Fill, .Hug, ink(mut v, p.danger, 12.0, ui.FACE_REGULAR)) } }
+                }
+                v.text_box("say", "Running sessions aren't interrupted. New sessions use the new version.", fixed(290.0), .Hug, prose(mut v, p.muted, 12.5, ui.FACE_REGULAR, 18.0))
+            }
+        }
+    }
+}
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let p = palette(m.dark, m.clear)
+    let empty: Vec<str> = []
+    let (cx, _, cw, ch) = m.card()
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if m.clear { ui.Color.with_alpha(palette(m.dark, false).window, if m.dark { 0.94 } else { 0.96 }) } else { p.window }), clip_children: true }) }) { mut v =>
+        draw_drops(m, drops_at(cx, cw), mut v)
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            draw_title(m, p, mut v)
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                // A panel keeps its own width while it opens and closes; only what shows of it changes.
+                let clip = v.style(ui.Style { clip_children: true })
+                v.row("l", ui.Box { w: fixed(cx - if m.left.open > 0.0 { GAP } else { 0.0 }), h: .Fill, justify: .End, style: clip }) { mut v =>
+                    if m.left.open > 0.0 { if m.settings > 0 { draw_pages(m, p, mut v) } else { draw_sidebar(m, p, mut v) } }
+                }
+                if m.left.open > 0.0 { v.spacer("lg", fixed(GAP), .Fill) }
+                v.col("center", ui.Box { w: fixed(cw), h: .Fill }) { mut v =>
+                    let room: f32 = deck_room(m.strips())
+                    if m.settings > 0 { draw_settings(m, p, cw, ch, mut v) } else if m.grid { draw_grid(m, p, cw, ch, mut v) } else {
+                        v.stack("stack", ui.Box { w: fixed(cw), h: fixed(room + ch) }) { mut v =>
+                            if room > 0.0 { draw_deck(m, p, mut v) }
+                            v.col("top", ui.Box { h: .Fill, pad: ui.Insets { top: room } }) { mut v => draw_card(m, p, mut v) }
+                        }
+                    }
+                    if m.dock.open > 0.0 && m.settings == 0 { draw_dock(m, p, mut v) }
+                }
+                if m.right.open > 0.0 && m.settings == 0 {
+                    v.spacer("rg", fixed(GAP), .Fill)
+                    v.row("r", ui.Box { h: .Fill, style: clip }) { mut v => draw_right(m, p, m.change_icons.lookup(m.path) ?? empty, mut v) }
+                }
+            }
+            draw_bottom(m, p, mut v)
+        }
+        let tall: f32 = m.win_h - TITLE_H - BOTTOM_H
+        if m.left.open == 1.0 { draw_edge(m, mut v, p, "le", 1, cx - 6.0, TITLE_H, 12.0, tall) }
+        if m.right.open == 1.0 && m.settings == 0 { draw_edge(m, mut v, p, "re", 2, cx + cw - 6.0, TITLE_H, 12.0, tall) }
+        if m.docked() && m.dock.open == 1.0 { draw_edge(m, mut v, p, "de", 3, cx + 6.0, m.card().1 + ch - 6.0, cw - 12.0, 12.0) }
+        if m.left_hidden && m.peek_l.open > 0.0 && m.settings == 0 { draw_peek(m, p, true, m.left_w, m.peek_l.open, mut v) { mut v => draw_sidebar(m, p, mut v) } }
+        if m.right_hidden && m.peek_r.open > 0.0 && m.settings == 0 { draw_peek(m, p, false, m.right_w, m.peek_r.open, mut v) { mut v => draw_right(m, p, m.change_icons.lookup(m.path) ?? empty, mut v) } }
+        draw_drop(p, m.drop, mut v)
+        if !m.pick.key.is_empty() { draw_pick(m, p, mut v) }
+        if m.updates_open { draw_updates(m, p, mut v) }
+        if m.spend.open { draw_spend(m, p, mut v) }
+        if m.acts.open { draw_acts(m, p, mut v) }
+        if m.devs.open { draw_devs(m, p, mut v) }
+        if m.hauls.open { draw_hauls(m, p, mut v) }
+        if m.menu is .Some(menu) { draw_menu(m, p, menu, mut v) }
+        if m.sheet is .Some(s) { draw_sheet(m, p, s, mut v) }
+        if m.toast is .Some(t) { draw_toast(m, p, t, mut v) }
+        if m.searching { draw_search(m, p, mut v) }
+        if m.tip_shown() && m.tip is .Some(t) { if t.label.starts_with("\x01") { draw_sight_card(m, p, t, mut v) } else { draw_tip(m, p, t, mut v) } }
+    }
+}
+
+/// Messages wait here until the loop, which holds the window and the terminals, handles them.
+pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        // At once: the next key of the same moment is checked against the text as it is then.
+        .ChatDraft(change) => if m.active() is .Some(i) { let _ = m.tabs[i].chat.field.apply_change(change) }
+        .FontName(change) => { let _ = m.font_name.apply_change(change); m.queue.push(.Choose { key: "terminal_font_family", value: m.font_name.value.trim() }) }
+        .ShellName(change) => { let _ = m.shell_name.apply_change(change); m.queue.push(.Choose { key: "shell", value: m.shell_name.value.trim() }) }
+        .RelayName(change) => { let _ = m.phone.relay.apply_change(change); m.queue.push(.Choose { key: "relay_url", value: m.phone.relay.value.trim() }); m.queue.push(.Phone(.Moved)) }
+        .SpaceName(change) => { let _ = m.ws_name.apply_change(change) }
+        .Find(change) => {
+            let was: str = m.query.value.clone()
+            let _ = m.query.apply_change(change)
+            if m.query.value != was { m.chosen = 0; m.chose = false; m.show_row = true; if !m.picking { m.queue.push(.FindFiles) } }
+        }
+        .Tip { label, rect, tab } => {
+            let same: bool = match m.tip { .Some(t) => t.label == label && t.rect.x == rect.x && t.rect.y == rect.y, .None => false }
+            if !same { m.tip = .Some(Tip { label, rect, tab, at_ns: m.now_ns }) }
+        }
+        .TipEnd => m.tip = .None
+        .PickFind(change) => { let _ = m.pick.words.apply_change(change); m.pick.at = 0 }
+        .Gh(.Pad(change)) => if std.mem.take(mut m.sheet) is .Some(s) { let _ = s.pad.field.apply_change(change); s.error = ""; m.sheet = .Some(move s) }
+        .Srv(.Field { which, change }) => if std.mem.take(mut m.sheet) is .Some(s) { let _ = s.fields[which].apply_change(change); s.error = ""; m.sheet = .Some(move s) }
+        .Graph(.Words(change)) => if m.active() is .Some(i) { if std.mem.take(mut m.tabs[i].graph) is .Some(g) { let _ = g.words.apply_change(change); m.tabs[i].graph = .Some(move g) } }
+        .Act(.Words(change)) => { let _ = m.jot.apply_change(change) }
+        .Srv(.Words(change)) => if m.active() is .Some(i) { if std.mem.take(mut m.tabs[i].far) is .Some(f) { let _ = f.words.apply_change(change); m.tabs[i].far = .Some(move f) } }
+        .Srv(.Said(change)) => if m.active() is .Some(i) { if std.mem.take(mut m.tabs[i].far) is .Some(f) { let _ = f.answer.apply_change(change); m.tabs[i].far = .Some(move f) } }
+        .Answer(change) => {
+            let was: str = m.answer.value.clone()
+            let _ = m.answer.apply_change(change)
+            if m.asking == 3 && m.answer.value != was { m.queue.push(.Answered) }
+        }
+        other => m.queue.push(move other)
+    }
+    cmds
+}

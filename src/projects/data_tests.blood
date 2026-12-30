@@ -1,0 +1,197 @@
+namespace parcel
+
+test "base_name takes the last part" {
+    assert base_name("/a/b/Parcel") == "Parcel"
+    assert base_name("/a/b/Parcel/") == "Parcel"
+    assert base_name("x") == "x"
+}
+
+test "head_branch reads a branch, a slashed branch and a detached head" {
+    assert head_branch("ref: refs/heads/main\n") == "main"
+    assert head_branch("ref: refs/heads/fix/tabs\n") == "fix/tabs"
+    assert head_branch("0123456789abcdef\n") == "0123456"
+    assert head_branch("") == ""
+}
+
+test "parse_workspaces keeps order and empty ones, and ignores unknown fields" {
+    let ws = parse_workspaces(r#"{"sort":"x","workspaces":[{"id":"1","name":"İş","folders":["/p/one","/p/two"],"icon":"a"},{"name":"Empty","folders":[]},{"name":"B","folders":["/q"]}]}"#)
+    assert ws.len() == 3
+    assert ws[0].name == "İş" && ws[0].id == "1" && ws[0].folders.len() == 2
+    assert ws[0].projects[1].name == "two"
+    assert ws[1].projects.is_empty()
+    assert ws[2].projects[0].path == "/q"
+}
+
+test "parse_workspaces survives broken text" {
+    assert parse_workspaces("").len() == 0
+    assert parse_workspaces("{\"workspaces\":").len() == 0
+    assert parse_workspaces("[]").len() == 0
+}
+
+test "parse_git reads branch, changes, unpushed commits and the appearance" {
+    let out: str = "## main...origin/main [ahead 2, behind 11]\r\nM  a/b.rs\r\n M c.rs\r\nMM d.rs\r\n?? new file.txt\r\nR  old.rs -> now.rs\r\n\x1eabc1234\r\n\x1eabc1234\x1f1000\x1ffixed: x | y\r\ndef5678\x1f100\x1ffirst\r\n\x1e8200\r\n\x1eDark\r\n\x1eorigin\r\n\x1e"
+    let .Some((git, dark)) = parse_git(out) else { assert false; return }
+    assert dark
+    assert git.branch == "main"
+    assert git.upstream
+    assert git.ahead == 2
+    assert git.behind == 11
+    assert git.changes.len() == 6
+    assert git.changes[0].staged
+    assert git.changes[0].path == "a/b.rs"
+    assert !git.changes[1].staged
+    assert git.changes[4].status == "U"
+    assert git.changes[4].path == "new file.txt"
+    assert git.changes[5].path == "now.rs"
+    assert git.changes[5].from == "old.rs"
+    assert git.remote
+    assert git.commits[0].unpushed
+    assert git.commits[0].when == "2h"
+    assert git.commits[0].subject == "fixed: x | y"
+    assert !git.commits[1].unpushed
+}
+
+test "parse_git handles no repository, a new one and cut output" {
+    let .Some((none, dark)) = parse_git("\x1e\x1e\x1e8200\n\x1e\x1e\x1e") else { assert false; return }
+    assert !dark
+    assert none.branch == ""
+    assert none.changes.is_empty()
+    let .Some((fresh, _)) = parse_git("## No commits yet on dev\n\x1e\x1e\x1e8200\n\x1e\x1e\x1e") else { assert false; return }
+    assert fresh.branch == "dev"
+    assert !fresh.upstream
+    assert parse_git("## main\n\x1e") is .None
+}
+
+test "parse_order keeps the user's order and only folders" {
+    let .Some(root) = (try std.json.Value.parse(r#"{"project_order":{"":["dir:/b","conn:1","dir:/a"],"x":["dir:/c"]}}"#)).ok() else { assert false; return }
+    let order = parse_order(root, "")
+    assert order.len() == 2
+    assert order[0] == "/b"
+    assert order[1] == "/a"
+}
+
+test "icon_for tries the name, then the longest ending" {
+    let .Some(root) = (try std.json.Value.parse(r#"{"iconDefinitions":{"ts":{"iconPath":"./t.svg"},"dts":{"iconPath":"./d.svg"},"document":{"iconPath":"./x.svg"},"folder":{"iconPath":"./f.svg"},"lock":{"iconPath":"./l.svg"}},"fileExtensions":{"ts":"ts","d.ts":"dts"},"fileNames":{"Cargo.lock":"lock"},"folderNames":{}}"#)).ok() else { assert false; return }
+    let t = IconTheme { dir: "/i", root }
+    assert t.icon_for("a.b.ts", false) == "/i/t.svg"
+    assert t.icon_for("a.d.ts", false) == "/i/d.svg"
+    assert t.icon_for("Cargo.lock", false) == "/i/l.svg"
+    assert t.icon_for("README", false) == "/i/x.svg"
+    assert t.icon_for("src", true) == "/i/f.svg"
+}
+
+test "files in conflict are marked once and never offered for staging" {
+    let .Some((git, _)) = parse_git("## main\nUU a.rs\nAA b.rs\n M c.rs\n\x1e\x1e\x1e1\n\x1e\x1e\x1e") else { assert false; return }
+    assert git.changes.len() == 3
+    assert git.changes[0].conflict && git.changes[1].conflict && !git.changes[2].conflict
+    let paths = paths_of(git, false)
+    assert paths.len() == 1
+    assert paths[0] == "c.rs"
+}
+
+test "parse_outcome tells a failed push after a commit from a failed commit" {
+    let good = parse_outcome("welcome\r\n\x02\x1d\x1e0\x1e")
+    assert good.ok && good.committed && good.lines.is_empty()
+    let half = parse_outcome("\x02\x1dfatal: no route\r\nhint: try later\r\n\x1e128\x1e")
+    assert !half.ok && half.committed
+    assert half.lines.len() == 1
+    assert half.lines[0] == "fatal: no route"
+    let none = parse_outcome("\x02")
+    assert !none.ok && !none.committed && none.lines.len() == 1
+}
+
+test "saved conversations are read, and odd ones left out" {
+    let tabs = parse_saved_tabs(r#"{"session":{"tabs":[{"kind":"terminal","agent":"claude","session":"aaf9380c-c618","project":"dir:/p","cwd":"/p/w","name":"Fix"},{"kind":"home","project":"dir:/p"},{"kind":"terminal","agent":"claude","session":"x; rm -rf ~","project":"dir:/p"},{"kind":"terminal","agent":"codex","session":"12345678","project":"dir:/q","cwd":null}]}}"#)
+    assert tabs.len() == 2
+    assert tabs[0].cwd == "/p/w"
+    assert tabs[0].title == "Fix"
+    assert tabs[1].cwd == "/q"
+}
+
+test "unquote undoes git's quoting" {
+    assert unquote("plain.txt") == "plain.txt"
+    assert unquote("\"b c.txt\"") == "b c.txt"
+    assert unquote("\"a\\\"b\\\\n.txt\"") == "a\"b\\n.txt"
+}
+
+test "projects used last come first" {
+    let list = by_use([Project { name: "a", path: "/a", used: 3 }, Project { name: "b", path: "/b", used: 9 }, Project { name: "c", path: "/c" }])
+    assert list[0].path == "/b" && list[1].path == "/a" && list[2].path == "/c"
+}
+
+test "an app is a folder with something to run, once, and workspace members are left out" {
+    let out: str = "./relay/Cargo.toml\r\n./web/package.json\n./web/wrangler.toml\n./web/deploy.sh\n./packaging/build.sh\n"
+    let apps = parse_apps("/p", out)
+    assert apps.len() == 3
+    assert apps[0].name == "packaging" && apps[0].kind == ""
+    assert apps[1].name == "relay" && apps[1].kind == "Rust"
+    assert apps[2].name == "web" && apps[2].kind == "Cloudflare Workers"
+    assert parse_apps("/p", "./core/Cargo.toml\n#workspace\n").is_empty()
+}
+
+test "a goal's title and steps are read" {
+    let .Some(g) = parse_goal("# Ship it\nDue: 2026-12-31\n## Steps\n- [x] one\n- [ ] two\n## Later\n- [ ] not a step\n") else { assert false; return }
+    assert g.title == "Ship it" && g.steps == 2 && g.done == 1 && !g.reached && g.due == "2026-12-31"
+    assert parse_goal("nothing here") is .None
+}
+
+test "files get the icon the other Parcel draws" {
+    assert file_symbol("main.rs", false, false) == "file-code"
+    assert file_symbol("Cargo.toml", false, false) == "package"
+    assert file_symbol("README.md", false, false) == "book-open"
+    assert file_symbol("src", true, true) == "folder-open"
+    assert file_symbol("noext", false, false) == "file"
+}
+
+test "branches: local first, remote ones only without a local one, and what each lacks" {
+    let us: str = "\x1f"
+    let text: str = "refs/heads/main${us}origin/main${us}[ahead 2, behind 1]${us}/w\nrefs/remotes/origin/HEAD${us}${us}${us}\nrefs/remotes/origin/main${us}${us}${us}\nrefs/remotes/origin/feat/x${us}${us}${us}\nrefs/heads/old${us}origin/old${us}[gone]${us}\nrefs/heads/mine${us}${us}${us}/w2\n"
+    let b = parse_branches(text, "main")
+    assert b.len() == 4
+    assert b[0].name == "main" && b[0].note == "↑2 ↓1" && b[0].folder == ""
+    assert b[1].note == "deleted on remote"
+    assert b[2].note == "local only" && b[2].folder == "/w2"
+    assert b[3].name == "origin/feat/x" && b[3].remote
+}
+
+test "a copy keeps the extension, and names that leave the folder are refused" {
+    assert copy_name("a.txt", 1) == "a copy.txt"
+    assert copy_name("a.txt", 2) == "a copy 2.txt"
+    assert copy_name(".env", 1) == ".env copy"
+    assert copy_name("Makefile", 1) == "Makefile copy"
+    assert bad_name("a/b.txt") == "" && bad_name("çay.txt") == ""
+    assert bad_name("") != "" && bad_name("../x") != "" && bad_name("/x") != "" && bad_name("a//b") != "" && bad_name("a/") != ""
+}
+
+test "money, and days by their name" {
+    assert money(1234567.891) == "$$1,234,567.89" && money(0.05) == "$$0.05"
+    assert day_of(1798572201) == "2026-12-29" && day_of(0) == "1970-01-01" && day_of(951782400) == "2000-02-29"
+}
+
+test "Codex's limits: the last ones written, with their windows" {
+    let line = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":55.0,\"window_minutes\":300,\"resets_at\":100},\"secondary\":{\"used_percent\":9.0,\"window_minutes\":10080,\"resets_at\":900}}}}"
+    let l = codex_limits("x\n$line\n")
+    assert l.len() == 2 && l[0].label == "5-hour" && l[1].label == "Weekly" && l[0].window == 18000 && l[1].window == 604800
+    assert until(7800) == "2h 10m" && until(273600) == "3d 4h" && until(20) == "1m"
+}
+
+test "a workspace is listed as it is sorted, and goes back" {
+    let w = Workspace { name: "w", base: ["/b", "/a", "/c"], own: ["/c", "/b"], projects: [Project { name: "Z", path: "/a", used: 5 }, Project { name: "x", path: "/b", used: 9 }, Project { name: "y", path: "/c" }] }
+    for want in [("Manual", "/b/a/c"), ("Own", "/c/b/a"), ("RecentActivity", "/b/a/c"), ("Name", "/b/c/a"), ("Manual", "/b/a/c")] {
+        w.how = want.0.clone()
+        w.arrange()
+        let got: str = ""
+        for p in w.projects { got.push(p.path) }
+        assert got == want.1
+    }
+}
+
+test "scripts handed to a shell hold no NUL" {
+    for s in [GIT_SCRIPT, APPS_SCRIPT, OP_SCRIPT, COMMIT_SCRIPT, WEB_SCRIPT] { assert !s.contains("\0") }
+}
+
+test "folders added by hand are listed too" {
+    let .Some(root) = (try std.json.Value.parse(r#"{"projects":["/a/one","/b/two"]}"#)).ok() else { assert false; return }
+    assert parse_loose(root) == ["/a/one", "/b/two"]
+    assert parse_loose(std.json.Value.from_u64(0)).is_empty()
+}

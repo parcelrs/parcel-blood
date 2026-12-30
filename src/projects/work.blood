@@ -1,0 +1,194 @@
+/// Runs a project's commands in the terminal below, looks for them in its folders, and keeps its notes.
+namespace parcel
+
+/// Runs `$$2` in the shell `$$1` as if it was typed, and leaves how it ended in the file `$$3`.
+priv const RUN_SCRIPT: str = r#""$1" -l -i -c "$2"; c=$?; printf %s "$c" > "$3"; exit $c"#
+
+/// How long what was found in a project's folders is good while its page is looked at.
+priv const SCAN_NS: u64 = 20_000_000_000
+
+priv fn wall_secs() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+priv fn code_file(m: Model, tab: u64) -> str { "${m.live_dir}/code-$tab" }
+
+/// Shows the terminal below with this tab in front.
+priv fn show_dock(mut m: Model, path: str, id: u64) {
+    if !m.docks.contains(path) { m.docks.push(path.clone()) }
+    m.front.insert(dock_key(path), id)
+    m.in_dock = true
+}
+
+priv fn start_run(mut m: Model, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, root: str, t: Target, c: Cmd, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    // Already running: its terminal comes to the front instead of starting it twice.
+    if m.running(t.dir, c.line) is .Some(id) { show_dock(mut m, root, id); m.dirty = true; return }
+    let key: str = dock_key(root)
+    let old: Vec<u64> = []
+    for x in m.tabs { if x.path == key && x.exited && !x.run.is_empty() { old.push(x.id) } }
+    let id: u64 = next
+    next += 1
+    m.tabs.push(Tab { id, path: key, title: "${c.label} · ${t.name}", agent: .Shell, cwd: t.dir.clone(), run: c.line.clone(), pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+    show_dock(mut m, root, id)
+    for x in old { close_tab(mut m, mut ss, x) }
+    let .Some(i) = m.index_of(id) else { return }
+    start_tab(mut m, mut ss, sh, fonts, i, "/bin/sh", ["-c", RUN_SCRIPT, "sh", shell_of(m), c.line.clone(), code_file(m, id)], now)
+    if m.tabs[i].exited { return }
+    m.started.push(Started { tab: id, dir: t.dir.clone(), line: c.line.clone(), label: c.label.clone(), name: t.name.clone(), at: wall_secs(), deploy: c.group() == 2 })
+}
+
+/// A command ended: its terminal stays and says how it went, and it goes to the project's Recent.
+priv fn end_run(mut m: Model, mut side: Side, i: u64, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let id: u64 = m.tabs[i].id
+    let at: Option<u64> = .None
+    for k in 0..m.started.len() { if m.started[k].tab == id { at = .Some(k) } }
+    let .Some(k) = at else { return }
+    let .Some(s) = m.started.try_remove(k) else { return }
+    let file: str = code_file(m, id)
+    let code: i64 = match (try std.num.parse_u64(((try std.sys.Fs.read_text(file)).ok() ?? "").trim())).ok() { .Some(n) => n.to_i64(), .None => -1 }
+    let _ = try std.sys.Fs.remove(file)
+    // Stopped by hand is neither finished nor failed.
+    if code == 130 || code == 143 { code = -1 }
+    let secs: u64 = wall_secs().saturating_sub(s.at)
+    let words: str = if code == 0 { "${s.label} finished" } else if code > 0 { "${s.label} failed (exit $code)" } else { "${s.label} stopped" }
+    let none: Vec<ui.terminal.PaneAction> = []
+    m.tabs[i].pane.feed(std.bytes.of_str("\r\n\x1b[2m$words${if secs > 0 { " · ${took(secs)}" } else { "" }}\x1b[0m\x1b[?25l").view_of(), now, mut none)
+    let r = RunRecord { dir: s.dir.clone(), label: s.label.clone(), started: s.at, code, deploy: s.deploy, command: s.line.clone(), secs, branch: read_branch(project_path(m.tabs[i].path)) }
+    m.own_runs.push(r.clone())
+    while m.own_runs.len() > 200 { let _ = m.own_runs.try_remove(0) }
+    let _ = try m.runs.insert(0, r.clone())
+    if code >= 0 { say(mut m, words, code > 0, now); dev_ended(mut m, s.line, name_of(m, project_path(m.tabs[i].path)), secs, code, now) }
+    if code > 0 && secs >= 30 { tell_of(m, mut side, "notify_failed", 1, s.label, "Failed with status $code after ${took(secs)}", now) }
+    // An install or a build changes what there is to run.
+    let _ = side.scanned.remove(project_path(m.tabs[i].path))
+    side.stale = true
+    m.dirty = true
+}
+
+/// Everything that ran, here and in the other Parcel, the last one first.
+priv fn all_runs(m: Model) -> Vec<RunRecord> needs { std.sys.Fs } {
+    let out: Vec<RunRecord> = load_runs(m.home)
+    for r in m.own_runs { out.push(r.clone()) }
+    out.sort_by { a, b => b.started.cmp(a.started) }
+    out
+}
+
+/// Looks for tools in one folder at a time, so nothing waits for it, and shows them once all are read.
+priv fn scan_tools(mut m: Model, mut side: Side, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    let open: bool = match m.active() { .Some(i) => m.tabs[i].home || !m.tabs[i].tool.is_empty(), .None => false }
+    if open && now >= side.noted_ns + 3_000_000_000 { side.noted_ns = now; read_notes(mut m) }
+    if side.scan_root.is_empty() {
+        let all: Vec<str> = m.unfolded.clone()
+        all.push(m.path.clone())
+        all.push(m.pick.key.clone())
+        all.push(side.phone.root.clone())
+        for path in all {
+            if path.is_empty() || path.starts_with("dock:") || !m.apps.contains(path) { continue }
+            let old: bool = match side.scanned.lookup(path) { .Some(t) => open && path == m.path && now >= t + SCAN_NS, .None => true }
+            if !old { continue }
+            side.scanned.insert(path.clone(), now)
+            side.scan_root = path.clone()
+            side.scan_dirs = [path.clone()]
+            if m.apps.get_view(path) is .Some(l) { for a in l { side.scan_dirs.push(a.path.clone()) } }
+            side.scan_out = []
+            break
+        }
+        return
+    }
+    if side.scan_dirs.try_remove(0) is .Some(dir) {
+        let found = detect_dir(side.scan_root, dir, side.scan_out)
+        for t in found { let k: Target = t.clone(); k.logo = if t.logo.is_empty() { "" } else { side.icons.logo(t.logo) }; want_in(mut side, k.logo); side.scan_out.push(k) }
+    }
+    if !side.scan_dirs.is_empty() { return }
+    m.targets.insert(side.scan_root.clone(), std.mem.take(mut side.scan_out))
+    side.scan_root = ""
+    m.dirty = true
+}
+
+priv fn read_notes(mut m: Model) needs { std.sys.Fs } {
+    let text: str = (try std.sys.Fs.read_text(notes_file(m.path))).ok() ?? ""
+    if m.notes_text == "${m.path}\n$text" { return }
+    m.notes_text = "${m.path}\n$text"
+    m.todos.insert(m.path.clone(), parse_todos(text))
+    m.dirty = true
+}
+
+/// Writes a project's notes as `change` makes them; the file is started when there is none.
+priv fn edit_notes(mut m: Model, now: u64, change: |str| -> str) -> bool needs { std.sys.Fs } {
+    let file: str = notes_file(m.path)
+    for t in m.tabs { if t.unsaved() && t.edit is .Some(e) { if e.path == file { say(mut m, "notes.md has unsaved edits in its tab. Save it first.", true, now); return false } } }
+    let had: bool = (try std.sys.Fs.exists(file)).ok() ?? false
+    let was: Option<str> = if had { (try std.sys.Fs.read_text(file)).ok() } else { .Some(NOTES_TEMPLATE) }
+    let .Some(text) = was else { say(mut m, "Couldn't read the notes", true, now); return false }
+    let res: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(parent_of(file))?; std.sys.Fs.write_atomic(file, std.bytes.of_str(change(text)).view_of())? }
+    if res is .Err(e) { say(mut m, "Couldn't save the notes: $e", true, now); return false }
+    read_notes(mut m)
+    true
+}
+
+priv fn do_act(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, act: Act, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Process }
+{
+    match act {
+        .Part(k) => m.home_part = k
+        .Tree(path) => make_tree(mut m, mut side, sh, path, "", now)
+        .There { path, id, line } => {
+            show_project(mut m, path)
+            m.queue.push(if line.is_empty() { .Act(.Detail(id.clone())) } else { .Act(.Run { id: id.clone(), line: line.clone() }) })
+        }
+        .Run { id, line } | .Go { id, line } => {
+            let path: str = m.path.clone()
+            let .Some(t) = m.tool(path, id) else { return }
+            let sure: bool = act is .Go { .. }
+            for c in t.cmds {
+                if c.line != line { continue }
+                if !sure && m.running(t.dir, line) is .None {
+                    let clears: bool = c.label == "Clear cache"
+                    if clears || c.risky {
+                        let words: str = "This runs `$line` in ${short_path(t.dir, m.home)}${if clears { ". The caches are rebuilt on the next build, which takes longer." } else { " and publishes to production." }}"
+                        ask_sheet(mut m, 6, if clears { "Clear build caches of ${t.name}?" } else { "${c.label} ${t.name}?" }, words, if clears { "Clear cache" } else { "Run" }, false, id, [])
+                        if std.mem.take(mut m.sheet) is .Some(s) { s.project = line.clone(); m.sheet = .Some(move s) }
+                        return
+                    }
+                }
+                start_run(mut m, mut ss, sh, fonts, mut next, path, t, c, now)
+                return
+            }
+        }
+        .More(key) => if m.more.contains(key) { m.more.retain { k => k != key } } else { m.more.push(key.clone()) }
+        .Detail(id) => {
+            for t in m.tabs { if t.path == m.path && t.tool == id { m.front.insert(m.path.clone(), t.id); return } }
+            let .Some(t) = m.tool(m.path, id) else { return }
+            m.front.insert(m.path.clone(), next)
+            m.tabs.push(Tab { id: next, path: m.path.clone(), title: t.name.clone(), agent: .Viewer, tool: id.clone(), pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+            next += 1
+        }
+        .Env { id, env } => if env.is_empty() { let _ = m.envs.remove(id) } else { m.envs.insert(id.clone(), env.clone()) }
+        .Web(url) => if is_web_link(url) { let _ = try std.sys.run_argvs([["/usr/bin/open", url.clone()]], 1) }
+        .Mode(jotting) => { m.jotting = jotting; m.jot_given = false }
+        .Add => {
+            let text: str = m.jot.value.trim()
+            if text.is_empty() { return }
+            let (jotting, day) = (m.jotting, day_of(m.clock))
+            if edit_notes(mut m, now, { t => if jotting { add_jot(t, text, day) } else { add_todo(t, text) } }) { m.jot = ui.TextField {}; m.jot_given = false }
+        }
+        .Tick(i) => { let _ = edit_notes(mut m, now, { t => tick_todo(t, i) }) }
+        .Drop(i) => { let _ = edit_notes(mut m, now, { t => drop_todo(t, i) }) }
+        .DropJot(i) => { let _ = edit_notes(mut m, now, { t => drop_jot(t, i) }) }
+        .Clear => { let _ = edit_notes(mut m, now, { t => clear_done(t) }) }
+        .EditNotes => {
+            let file: str = notes_file(m.path)
+            if !((try std.sys.Fs.exists(file)).ok() ?? false) && !edit_notes(mut m, now, { t => t.clone() }) { return }
+            m.queue.push(.ViewFile(file))
+        }
+        .Notes => { open_home(mut m, mut next); m.home_part = 3; m.jot_given = false; m.in_dock = false }
+        .Ask { text, agent } => {
+            let id: u64 = next
+            next += 1
+            m.front.insert(m.path.clone(), id)
+            m.tabs.push(Tab { id, path: m.path.clone(), title: agent.label(), agent, first: text.clone(), pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+            wake_tab(mut m, mut ss, sh, fonts, m.tabs.len() - 1, now)
+        }
+        .Words(_) => {}
+    }
+    m.dirty = true
+}

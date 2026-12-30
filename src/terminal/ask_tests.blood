@@ -1,0 +1,28 @@
+namespace parcel
+
+priv fn some_seats() -> Vec<Seat> {
+    [Seat { id: 1, title: "CSV import", agent: "claude", name: "Claude Code", cwd: "/p/shop", state: "working" }, Seat { id: 2, title: "Review", agent: "codex", name: "Codex", cwd: "/p/shop/api" }
+     Seat { id: 3, title: "Terminal", cwd: "/p/shop" }, Seat { id: 4, title: "Docs", agent: "codex", name: "Codex", cwd: "/p/site" }]
+}
+priv fn picked(who: str, cwd: str, me: u64) -> u64 { match pick_seat(some_seats(), who, cwd, me) { .Ok(s) => s.id, .Err(_) => 0 } }
+
+test "a terminal is found by its id, its agent or its name, near ones first" {
+    assert picked("4", "/p/shop", 1) == 4 && picked("codex", "/p/shop", 1) == 2 && picked("Codex", "/p/site", 9) == 4
+    assert picked("csv", "/p/shop", 2) == 1 && picked("", "/p/shop", 1) == 2
+    // Two fit, the asker itself, and nobody.
+    assert picked("codex", "/elsewhere", 1) == 0 && picked("claude", "/p/shop", 1) == 0 && picked("gemini", "/p/shop", 1) == 0
+    assert picked("codex", "/p/shop-old", 1) == 0
+}
+
+test "the list lines up and marks the one asking" {
+    let t: str = seats_text(some_seats(), 1)
+    let l = t.split("\n")
+    assert l[0] == "1 (you)  Claude Code  working  shop  CSV import" && l[2] == "3        shell        idle     shop  Terminal"
+}
+
+test "a question is read whole or not at all" {
+    let .Some(q) = parse_question("read\x1fcodex\x1f9999999\x1f1\x1f/p\x1f7") else { assert false; return }
+    assert q.lines == 5000 && q.reply && q.me == 7 && q.cwd == "/p"
+    assert parse_question("read\x1fx") is .None
+    assert screen_end("a\nb  \nc\n\n \n", 2) == "b\nc\n"
+}

@@ -1,0 +1,61 @@
+/// What other programs know, taken in and followed.
+namespace parcel
+
+priv const TOLD: str = "S\x1forca\x1fOrca\x1f1\nW\x1fp1\x1fOrca\nP\x1fBeta\x1f/r/b\nW\x1fp1/g\x1fClients / Acme\nP\x1fAlpha\x1f/r/a\nP\x1fDelta\x1f/r/d\nM\x1f/Volumes/x\nS\x1fclaude\x1fClaude Code\x1f0\nW\x1fclaude\x1fClaude Code\nP\x1fa\x1f/r/a\n"
+
+priv fn ticks(keys: Vec<str>) -> Map<str, bool> { let m: Map<str, bool> = Map.new(); for k in keys { m.insert(k.clone(), true) }; m }
+
+test "lists of other programs are read" {
+    let o = parse_origins(TOLD)
+    assert o.len() == 2 && o[0].live && !o[1].live
+    assert o[0].count() == 3 && o[0].sets[1].title == "Clients / Acme" && o[0].sets[1].folders[1].1 == "/r/d"
+    assert o[0].missing.len() == 1
+    assert parse_origins("P\x1fx\x1f/x\nW\x1fa\x1fb\n").is_empty()
+}
+
+test "only what was ticked comes in, and a second time adds to it" {
+    let o = parse_origins(TOLD)
+    let ours: Vec<OwnSpace> = []
+    let brought: Vec<Brought> = []
+    let (made, grown) = take_origin(mut ours, mut brought, ["All", "Clients / Acme"], o[0], ticks(["orca|/r/a"]))
+    assert made == 1 && grown == 0 && ours.len() == 1
+    assert ours[0].name == "Clients / Acme 2" && ours[0].folders.len() == 1
+    let (again, more) = take_origin(mut ours, mut brought, ["All"], o[0], ticks(["orca|/r/d"]))
+    assert again == 0 && more == 1 && ours[0].folders.len() == 2
+    let (none, same) = take_origin(mut ours, mut brought, ["All"], o[0], ticks(["orca|/r/d"]))
+    assert none == 0 && same == 0
+}
+
+test "following brings what is new and takes away what went, nothing else" {
+    let o = parse_origins(TOLD)
+    let ours: Vec<OwnSpace> = []
+    let brought: Vec<Brought> = []
+    assert !follow(mut ours, mut brought, [], o[0])
+    let _ = take_origin(mut ours, mut brought, [], o[0], ticks(["orca|/r/a"]))
+    // The one left out by hand doesn't come by itself.
+    assert !follow(mut ours, mut brought, [], o[0]) && ours.len() == 1 && ours[0].folders.len() == 1
+    ours[0].folders.push("/mine")
+    let later = parse_origins(std.text.replace(TOLD, "P\x1fAlpha\x1f/r/a\n", "P\x1fNew\x1f/r/n\n"))
+    assert follow(mut ours, mut brought, [], later[0])
+    assert ours[0].folders.contains("/mine") && ours[0].folders.contains("/r/n") && !ours[0].folders.contains("/r/a") && !ours[0].folders.contains("/r/d")
+    // On a disk that isn't there now it stays.
+    let away = parse_origins(std.text.replace(TOLD, "P\x1fAlpha\x1f/r/a\n", "M\x1f/r/n\n"))
+    assert !follow(mut ours, mut brought, [], away[0]) && ours[0].folders.contains("/r/n")
+    assert can_follow(brought)
+}
+
+test "a group made there later comes as a workspace" {
+    let o = parse_origins(TOLD)
+    let ours: Vec<OwnSpace> = []
+    let brought: Vec<Brought> = []
+    let _ = take_origin(mut ours, mut brought, [], o[0], ticks(["orca|/r/a"]))
+    let later = parse_origins(std.text.replace(TOLD, "M\x1f/Volumes/x\n", "W\x1fp1/h\x1fNew group\nP\x1fz\x1f/r/z\n"))
+    assert follow(mut ours, mut brought, ["Clients / Acme"], later[0]) && ours.len() == 2 && ours[1].name == "New group"
+    assert !follow(mut ours, mut brought, ["Clients / Acme", "New group"], later[0])
+}
+
+test "what came in is said plainly" {
+    assert brought_words(1, 1, 0) == "Imported 1 folder into 1 workspace"
+    assert brought_words(3, 0, 1) == "Added 3 folders to 1 workspace"
+    assert brought_words(3, 0, 0) == "Those folders are here already"
+}

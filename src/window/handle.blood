@@ -1,0 +1,651 @@
+/// Does what a message says.
+namespace parcel
+
+/// Runs the messages the view sent. False when the app should quit.
+priv fn handle(mut m: Model, mut side: Side, mut ss: Vec<Session>, mut sh: ui.Window, mut fonts: Fonts, headless: bool, mut next: u64, now: u64) -> bool
+    needs { Dress, Line, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Process }
+{
+    let msgs: Vec<Msg> = std.mem.take(mut m.queue)
+    for msg in msgs {
+        let before: str = m.path.clone()
+        // Going anywhere else leaves the settings.
+        let covered: u64 = m.start
+        if m.start > 0 && covers(msg) { m.start = 0 }
+        if m.settings > 0 && leaves(msg) { m.settings = 0; m.dock = Slide { open: if m.docked() { 1.0 } else { 0.0 } } }
+        match msg {
+            .Prefs => m.queue.push(.Settings(if m.settings > 0 { 0 } else { 1 }))
+            .Settings(k) => {
+                if m.settings == 0 && k > 0 { m.font_name.set(m.prefs.text("terminal_font_family")); m.shell_name.set(m.prefs.text("shell")); m.phone.relay.set(m.prefs.text("relay_url")); m.note_said = "" }
+                if k != m.settings { m.ws_edit = 0 }
+                if k == page_no("Appearance") { show_samples(mut m, mut side) }
+                if k != 2 { m.ws_new = "" }
+                if k == page_no("Workspaces") && !m.bring.read { ask_origins(mut m, mut side, "all") }
+                m.settings = k
+                m.in_dock = false
+                m.asking = 0
+                m.dock = Slide { open: if m.docked() { 1.0 } else { 0.0 } }
+            }
+            .Choose { key, value } => {
+                if key == "browser_folders_first" { for i in 0..m.tabs.len() { if std.mem.take(mut m.tabs[i].far) is .Some(f) { sort_remote(mut f.list, f.by, f.up, value == "true"); m.tabs[i].far = .Some(move f) } } }
+                m.prefs.put(key, value)
+                match key {
+                    "ui_font_size" => { fit_ui(mut m, mut sh); m.queue.push(.Font(2_000)) }
+                    "terminal_font_family" => { m.queue.push(.Font(2_000)) }
+                    "shell" => m.shell_ok = is_program(value)
+                    "sync_workspaces" => side.follow_ns = 0
+                    "file_icons" => { side.icons.on = value != "default"; show_samples(mut m, mut side); side.stale = true; side.looked_ns = 0; refresh_files(mut m, mut side) }
+                    "hide_agent_credits" => make_live(mut m)
+                    _ => {}
+                }
+            }
+            .Nudge { key, by } => m.prefs.put(key, "${std.num.clamp(m.prefs.number(key).to_i64() + by, 1, if key == "recent_count" { 50 } else { 10 })}")
+            .FontName(_) | .ShellName(_) | .RelayName(_) | .SpaceName(_) => {}
+            .Awake(act) => do_awake(mut m, mut side, act)
+            .Renew(act) => do_renew(mut m, mut side, act)
+            .NewWindow => another_window(mut m, side, now)
+            .About => m.queue.push(.Settings(page_no("About")))
+            .Phone(act) => do_phone(mut m, mut side, mut sh, act, now)
+            .SpaceEdit { id, what } => {
+                m.menu = .None
+                if what > 0 && m.settings != page_no("Workspaces") { m.settings = page_no("Workspaces"); m.in_dock = false; m.asking = 0; m.dock = Slide { open: if m.docked() { 1.0 } else { 0.0 } } }
+                m.ws_edit = what
+                m.ws_at = id.clone()
+                m.ws_asked = false
+                m.ws_name.set(if what == 1 && space_at(m, id) is .Some(i) { m.workspaces[i].name.clone() } else { "" })
+            }
+            .SpaceNamed => if name_ok(m) {
+                let name: str = m.ws_name.value.trim()
+                if m.ws_edit == 1 && space_at(m, m.ws_at) is .Some(i) { rename_space(mut m, i, name) }
+                if m.ws_edit == 4 {
+                    m.ws_new = new_space(mut m.spaces, name)
+                    reload(mut m)
+                    if space_at(m, m.ws_new) is .Some(i) { m.ws = i }
+                }
+                m.ws_edit = 0
+            }
+            .SpaceIcon { id, icon } => if space_at(m, id) is .Some(i) {
+                let k: u64 = keep_space(mut m.spaces, m.workspaces[i])
+                m.spaces[k].icon = icon.clone()
+                m.workspaces[i].icon = icon.clone()
+                m.ws_edit = 0
+            }
+            .SpaceAdd(id) => { let open: bool = false; for t in side.tasks { if t.0 == "into" { open = true } }; if !open { side.tasks.push(("into", id.clone())) } }
+            .SpaceDrop { id, path } => if space_at(m, id) is .Some(i) {
+                let k: u64 = keep_space(mut m.spaces, m.workspaces[i])
+                m.spaces[k].folders.retain { f => f != path }
+                reload(mut m)
+            }
+            .SpaceDelete(id) => if space_at(m, id) is .Some(i) {
+                let name: str = m.workspaces[i].name.clone()
+                drop_space(mut m.spaces, m.workspaces[i])
+                m.ordered.retain { n => n != name }
+                m.resorted.retain { n => n != name }
+                m.ws_edit = 0
+                // The one shown gives way to all folders; the project in front stays.
+                reload(mut m)
+            }
+            .TryNote => { m.note_said = "Sending…"; let _ = side.notes.add(Note { tab: 0, done: false, title: "Parcel", body: "Notifications work (${now / 1_000_000_000})" }, now) }
+            .Project(i) => {
+                select_project(mut m, i)
+                // Clicked while it is in front, it folds and unfolds.
+                if m.path == before && !m.grid && !m.goals && covered == 0 { m.queue.push(.Unfold(m.path.clone())); open_home(mut m, mut next) }
+                m.grid = false
+                m.goals = false; m.disk.open = false
+            }
+            .WorkspacePick(i) => if i < m.workspaces.len() && i != m.ws {
+                m.ws = i
+                let here: bool = false
+                for pr in m.workspaces[i].projects { if pr.path == m.path { here = true } }
+                if !here { select_project(mut m, 0) }
+            }
+            .Mode(mode) => {
+                m.mode = mode.clone()
+                set_dark(mut m, mut sh, if mode == "system" { side.system_dark } else { mode == "dark" })
+                if mode == "system" { side.stale = true; side.looked_ns = 0 }
+            }
+            .Reload => { side.scanned = Map.new(); m.reloaded_ns = now; reload(mut m); load_servers(mut m, side); m.project_servers = Map.new(); side.stale = true; side.looked_ns = 0; m.apps = Map.new(); look_for_apps(mut m, mut side); refresh_files(mut m, mut side) }
+            .AddFolder => { let open: bool = false; for t in side.tasks { if t.0 == "folder" || t.0 == "into" { open = true } }; if !open { side.tasks.push(if m.ws > 0 { ("into", m.workspaces[m.ws].id.clone()) } else { ("folder", m.home.clone()) }) } }
+            .Unfold(path) => if m.unfolded.contains(path) { m.unfolded.retain { u => u != path } } else { unfold(mut m, path); look_for_apps(mut m, mut side) }
+            .FoldAll => m.folded = !m.folded
+            .NewAt { path, cwd, agent } => {
+                show_project(mut m, path)
+                if m.path != before { project_changed(mut m, mut side); before = m.path.clone() }
+                open_tab(mut m, mut ss, sh, fonts, mut next, agent, "", cwd, [], now)
+            }
+            .Disk(act) => do_disk(mut m, mut side, act)
+            .Dev(act) => do_dev(mut m, mut side, act, now)
+            .Grid => { m.grid = !m.grid; m.goals = false; m.disk.open = false; m.in_dock = false }
+            .Goals => { m.goals = !m.goals; m.grid = false; m.disk.open = false; m.in_dock = false }
+            .Home => open_home(mut m, mut next)
+            .PickOpen(path) => if m.pick.key != path && !m.unfolded.contains(path) { m.pick = Pick { key: path.clone(), y: m.mouse_y }; look_for_apps(mut m, mut side); look_for_servers(mut m, mut side) }
+            .PickMove(step) => { let n: i64 = m.pick_rows().len().to_i64() + 1; m.pick.at = ((m.pick.at.to_i64() + step + n) % n).to_u64() }
+            .PickTake(i) => { for k in m.pick_msgs(i) { m.queue.push(k.clone()) }; m.pick = Pick {} }
+            .PickClose => m.pick = Pick {}
+            .House => { m.queue.push(.Start(if m.start > 0 { 0 } else { 1 })) }
+            .Start(page) => {
+                if page != m.start { m.start_ns = now }
+                m.start = page
+                if page > 0 { m.grid = false; m.goals = false; m.disk.open = false; m.settings = 0; m.in_dock = false; m.asking = 0 }
+                if page == 2 {
+                    m.runs = all_runs(m)
+                    let list: str = ""
+                    for pr in m.workspaces[0].projects { list = if list.is_empty() { pr.path.clone() } else { "$list\x1f${pr.path}" } }
+                    if !m.dashing && !list.is_empty() { m.dashing = true; next_task(mut side, "dash", list) }
+                }
+            }
+            .Began => { m.start = 0; m.prefs.put("onboarded", "true") }
+            .AddServer => do_srv(mut m, mut side, mut ss, sh, fonts, mut next, .New(""), now)
+            .ImportServers => do_srv(mut m, mut side, mut ss, sh, fonts, mut next, .Import, now)
+            .Srv(x) => do_srv(mut m, mut side, mut ss, sh, fonts, mut next, x, now)
+            .Act(x) => do_act(mut m, mut side, mut ss, sh, fonts, mut next, x, now)
+            .Bases => { m.menu = .None; m.searching = true; m.picking = true; m.basing = true; m.query = ui.TextField {}; m.chosen = 0; side.stale = true }
+            .Base(name) => { m.searching = false; m.picking = false; m.basing = false; m.bases.insert(m.path.clone(), name.clone()); side.stale = true; side.looked_ns = 0 }
+            .UpdateBranch => if m.git.get_view(m.path) is .Some(g) { let base: str = g.base.clone(); run_op(mut m, mut side, sh, "Updating…", "update", base, []) }
+            .Updates => m.updates_open = !m.updates_open
+            .UpdateAll => for u in mut m.updates { u.state = 1; u.error = "" }
+            .SkipUpdates => { for u in m.updates { m.skipped.push("${u.key}@${u.latest}") }; m.updates = []; m.updates_open = false }
+            .Recent => m.recent_open = !m.recent_open
+            .FoldFiles => { side.open = Map.new(); refresh_files(mut m, mut side) }
+            .Ask(k) => {
+                m.asking = k
+                m.target = ""
+                m.note = ""
+                m.answer = ui.TextField {}
+                m.found = []
+                if k == 3 && side.index_path != m.path { m.reading = true; next_task(mut side, "files", m.path.clone()) }
+            }
+            .Answer(_) => {}
+            .ToggleChat => if m.active() is .Some(i) { if m.tabs[i].can_chat() { m.queue.push(.ShowChat { id: m.tabs[i].id, on: !m.tabs[i].chat.on }) } }
+            .ShowChat { id, on } => if m.index_of(id) is .Some(i) {
+                m.tabs[i].chat.on = on
+                m.tabs[i].chat.follow = true
+                m.in_dock = false
+                side.chat_ns = 0
+                // From a tab's menu it may be one behind.
+                if m.active() != .Some(i) { m.queue.push(.Select(id)) }
+            }
+            .ChatDraft(_) => {}
+            .ChatSend => if m.chatting() is .Some(i) {
+                let text: str = from_field(m.tabs[i].chat.field.value).trim()
+                side.heard_ns = 0
+                hear(mut m, mut side, now)
+                if !text.is_empty() && m.tabs[i].takes_words(now) {
+                    let id: u64 = m.tabs[i].id
+                    m.tabs[i].chat.field = ui.TextField {}
+                    // A command isn't written down as something said.
+                    if !text.starts_with("/") { m.tabs[i].chat.pending.push(text.clone()) }
+                    m.tabs[i].chat.sent.retain { s => s != text }
+                    m.tabs[i].chat.sent.push(text.clone())
+                    m.tabs[i].chat.recalled = std.u64.MAX
+                    m.tabs[i].chat.follow = true
+                    m.scrolled_ns = 0
+                    m.tabs[i].typed_ns = now
+                    send_words(mut side, id, text, now)
+                }
+            }
+            .ChatStop => if m.chatting() is .Some(i) {
+                if m.tabs[i].busy(now) { if session_of(ss, m.tabs[i].id) is .Some(k) { let _ = try ss[k].local.send(std.bytes.of_str("\x1b").view_of()) }; m.tabs[i].live = DONE; m.tabs[i].typed_ns = now }
+            }
+            .ChatRecall(step) => if m.chatting() is .Some(i) { if !climb(mut m.tabs[i].chat, step, false) { recall(mut m.tabs[i].chat, step) } }
+            .ChatMode => if m.chatting() is .Some(i) { if session_of(ss, m.tabs[i].id) is .Some(k) { let _ = try ss[k].local.send(std.bytes.of_str("\x1b[Z").view_of()); side.chat_ns = 0 } }
+            .ChatDictate => if m.chatting() is .Some(_) { if Dress.dictate() == 0 { say(mut m, "Dictation isn't on. Turn it on in System Settings, Keyboard", false, now) } }
+            .ChatAttach => if m.chatting() is .Some(i) { let open: bool = false; for t in side.tasks { if t.0 == "attach" { open = true } }; if !open { side.tasks.push(("attach", "${m.tabs[i].id}")) } }
+            .ChatLog => if m.chatting() is .Some(i) { if !m.tabs[i].chat.file.is_empty() { let _ = try std.sys.run_argvs([["/usr/bin/open", "-R", m.tabs[i].chat.file.clone()]], 1) } }
+            .ChatPut(text) => if m.chatting() is .Some(i) { m.tabs[i].chat.field.set(to_field(text)) }
+            .ChatSay(text) => if m.chatting() is .Some(i) { m.tabs[i].chat.field.set(to_field(text)); m.queue.push(.ChatSend) }
+            .ChatTab => if m.chatting() is .Some(i) {
+                let typed: str = from_field(m.tabs[i].chat.field.value)
+                let hits = slash_matches(m.tabs[i].agent == .Codex, typed)
+                if !hits.is_empty() { m.tabs[i].chat.field.set("${hits[0].0} ") }
+                else { let rest: str = if typed.is_empty() { m.guess(m.tabs[i]) } else if m.ghost_fits(i) { m.ghost(m.tabs[i]) } else { "" }; if !rest.is_empty() { m.tabs[i].chat.field.set(to_field("$typed$rest")) } }
+            }
+            .ChatExtend(step) => if m.chatting() is .Some(i) { let _ = climb(mut m.tabs[i].chat, step, true) }
+            .ChatBreak => if m.chatting() is .Some(i) { let _ = m.tabs[i].chat.field.commit(BREAK, now) }
+            .ChatOpen(key) => if m.chatting() is .Some(i) { if m.tabs[i].chat.open.contains(key) { m.tabs[i].chat.open.retain { k => k != key } } else { m.tabs[i].chat.open.push(key); m.tabs[i].chat.follow = false } }
+            .ChatLatest => if m.chatting() is .Some(i) { m.tabs[i].chat.follow = true; m.scrolled_ns = 0 }
+            .ChatMore => if m.chatting() is .Some(i) {
+                let more: bool = m.tabs[i].chat.turns.len() > m.tabs[i].chat.shown
+                m.tabs[i].chat.shown += CHAT_STEP
+                m.tabs[i].chat.follow = false
+                m.tabs[i].chat.keep = -2.0
+                if !more { let file: str = m.tabs[i].chat.file.clone(); let most: u64 = m.tabs[i].chat.most * 4; m.tabs[i].chat.restart(file, most); side.chat_ns = 0; look_at_chat(mut m, mut side, mut ss, now) }
+            }
+            .ChatPick(n) => if m.chatting() is .Some(i) {
+                side.heard_ns = 0
+                hear(mut m, mut side, now)
+                if m.tabs[i].chat.waiting() is .Some(q) {
+                    let several: bool = m.tabs[i].chat.beside(m.tabs[i].chat.turns[q]) > 1
+                    // The agent goes on to the next question by itself; until it shows, the key would answer another.
+                    if several && !shows_choices(screen_of(m.tabs[i]), m.tabs[i].chat.turns[q].options.clone()) { say(mut m, "The agent isn't at this question yet", false, now); continue }
+                    if m.tabs[i].live == ASKING && m.tabs[i].chat.turns[q].plain && session_of(ss, m.tabs[i].id) is .Some(k) {
+                        let _ = try ss[k].local.send(std.bytes.of_str("$n").view_of())
+                        let key: str = "${m.tabs[i].chat.turns[q].id}|${m.tabs[i].chat.turns[q].text}"
+                        m.tabs[i].chat.picks.push((key, n))
+                        m.tabs[i].chat.follow = true
+                        if several { m.tabs[i].chat.sending = m.tabs[i].chat.waiting() is .None } else { m.tabs[i].live = WORKING }
+                        m.tabs[i].last_out_ns = now
+                    }
+                }
+            }
+            .AskFor { kind, path } => {
+                m.page = if kind >= 5 { 2 } else { 0 }
+                m.right_hidden = false
+                m.asking = kind
+                m.asked = false
+                m.note = ""
+                m.target = path.clone()
+                m.answer = ui.TextField {}
+                if kind == 4 { m.answer.set(base_name(path)); m.answer.select_all() }
+            }
+            .Duplicate(path) => {
+                let name: str = base_name(path)
+                let dir: str = path[0u64..(path.len() - name.len())].clone()
+                let k: u64 = 1
+                while (try std.sys.Fs.exists("$dir${copy_name(name, k)}")).ok() ?? false { k += 1 }
+                m.note = ""
+                next_task(mut side, "copy", "$path\x1f$dir${copy_name(name, k)}")
+            }
+            .Trash(path) => { m.note = ""; next_task(mut side, "trash", path.clone()) }
+            .OpenOutside(path) => { let _ = try std.sys.run_argvs([["/usr/bin/open", path.clone()]], 1) }
+            .Branches => { m.basing = false; m.menu = .None; m.picking = !(m.searching && m.picking); m.searching = m.picking; m.query = ui.TextField {}; m.chosen = 0; side.stale = true }
+            .Switch(name) => run_op(mut m, mut side, sh, "Switching to $name…", "switch", name, [])
+            .NewBranch(name) => run_op(mut m, mut side, sh, "Making $name…", "branch", name, [])
+            .Discard(paths) => run_op(mut m, mut side, sh, "Discarding…", "discard", "", paths)
+            .Answered => if m.asking == 3 { search_files(mut m, side) } else if m.asking == 6 || m.asking == 7 {
+                let name: str = m.answer.value.trim()
+                if !name.is_empty() {
+                    if m.asking == 6 { run_op(mut m, mut side, sh, "Making $name…", "branch-at", name, [m.target.clone()]) } else { run_op(mut m, mut side, sh, "Tagging…", "tag", name, [m.target.clone()]) }
+                    m.queue.push(.Ask(0))
+                }
+            } else if m.asking > 0 && m.asking < 5 { make_new(mut m, mut side) }
+            .Pulled => m.pulled = 0
+            .Workspace(step) => {
+                let n: i64 = m.workspaces.len().to_i64()
+                m.ws = ((m.ws.to_i64() + step + n) % n).to_u64()
+                select_project(mut m, 0)
+            }
+            .New(agent) => { m.in_dock = false; open_tab(mut m, mut ss, sh, fonts, mut next, agent, "", "", [], now) }
+            .Select(id) => { m.front.insert(m.path.clone(), id); m.in_dock = false; m.grid = false; m.goals = false; m.disk.open = false }
+            .Dock => {
+                if m.docked() {
+                    let path: str = m.path.clone()
+                    m.docks.retain { d => d != path }
+                    m.in_dock = false
+                } else {
+                    if !m.docks.contains(m.path) { m.docks.push(m.path.clone()) }
+                    m.in_dock = true
+                    if !m.front.contains(dock_key(m.path)) { open_dock(mut m, mut ss, sh, fonts, mut next, now) }
+                }
+            }
+            .DockNew => { m.in_dock = true; open_dock(mut m, mut ss, sh, fonts, mut next, now) }
+            .DockPick(id) => { m.in_dock = true; m.front.insert(dock_key(m.path), id) }
+            .DockEdge(y) => { m.pulled = 3; m.dock_h = std.num.clamp(m.win_h - BOTTOM_H - DOCK_GAP - y, 90.0, std.num.max(m.win_h - TITLE_H - BOTTOM_H - deck_room(m.strips()) - DOCK_GAP - TABS_H - 130.0, 90.0)) }
+            .Find(_) | .PickFind(_) | .Tip { .. } | .TipEnd => {}
+            .LeftEdge(x) => { m.pulled = 1; m.left_w = std.num.clamp(x - GAP, 170.0, std.num.min(420.0, m.win_w - m.right_w - 380.0)) }
+            .RightEdge(x) => { m.pulled = 2; m.right_w = std.num.clamp(m.win_w - x - GAP, 220.0, std.num.min(560.0, m.win_w - m.left_w - 380.0)) }
+            .TabDrag { id, at, slot } => {
+                m.drag = .Some(Drag { id, at })
+                move_tab(mut m, id, slot)
+            }
+            .TabDrop => if m.drag is .Some(d) { m.drag = .Some(Drag { dropped_ns: now, ..d }) }
+            .ProjectDrag { path, slot } => {
+                m.moving = path.clone()
+                move_project(mut m, path, slot)
+            }
+            .ProjectDrop => m.moving = ""
+            .Sort(how) => {
+                m.workspaces[m.ws].how = how.clone()
+                m.workspaces[m.ws].arrange()
+                let name: str = m.workspaces[m.ws].name.clone()
+                if !m.resorted.contains(name) { m.resorted.push(name) }
+            }
+            .SortBy | .ShowOnly | .More | .Kinds | .Workspaces | .TabMenu(_) | .ProjectMenu(_) | .TreeMenu(_) | .AskTree(_) | .FileMenu(_) | .ChangeMenu(_) | .CommitMenu(_) | .AskCommit { .. } | .ShipMenu | .OpenMenu | .ChatModels | .ChatMenu | .DiffScopes | .AskHunk { .. } | .AskDiscard(_) | .AskClose(_) | .AskQuit => {
+                let items: Vec<MenuItem> = menu_for(m, msg)
+                let (x, y) = menu_at(m, msg)
+                let ship: bool = msg is .ShipMenu
+                if msg is .ChatModels && m.models.is_empty() { let asked: bool = false; for t in side.tasks { if t.0 == "models" { asked = true } }; if !asked { side.tasks.push(("models", "")) } }
+                // These grow upwards, off the buttons under the message.
+                if msg is .ChatModels || msg is .ChatMenu { y -= 10.0; for it in items { y -= if it.line { 33.0 } else { 24.0 } } }
+                let menu = Menu { x, y, items: move items, ship, wide: menu_wide(msg), spaces: msg is .Workspaces }
+                if msg is .OpenMenu { if m.active() is .Some(i) { menu.file = m.local_file(i) } }
+                if msg is .ProjectMenu(_) || msg is .TreeMenu(_) || msg is .Kinds { menu.y = menu_below(m, menu_high(menu)) }
+                m.menu = if menu.items.is_empty() { .None } else { .Some(move menu) }
+            }
+            .Spend(what) => do_spend(mut m, mut side, what, now)
+            .Haul(what) => do_haul(mut m, mut side, what, now)
+            .Name(what) => ask_name(mut m, side, what, now)
+            .OpenWith { app, path } => { m.menu = .None; let _ = try std.sys.run_argvs([["/usr/bin/open", "-a", app.clone(), path.clone()]], 1) }
+            .Rev(what) => match what {
+                .Menu(id) => {
+                    let items: Vec<MenuItem> = menu_for(m, msg)
+                    let whom: str = match m.index_of(id) { .Some(i) => m.tabs[i].agent.full(), .None => "the agent" }
+                    m.review_menu = id
+                    m.menu = if items.is_empty() { .None } else { .Some(Menu { x: m.mouse_x + 14.0 - 248.0, y: m.mouse_y + 14.0, items: move items, title: "Second opinion", about: "Another agent reads what $whom just did and the diff, without changing files. The review goes back to $whom and its answer to the reviewer until they agree, up to ${m.prefs.text("review_rounds")} rounds (Settings › Terminal)." }) }
+                }
+                _ => do_review(mut m, mut side, what, now)
+            }
+            .MenuClose => m.menu = .None
+            .Activity => { let open: bool = !m.acts.open; m.acts = Acts { open }; m.menu = .None; m.updates_open = false }
+            .ActTab(k) => { let was: u64 = m.act_list(); if k != was { m.acts.slid_ns = now; m.acts.dir = if (k + 1) % 4 > (was + 1) % 4 { 1.0 } else { -1.0 } }; m.acts.tab = k; m.acts.over = 0 }
+            .ActOver { id, y } => if m.acts.over != id { m.acts.over = id; m.acts.y = y; m.acts.text = ""; m.acts.read = false }
+            .ActOut(id) => if m.acts.over == id { m.acts.over = 0 }
+            .CopyIt { text, say: words } => { let _ = sh.clipboard_write(text); say(mut m, words, false, now) }
+            .TreeFrom(path) => { m.searching = false; m.picking = false; m.queue.push(.Act(.Tree(path.clone()))) }
+            .DropTree(path) => {
+                let gone: Vec<u64> = []
+                for t in m.tabs { if t.cwd == path || t.cwd.starts_with("$path/") { gone.push(t.id) } }
+                if !gone.is_empty() { say(mut m, "Close the tabs that work in ${base_name(path)} first", true, now) }
+                else if side.op.is_empty() { run_op(mut m, mut side, sh, "Deleting…", "drop-folder", path, []); if !side.op.is_empty() { m.tree_gone = path.clone() } }
+            }
+            .Unlist(path) => { m.added.retain { a => a != path }; m.queue.push(.Reload) }
+            .Rescan(path) => { let _ = side.scanned.remove(path); let _ = m.apps.remove(path); look_for_apps(mut m, mut side); say(mut m, "Looking for deploy targets in ${base_name(path)}", false, now) }
+            .MenuPick(k) => {
+                let picked: Option<Msg> = match m.menu { .Some(menu) if k < menu.items.len() => .Some(menu.items[k].msg.clone()), _ => .None }
+                m.menu = .None
+                if picked is .Some(p) { m.queue.push(p.clone()) }
+            }
+            .Search => { m.menu = .None; m.searching = !m.searching || m.picking; m.picking = false; m.basing = false; m.query = ui.TextField {}; m.chosen = 0; m.finds = []; m.acts.open = false; if m.searching && side.index_path != m.path { m.finding = true; next_task(mut side, "files", m.path.clone()) } }
+            .FindClose => m.searching = false
+            .FindFiles => find_files(mut m, side)
+            .FindAt(k) => { m.chosen = k; m.chose = true }
+            .FindMove(step) => {
+                let n: i64 = hits(m).len().to_i64()
+                if n > 0 { m.chosen = std.num.clamp(m.chosen.to_i64() + step, 0, n - 1).to_u64(); m.chose = true; m.show_row = true }
+            }
+            .FindPick(k) => {
+                let list = hits(m)
+                m.searching = false
+                if k < list.len() { m.queue.push(list[k].msg.clone()) }
+            }
+            .Go { path, tab } => {
+                m.acts.open = false
+                m.grid = false
+                m.goals = false; m.disk.open = false
+                show_project(mut m, path)
+                if tab != 0 { m.front.insert(path.clone(), tab) }
+            }
+            .NewIn { path, agent } => {
+                show_project(mut m, path)
+                if m.path != before { project_changed(mut m, mut side); before = m.path.clone() }
+                open_tab(mut m, mut ss, sh, fonts, mut next, agent, "", "", [], now)
+            }
+            .CloseOthers(id) => {
+                let gone: Vec<u64> = []
+                for t in m.tabs { if t.path == m.path && t.id != id && !t.asleep && !t.unsaved() { gone.push(t.id) } }
+                m.front.insert(m.path.clone(), id)
+                for g in gone { close_tab(mut m, mut ss, g) }
+            }
+            .Reopen => {
+                if m.closed.try_remove(m.closed.len().saturating_sub(1)) is .Some(t) {
+                    show_project(mut m, t.project)
+                    m.dropped.retain { d => d != t.origin || t.origin.is_empty() }
+                    m.front.insert(t.project.clone(), next)
+                    m.tabs.push(tab_from(m, t, next))
+                    next += 1
+                }
+            }
+            .StepTab(step) => step_tab(mut m, step)
+            .StepProject(step) => {
+                let n: i64 = m.workspaces[m.ws].projects.len().to_i64()
+                let at: i64 = 0
+                for i in 0..m.workspaces[m.ws].projects.len() { if m.workspaces[m.ws].projects[i].path == m.path { at = i.to_i64() } }
+                if n > 0 { select_project(mut m, ((at + step + n) % n).to_u64()) }
+            }
+            .GoTab(id) => if m.index_of(id) is .Some(i) {
+                let path: str = m.tabs[i].path.clone()
+                show_project(mut m, path)
+                m.front.insert(path, id)
+                m.grid = false
+                m.goals = false; m.disk.open = false
+            }
+            .NextWaiting => {
+                let found: Option<u64> = .None
+                for i in 0..m.tabs.len() { if m.tabs[i].waits() && m.active() != .Some(i) && found is .None { found = .Some(i) } }
+                if found is .Some(i) {
+                    let (path, id) = (m.tabs[i].path.clone(), m.tabs[i].id)
+                    show_project(mut m, path)
+                    m.front.insert(path, id)
+                }
+            }
+            .ShowInFinder(path) => { let _ = try std.sys.run_argvs([["/usr/bin/open", "-R", path.clone()]], 1) }
+            .CopyPath(path) => { let _ = sh.clipboard_write(path) }
+            .ViewFile(path) => {
+                let dir: bool = match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.kind is .Dir, .None => false }
+                if dir { let _ = try std.sys.run_argvs([["/usr/bin/open", path.clone()]], 1) }
+                else { note_recent(mut m, path); edit_tab(mut m, sh, fonts, mut next, path, 0, now) }
+            }
+            .RunTests(failed) => { m.page = 3; if m.peek_r.open == 0.0 { m.right_hidden = false }; run_tests(mut m, mut side, sh, failed, now) }
+            .StopTests => if !m.testing.is_empty() { end_session(mut side.trial, 0, true); end_tests(mut m, true, now) }
+            .OpenTest(id) => if m.tests_open.contains(id) { m.tests_open.retain { o => o != id } } else { m.tests_open.push(id.clone()) }
+            .TestAt { file, line } => {
+                let path: str = std.text.replace(file, "\\", "/")
+                if !path.starts_with("/") { path = "${m.path}/$path" }
+                if (try std.sys.Fs.exists(path)).ok() ?? false { m.queue.push(.ViewAt { path, line }) }
+            }
+            .FixTest(name) => if m.tests.get_view(m.path) is .Some(t) {
+                let said: str = t.report.problem.clone()
+                for c in t.report.cases { if c.name == name { said = c.output.clone() } }
+                let text: str = fix_prompt(t.plan.line, if name.is_empty() { "the test command" } else { name }, said)
+                ask_agent(mut m, mut side, mut ss, sh, fonts, mut next, "fix_ci", "fix the failing tests", text, now)
+            }
+            .Look(path) => {
+                note_recent(mut m, path)
+                edit_tab(mut m, sh, fonts, mut next, path, 0, now)
+                if rich_kind(path) > 0 && m.active() is .Some(i) { if m.tabs[i].edit is .Some(_) { m.tabs[i].rich = true; lay_page(mut m, i) } }
+            }
+            .Rich(on) => if m.active() is .Some(i) {
+                m.tabs[i].rich = on
+                lay_page(mut m, i)
+                m.tabs[i].pane.dirty = true
+            }
+            .ViewAt { path, line } => edit_tab(mut m, sh, fonts, mut next, path, line, now)
+            .Font(step) => {
+                // With a file in front it is the editor's text; from the settings always the terminals'.
+                let on_file: bool = m.settings == 0 && !m.in_dock && match m.active() { .Some(i) => m.tabs[i].agent == .Viewer, .None => false }
+                if on_file && step != 2_000 { m.prefs.put("editor_font_size", "${(if step == 0 { 12.0 } else { std.num.clamp(m.code_pt() + step.to_f32(), 9.0, 24.0) }).to_i64()}") }
+                else { m.font_pt = if step == 2_000 { m.font_pt } else if step == 0 { 12.0 } else { std.num.clamp(m.font_pt + step.to_f32(), 8.0, 28.0) } }
+                let family: str = m.prefs.text("terminal_font_family")
+                fonts = measure(m, mut sh, headless, family)
+                m.font_ok = family.is_empty() || has_font(mut sh, family)
+                if !m.font_ok { fonts = measure(m, mut sh, headless, "") }
+                for i in 0..m.tabs.len() { if !m.tabs[i].asleep { let code: bool = m.tabs[i].agent == .Viewer; m.tabs[i].pane.set_metrics(if code { fonts.code } else { fonts.metrics }, if code { fonts.code_pt } else { fonts.pt }); m.tabs[i].pane.dirty = true } }
+            }
+            .Stage(paths) => run_op(mut m, mut side, sh, "Staging…", "stage", "", paths)
+            .Unstage(paths) => run_op(mut m, mut side, sh, "Unstaging…", "unstage", "", paths)
+            .Push => run_op(mut m, mut side, sh, "Pushing…", "push", "", [])
+            .Fetch => run_op(mut m, mut side, sh, "Fetching…", "fetch", "", [])
+            .Sync => run_op(mut m, mut side, sh, "Pulling and pushing…", "pull-push", "", [])
+            .ShipTo(key) => { if key == "git" { let _ = m.ships.remove(m.path) } else { m.ships.insert(m.path.clone(), key.clone()) } }
+            .ShipFiles(id) => { if m.git.get_view(m.path) is .Some(g) { let paths = m.changed_paths(g); if paths.is_empty() { say(mut m, "No changed files to upload", false, now) } else { m.queue.push(.Srv(.Put { id: id.clone(), paths: move paths })) } } }
+            .Gh(what) => do_gh(mut m, mut side, mut ss, sh, fonts, mut next, what, now)
+            .ShipShow => { m.page = 1; if m.peek_r.open == 0.0 { m.right_hidden = false } }
+            .ShipBox(push) => open_commit(mut m, mut side, sh, push, now)
+            .ShipWrite => write_message(mut m, mut side, sh, true, now)
+            .ShipCommit => {
+                let push: bool = match m.git.get_view(m.path) { .Some(g) => g.remote, .None => false }
+                m.queue.push(if m.route(if push { "commit_push" } else { "commit" }).mode(m.with_cmd) == "dialog" { .ShipBox(push) } else { .AgentCommit })
+            }
+            .Routing(i) => m.route_at = i
+            .Reroute { action, part, value } => m.reroute(action, part, value)
+            .RouteScope { action, here } => m.route_scope(action, here)
+            .ChangesTree => m.prefs.put("changes_tree", if m.prefs.on("changes_tree") { "false" } else { "true" })
+            .FoldPart(key) => if m.parts_folded.contains(key) { m.parts_folded.retain { k => k != key } } else { m.parts_folded.push(key.clone()) }
+            .HistoryRange(k) => { m.prefs.put("history_range", "$k"); m.history_more = 0 }
+            .HistoryMore => m.history_more += 1
+            .OpenCommit(hash) => {
+                m.commit_text = ""
+                m.commit_files = []
+                if m.commit_open == hash { m.commit_open = ""; continue }
+                m.commit_open = hash.clone()
+                next_task(mut side, "commit", "${m.path}\x1f$hash")
+            }
+            .CommitFile { hash, path } => if !m.with_alt && looked_at(path) && ((try std.sys.Fs.exists("${m.path}/$path")).ok() ?? false) { m.queue.push(.Look("${m.path}/$path")) } else { open_diff(mut m, mut side, mut next, hash, path, now) }
+            .CommitDo { what, hash } => {
+                let .Some(c) = commit_of(m, hash) else { continue }
+                match what {
+                    "show" => open_diff(mut m, mut side, mut next, hash, "", now)
+                    "hash" => { let _ = sh.clipboard_write(hash) }
+                    "message" => { let _ = sh.clipboard_write(c.subject) }
+                    "web" => next_task(mut side, "web", "${m.path}\x1f$hash")
+                    "revert" => run_op(mut m, mut side, sh, "Reverting…", "revert", hash, [])
+                    "undo" => run_op(mut m, mut side, sh, "Undoing the commit…", "undo", hash, [])
+                    "reset" => run_op(mut m, mut side, sh, "Resetting the branch…", "reset", hash, [])
+                    _ => {}
+                }
+            }
+            .Pull => run_op(mut m, mut side, sh, "Pulling…", "pull", "", [])
+            .Stop => {
+                if !side.op.is_empty() {
+                    end_session(mut side.op, 0, true)
+                    m.errors.insert(m.doing_path.clone(), ["Stopped"])
+                    m.doing = ""
+                    side.stale = true
+                    side.looked_ns = 0
+                }
+            }
+            .Save(push) => {
+                keep_message(mut m)
+                let message: str = match m.drafts.get_view(m.path) { .Some(f) => m.commit_words(from_field(f.value).trim()), .None => "" }
+                // Exactly the files on screen: one an agent adds in the meantime isn't swept in.
+                let paths: Vec<str> = []
+                if m.git.get_view(m.path) is .Some(g) { if paths_of(g, true).is_empty() { paths = paths_of(g, false) } }
+                if !m.doing.is_empty() { say(mut m, "Git is still busy with the last action; try again in a moment", true, now); continue }
+                if !message.is_empty() { m.sheet = .None }
+                if !message.is_empty() && m.prefs.on("clean_hidden_chars") { for f in paths { let _ = clean_file("${m.path}/$f") } }
+                if !message.is_empty() { run_op(mut m, mut side, sh, if push { "Committing and pushing…" } else { "Committing…" }, if push { "commit-push" } else { "commit" }, message, paths) }
+            }
+            .Close(id) => {
+                let ask: bool = match m.index_of(id) { .Some(i) => m.tabs[i].unsaved(), .None => false }
+                if ask { m.front.insert(m.path.clone(), id); m.queue.push(.AskClose(id)) } else { close_tab(mut m, mut ss, id) }
+            }
+            .CloseNow(id) => close_tab(mut m, mut ss, id)
+            .SaveClose(id) => if m.index_of(id) is .Some(i) { if save_edit(mut m, i, now) { side.stale = true; if m.tabs[i].far_id.is_empty() { close_tab(mut m, mut ss, id) } else { m.tabs[i].far_close = true; far_save(mut m, mut side, i) } } }
+            .Quit => {
+                // An update waits for the quit it asked for, not for a later one.
+                if side.renew.asked { side.renew.asked = false } else { side.renew.go = false }
+                let ask: bool = false
+                for t in m.tabs { if t.unsaved() { ask = true } }
+                m.queue.push(if ask { .AskQuit } else { .QuitNow })
+            }
+            .QuitNow => {
+                if side.leave_ns > 0 || !m.hauls.list.any({ h => h.running }) { return false }
+                ask_sheet(mut m, 11, "Transfers are still running", "Closing will cancel these transfers. Completed files will be kept.", "Cancel transfers and quit", true, "", [])
+            }
+            .SaveQuit => {
+                let left: Option<(str, u64)> = .None
+                for i in 0..m.tabs.len() { if m.tabs[i].unsaved() { let done: bool = save_edit(mut m, i, now); if done { far_save(mut m, mut side, i) }; if !done || !m.tabs[i].far_id.is_empty() { left = .Some((m.tabs[i].path.clone(), m.tabs[i].id)) } } }
+                // One that couldn't be written is shown, and nothing is lost.
+                match left { .Some(l) => m.queue.push(.Go { path: l.0.clone(), tab: l.1 }), .None => m.queue.push(.QuitNow) }
+            }
+            .EditKey(key) => {
+                let .Some(i) = m.keyed() else { continue }
+                if key == "save" { if save_edit(mut m, i, now) { far_save(mut m, mut side, i) }; side.stale = true; continue }
+                let .Some(e) = std.mem.take(mut m.tabs[i].edit) else { continue }
+                match key {
+                    "undo" => e.undo()
+                    "redo" => e.redo()
+                    "all" => e.select_all()
+                    "find" => { e.finding = !e.finding; e.note = ""; let sel: str = e.selected(); if e.finding && !sel.is_empty() && !sel.contains("\n") { e.query = sel } }
+                    "copy" | "cut" => {
+                        let sel: str = e.selected()
+                        if !sel.is_empty() { let _ = sh.clipboard_write(sel); if key == "cut" { e.put("") } }
+                    }
+                    _ => if key.starts_with("+") { e.go(key[1u64..key.len()], true) } else { e.go(key, false) }
+                }
+                m.tabs[i].edit = .Some(move e)
+                draw_edit(mut m, i, true, now)
+            }
+            .Page(k) => { if m.asking > 0 && k != m.page { m.asking = 0; m.answer = ui.TextField {} }; m.page = k; if m.peek_r.open == 0.0 { m.right_hidden = false }; side.stale = true; if k == 3 { m.plans.insert(m.path.clone(), find_tests(m.path)) } }
+            .Left => m.left_hidden = !m.left_hidden
+            .Right => m.right_hidden = !m.right_hidden
+            .Reveal => { let _ = try std.sys.run_argvs([["/usr/bin/open", m.path.clone()]], 1) }
+            .File(i) => {
+                if i >= m.files.len() { continue }
+                let f = m.files[i].clone()
+                if f.dir {
+                    if side.open.contains(f.path) { let _ = side.open.remove(f.path) } else { side.open.insert(f.path.clone(), true) }
+                    refresh_files(mut m, mut side)
+                } else { note_recent(mut m, f.path); edit_tab(mut m, sh, fonts, mut next, f.path, 0, now) }
+            }
+            .Change(i) => {
+                let c: Option<Change> = match m.git.get_view(m.path) { .Some(g) if i < g.changes.len() => .Some(g.changes[i].clone()), _ => .None }
+                if c is .Some(ch) {
+                    // What has a preview opens as one, and its change with ⌥; anything else the other way round.
+                    let there: bool = ch.status != "D" && ((try std.sys.Fs.exists("${m.path}/${ch.path}")).ok() ?? false)
+                    if there && looked_at(ch.path) && !m.with_alt { m.queue.push(.Look("${m.path}/${ch.path}")) }
+                    else if there && !looked_at(ch.path) && m.with_alt { m.queue.push(.ViewFile("${m.path}/${ch.path}")) }
+                    else { open_diff(mut m, mut side, mut next, "", ch.path, now) }
+                }
+            }
+            .Commit(i) => {
+                let c: Option<Commit> = match m.git.get_view(m.path) { .Some(g) if i < g.commits.len() => .Some(g.commits[i].clone()), _ => .None }
+                if c is .Some(k) { open_diff(mut m, mut side, mut next, k.hash, "", now) }
+            }
+            .DiffFold(i) => if front_diff(m) is .Some(k) {
+                let split: bool = m.prefs.on("diff_split")
+                if std.mem.take(mut m.tabs[k].diff) is .Some(d) {
+                    if i < d.files.len() {
+                        let path: str = d.files[i].path.clone()
+                        if d.folded.contains(path) { d.folded.retain { p => p != path } } else { d.folded.push(path) }
+                        d.lay(split)
+                        settle_at(mut d, m.diff_scroll, i, now)
+                    }
+                    m.tabs[k].diff = .Some(move d)
+                }
+            }
+            .DiffSeen(i) => if front_diff(m) is .Some(k) {
+                let split: bool = m.prefs.on("diff_split")
+                if std.mem.take(mut m.tabs[k].diff) is .Some(d) { d.tick(i); d.lay(split); settle_at(mut d, m.diff_scroll, i, now); m.tabs[k].diff = .Some(move d) }
+            }
+            .DiffFoldAll => if front_diff(m) is .Some(k) {
+                let split: bool = m.prefs.on("diff_split")
+                if std.mem.take(mut m.tabs[k].diff) is .Some(d) {
+                    let all: bool = d.folded.len() >= d.files.len()
+                    d.folded = []
+                    if !all { for f in d.files { d.folded.push(f.path.clone()) } }
+                    d.lay(split)
+                    m.tabs[k].diff = .Some(move d)
+                }
+            }
+            .DiffSplit(split) => {
+                m.prefs.put("diff_split", if split { "true" } else { "false" })
+                for k in 0..m.tabs.len() { if std.mem.take(mut m.tabs[k].diff) is .Some(d) { d.lay(split); m.tabs[k].diff = .Some(move d) } }
+            }
+            .DiffScope(scope) => if front_diff(m) is .Some(k) {
+                if std.mem.take(mut m.tabs[k].diff) is .Some(d) {
+                    if d.scope != scope { d = Diff { scope } }
+                    m.tabs[k].title = d.title()
+                    m.tabs[k].diff = .Some(move d)
+                }
+                read_diff(mut m, mut side, k)
+            }
+            .Bring(what) => do_bring(mut m, mut side, what, now)
+            .Graph(what) => do_graph(mut m, mut side, sh, mut next, what, now)
+            .DiffRead(id) => if m.index_of(id) is .Some(k) { read_diff(mut m, mut side, k) }
+            .Hunk { what, path, heading } => run_op(mut m, mut side, sh, match what { "hunk-stage" => "Staging…", "hunk-unstage" => "Unstaging…", "undo-file" => "Undoing…", _ => "Reverting…" }, what, heading, [path.clone()])
+            .Nothing => {}
+            .AgentCommit => {
+                let push: bool = match m.git.get_view(m.path) { .Some(g) => g.remote, .None => false }
+                ask_agent(mut m, mut side, mut ss, sh, fonts, mut next, if push { "commit_push" } else { "commit" }, "commit", commit_prompt(push, m.prefs.text("commit_style") == "conventional", m.prefs.on("hide_agent_credits")), now)
+            }
+        }
+        if m.path != before {
+            touch(mut m, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+            project_changed(mut m, mut side)
+            // Another project's bottom terminal is simply there or not; it slides only when it is asked for.
+            m.in_dock = false
+            m.dock = Slide { open: if m.docked() { 1.0 } else { 0.0 } }
+        }
+        fill_front(mut m, mut next)
+        // A tab from before starts when it is shown, not all of them at once.
+        if m.active() is .Some(i) {
+            if m.tabs[i].later == "diff" { m.tabs[i].later = ""; if m.tabs[i].graph is .Some(_) { read_graph(mut m, mut side, i) } else { read_diff(mut m, mut side, i) } }
+            else if !m.tabs[i].later.is_empty() { fill_file(mut m, sh, fonts, i, 0, now) }
+        }
+        // The apps a file opens in are looked up with the first file.
+        if m.active() is .Some(i) { if m.tabs[i].edit is .Some(_) && m.openers.is_empty() && !side.asked_openers && !side_dir(side).is_empty() { side.asked_openers = true; side.tasks.push(("openers", "${side_dir(side)}/app-icons")) } }
+        for shown in [m.active(), m.dock_tab()] { if shown is .Some(i) { if m.tabs[i].asleep { wake_tab(mut m, mut ss, sh, fonts, i, now) } } }
+        show_front(mut m, mut ss, sh, now)
+    }
+    true
+}

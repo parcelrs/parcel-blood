@@ -1,0 +1,203 @@
+/// Suggestions over the box a message is written in: the agent's commands after a "/", what one would likely say
+/// next, and the rest of what is being typed. Read from the conversation alone; no model is asked.
+namespace parcel
+
+const CLAUDE_WORDS: [(str, str); 13] = [
+    ("/clear", "Clear the conversation"), ("/compact", "Compact the conversation"), ("/model", "Choose the model"), ("/plan", "Plan before editing")
+    ("/review", "Review a pull request"), ("/init", "Write CLAUDE.md"), ("/cost", "Cost of the session"), ("/resume", "Resume a conversation")
+    ("/status", "Status"), ("/config", "Settings"), ("/memory", "Edit memory files"), ("/help", "Help"), ("/exit", "Quit Claude Code")
+]
+const CODEX_WORDS: [(str, str); 8] = [
+    ("/model", "Choose the model"), ("/new", "Start a new chat"), ("/compact", "Summarize the conversation"), ("/review", "Review the current changes")
+    ("/diff", "Show the git diff"), ("/status", "Session settings and usage"), ("/init", "Write AGENTS.md"), ("/quit", "Quit Codex")
+]
+
+/// The commands that match while the box holds a lone "/word"; none once it is a whole command.
+pub fn slash_matches(codex: bool, text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !text.starts_with("/") || text.contains(" ") || text.contains("\n") { return out }
+    let q: str = text.lower()
+    if codex { for c in CODEX_WORDS { if c.0.starts_with(q) { out.push((c.0.clone(), c.1.clone())) } } }
+    else { for c in CLAUDE_WORDS { if c.0.starts_with(q) { out.push((c.0.clone(), c.1.clone())) } } }
+    if out.len() == 1 && out[0].0 == q { return [] }
+    out
+}
+
+/// The mode the end of an agent's screen shows: "Bypass", "Accept edits", "Plan", "Default", or "" when it says none.
+pub fn screen_mode(foot: str, claude: bool) -> str {
+    let t: str = foot.lower()
+    if t.contains("bypass permissions") { "Bypass" } else if t.contains("accept edits") { "Accept edits" } else if t.contains("plan mode") { "Plan" }
+    else if claude && (t.contains("for shortcuts") || t.contains("shift+tab")) { "Default" } else { "" }
+}
+
+/// The newest version of each family in "opus-5-5" lines: what goes after /model, and its name.
+pub fn parse_models(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku"), ("fable", "Fable")] {
+        let best: str = ""
+        for l in text.split("\n") { let t: str = l.trim(); let n: u64 = f.0.len() + 1; if t.starts_with("${f.0}-") && t.len() >= n + 3 { let v: str = t[n..(n + 3u64)].clone(); if v > best { best = v } } }
+        if !best.is_empty() { out.push((if f.0 == "fable" { "claude-fable-$best" } else { f.0.clone() }, "${f.1} ${std.text.replace(best, "-", ".")}")) }
+    }
+    out
+}
+
+/// The models a chat can switch to.
+pub fn models_of(codex: bool, found: Vec<(str, str)>) -> Vec<(str, str)> {
+    if codex { return [("gpt-5.1-codex-max", "GPT-5.1 Codex Max"), ("gpt-5.1-codex", "GPT-5.1 Codex"), ("gpt-5.1", "GPT-5.1")] }
+    let out: Vec<(str, str)> = []
+    for f in found { out.push((f.0.clone(), f.1.clone())) }
+    if out.is_empty() { out = [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")] }
+    out.push(("opusplan", "Opus plan, Sonnet work"))
+    out
+}
+
+fn any_in(text: str, words: Vec<str>) -> bool { for w in words { if text.contains(w) { return true } }; false }
+
+/// Whether the person writes Turkish: most of the prompts sent lately carry Turkish letters.
+pub fn prefers_turkish(sent: Vec<str>) -> bool {
+    let from: u64 = sent.len().saturating_sub(20)
+    let (n, tr): (u64, u64) = (0, 0)
+    for i in from..sent.len() { n += 1; if any_in(sent[i], ["ç", "ğ", "ı", "ö", "ş", "ü", "Ç", "Ğ", "İ", "Ö", "Ş", "Ü"]) { tr += 1 } }
+    n > 0 && tr * 2 >= n
+}
+
+/// What one would likely say next after the agent's last answer, the likeliest first, at most four.
+pub fn next_steps(reply: str, turkish: bool) -> Vec<str> {
+    let t: str = reply.trim().lower()
+    let out: Vec<str> = []
+    if t.is_empty() { return out }
+    let from: u64 = t.len().saturating_sub(420)
+    while from < t.len() && t.byte(from) & 0xc0u8 == 0x80u8 { from += 1 }
+    let tail: str = t[from..t.len()].clone()
+    if tail.ends_with("?") || any_in(tail, ["should i", "shall i", "want me to", "would you like", "do you want", "ister misin", "yapayım mı", "edeyim mi", "mı?", "mi?"]) {
+        out.push(if turkish { "Evet, devam et" } else { "Yes, go ahead" })
+        out.push(if turkish { "Hayır" } else { "No" })
+    }
+    if any_in(tail, ["error", "failed", "failing", "doesn't compile", "panicked", "exception", "hata", "başarısız", "derlenmiyor"]) { out.push(if turkish { "Düzelt" } else { "Fix it" }) }
+    if any_in(tail, ["done", "updated", "added", "fixed", "implemented", "created", "changed", "tamam", "eklendi", "düzeltildi", "güncellendi", "hazır", "bitti"]) {
+        if !any_in(t, ["test result: ok", "all tests pass", "tests pass", "testler geçti"]) { out.push(if turkish { "Testleri çalıştır" } else { "Run the tests" }) }
+        out.push(if turkish { "Commit'le ve pushla" } else { "Commit and push" })
+        out.push(if turkish { "Değişiklikleri gözden geçir" } else { "Review your changes" })
+    }
+    if out.is_empty() { out.push(if turkish { "Devam et" } else { "Continue" }); out.push(if turkish { "Açıkla" } else { "Explain" }) }
+    while out.len() > 4 { let _ = try out.pop() }
+    out
+}
+
+/// The rest of `whole` when it begins with `typed`, whatever the case.
+fn rest_of(whole: str, typed: str) -> str {
+    if whole.len() <= typed.len() || !whole.lower().starts_with(typed.lower()) || whole.byte(typed.len()) & 0xc0u8 == 0x80u8 { return "" }
+    whole[typed.len()..whole.len()].clone()
+}
+
+fn is_edge(b: u8) -> bool { b <= 32u8 || b == 34u8 || b == 39u8 || b == 96u8 || b == 40u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 58u8 }
+
+/// The rest of what is being typed: of a prompt sent before that begins the same way, else the
+/// words that usually follow the last ones, else of the word at the end from the words around, the one seen most first. Empty when nothing fits.
+pub fn complete(typed: str, sent: Vec<str>, around: Vec<str>) -> str {
+    if typed.trim().len() < 2 || typed.starts_with("/") || typed.ends_with("\n") { return "" }
+    if typed.trim().len() >= 4 {
+        let k: u64 = sent.len()
+        while k > 0 { k -= 1; let r: str = rest_of(sent[k], typed); if !r.is_empty() { return r } }
+    }
+    let more: str = phrase(typed, sent)
+    if !more.is_empty() { return more }
+    let start: u64 = typed.len()
+    while start > 0 && !is_edge(typed.byte(start - 1)) { start -= 1 }
+    let word: str = typed[start..typed.len()].clone()
+    if word.len() < 2 { return "" }
+    let first: u8 = word.byte(0)
+    let counts: Map<str, u64> = Map.new()
+    let (best, most): (str, u64) = ("", 0)
+    for text in around {
+        let i: u64 = 0
+        let n: u64 = text.len()
+        while i < n {
+            while i < n && is_edge(text.byte(i)) { i += 1 }
+            let a: u64 = i
+            while i < n && !is_edge(text.byte(i)) { i += 1 }
+            let b: u64 = i
+            while b > a && (text.byte(b - 1) == 46u8 || text.byte(b - 1) == 33u8 || text.byte(b - 1) == 63u8) { b -= 1 }
+            if b - a < word.len() + 2 || b - a > 60 || b - a < 4 || (text.byte(a) | 0x20u8) != (first | 0x20u8) { continue }
+            let w: str = text[a..b].clone()
+            if rest_of(w, word).is_empty() { continue }
+            let c: u64 = (counts.lookup(w) ?? 0) + 1
+            counts.insert(w.clone(), c)
+            if c > most || c == most && w.len() < best.len() { best = w; most = c }
+        }
+    }
+    rest_of(best, word)
+}
+
+/// The words of `text`, no more than a prompt's first hundred or so.
+fn words_in(text: str) -> Vec<str> { let out: Vec<str> = []; for w in text.split_whitespace() { if out.len() >= 120 { break }; out.push(w.clone()) }; out }
+
+/// How the person usually goes on after the words just typed, wherever in a prompt they come: up to three words back are
+/// looked for (the longest run that is known wins), and as many follow as earlier prompts agree on.
+fn phrase(typed: str, sent: Vec<str>) -> str {
+    let before = words_in(typed.lower())
+    let part: str = ""
+    if !typed.ends_with(" ") && !before.is_empty() { part = before[before.len() - 1].clone(); before = before[0u64..(before.len() - 1)].to_vec() }
+    if before.is_empty() { return "" }
+    let last: str = before[before.len() - 1].clone()
+    // Only the prompts that have the word before.
+    let (said, low): (Vec<Vec<str>>, Vec<Vec<str>>) = ([], [])
+    let p: u64 = sent.len()
+    while p > 0 { p -= 1; let l: str = sent[p].lower(); if l.contains(last) { said.push(words_in(sent[p])); low.push(words_in(l)) } }
+    let k: u64 = std.num.min(before.len(), 3) + 1
+    while k > 1 {
+        k -= 1
+        let at: Vec<(u64, u64)> = []
+        for q in 0..low.len() {
+            for i in k..low[q].len() {
+                if !low[q][i].starts_with(part) || low[q][i].len() <= part.len() { continue }
+                let same: bool = true
+                for n in 0..k { if low[q][i - k + n] != before[before.len() - k + n] { same = false } }
+                if same { at.push((q, i)) }
+            }
+        }
+        // One word alone says little: it takes two prompts that agree.
+        let least: u64 = if k == 1 { 2 } else { 1 }
+        let all: str = ""
+        for n in 0..6u64 {
+            let (best, most): (str, u64) = ("", 0)
+            for a in at {
+                if a.1 + n >= low[a.0].len() { continue }
+                let w: str = low[a.0][a.1 + n].clone()
+                let c: u64 = 0
+                for b in at { if b.1 + n < low[b.0].len() && low[b.0][b.1 + n] == w { c += 1 } }
+                if c > most { best = w; most = c }
+            }
+            if most < least || most == 0 || most == 1 && n >= 5 { break }
+            let kept: Vec<(u64, u64)> = []
+            for a in at { if a.1 + n < low[a.0].len() && low[a.0][a.1 + n] == best { kept.push(a) } }
+            at = move kept
+            if !all.is_empty() { all.push(" ") }
+            all.push(said[at[0].0][at[0].1 + n])
+            if best.ends_with(".") || best.ends_with("!") || best.ends_with("?") || best.ends_with(":") { break }
+        }
+        if !all.is_empty() { return if part.is_empty() { all } else { rest_of(all, part) } }
+    }
+    ""
+}
+
+/// What stands in the empty box, for Tab to take: an answer when the agent asks or something failed, else what the person
+/// says most (three times at least, a few words), else the first of `next_steps`.
+pub fn likely_next(reply: str, said: Vec<str>, turkish: bool) -> str {
+    let steps = next_steps(reply, turkish)
+    if steps.is_empty() { return "" }
+    let first: str = steps[0].clone()
+    for x in ["Yes, go ahead", "Evet, devam et", "Fix it", "Düzelt"] { if x == first { return first } }
+    let counts: Map<str, u64> = Map.new()
+    let (best, most): (str, u64) = ("", 2)
+    let k: u64 = said.len()
+    while k > 0 {
+        k -= 1
+        let s: str = said[k].trim()
+        if s.len() < 2 || s.len() > 60 || s.starts_with("/") || s.contains("\n") { continue }
+        let c: u64 = (counts.lookup(s.lower()) ?? 0) + 1
+        counts.insert(s.lower(), c)
+        if c > most { best = s; most = c }
+    }
+    if best.is_empty() { first } else { best }
+}

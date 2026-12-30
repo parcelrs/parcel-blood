@@ -1,0 +1,217 @@
+/// The work behind previews: one file at a time beside the window, the last few kept.
+namespace parcel
+
+/// How many previews stay loaded.
+priv const SIGHTS: u64 = 24
+priv const NO_SIGHT: str = "No preview for this file type · open it in the default app"
+
+/// What is to be read now, with the file's stamp: the card under the pointer, or the tab in front. 1 stands for a commit's
+/// file, which never changes, and 2 for one that isn't there.
+priv fn wanted_sight(m: Model) -> (str, i64) needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    if m.carded() && m.tip is .Some(t) { if t.label.split("\x1f").len() != 4 { keys.push(t.label.clone()) } }
+    if m.active() is .Some(i) { if !m.tabs[i].sight.is_empty() { keys.push("tab${card_of(m.tabs[i].sight)}") }; if m.tabs[i].rich { for b in m.tabs[i].leaf { if b.shape == .Pic { keys.push("tab${card_of(b.mark)}") } } } }
+    // The changed pictures in sight.
+    if m.active() is .Some(i) && m.tabs[i].diff is .Some(d) {
+        let top: u64 = (std.num.max(m.diff_scroll, 0.0) / DIFF_ROW).to_u64()
+        for k in top.saturating_sub(PICTURE_ROWS)..std.num.min(top + 70, d.rows.len()) { if d.rows[k].picture() == .Some(0) { keys.push(diff_picture(m.path, d.files[d.rows[k].file].path)) } }
+    }
+    for k in keys {
+        let part: Vec<str> = k.split("\x01")[1].split("\x1f")
+        let stamp: i64 = if part.len() > 2 { 1 } else { std.num.max(stamp_of(part[0]), 2) }
+        let have: bool = match m.sights.get_view(k) { .Some(s) => s.stamp == stamp, .None => false }
+        if !have { return (k.clone(), stamp) }
+    }
+    ("", 0)
+}
+
+/// A card is open.
+pub fn Model.carded(m: Model) -> bool { m.tip_shown() && match m.tip { .Some(t) => t.label.starts_with("\x01"), .None => false } }
+
+priv fn keep_sight(mut m: Model, mut sh: ui.Window, key: str, move s: Sight) needs { ui.WindowHost } {
+    if s.is != .Picture { if m.images.remove(sight_key(key)) is .Some(id) { sh.release_image(id) } }
+    m.sights.insert(key.clone(), move s)
+    m.sight_order.retain { k => k != key }
+    m.sight_order.push(key.clone())
+    while m.sight_order.len() > SIGHTS {
+        let .Some(old) = m.sight_order.try_remove(0) else { break }
+        let _ = m.sights.remove(old)
+        if m.images.remove(sight_key(old)) is .Some(id) { sh.release_image(id) }
+    }
+    m.dirty = true
+}
+
+/// The start of a file as text, or why there is none.
+priv fn read_words(path: str, most: u64) -> Sight needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.with_capacity(HEAD_BYTES)
+    let size: u64 = 0
+    match (try std.sys.Fs.stat(led_to(path))).ok() {
+        .Some(st) => { if st.kind is .Dir { return Sight { is: .Note, note: "A folder" } }; if !(st.kind is .File) { return Sight { is: .Note, note: NO_SIGHT } }; size = st.len }
+        .None => return Sight { is: .Note, note: "This file is no longer on disk" }
+    }
+    let opened = (try std.sys.Fs.open(path, .Read)).ok()
+    let .Some(fd) = move opened else { return Sight { is: .Note, note: "Could not read this file", size: .Some(size) } }
+    let going: bool = true
+    while going && head.len() < HEAD_BYTES {
+        let was: u64 = head.len()
+        let _ = try std.sys.Fs.read_some_max(fd, mut head, HEAD_BYTES - was)
+        if head.len() == was { going = false }
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    let s = words_of(head.view_of(), size > head.len(), most)
+    s.size = .Some(size)
+    s
+}
+
+priv fn no_sight(path: str) -> Sight needs { std.sys.Fs } {
+    Sight { is: .Note, note: NO_SIGHT, size: match (try std.sys.Fs.stat(led_to(path))).ok() { .Some(st) => .Some(st.len), .None => .None } }
+}
+
+priv fn look_at_sights(mut m: Model, mut side: Side, mut sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    if !side.sight.run.is_empty() {
+        if !drain(mut side.sight.run, mut side.sight.out, mut rx) { return }
+        end_session(mut side.sight.run, 0, false)
+        let out: Vec<str> = std.text.replace(std.text.replace(std.text.from_utf8_lossy(side.sight.out.view_of()), "\r", ""), "\x1e", "").split("\x1d")
+        let key: str = side.sight.what.clone()
+        let file: str = out[0].trim()
+        let made: str = if out.len() > 1 { out[1].trim() } else { "" }
+        let kind: Family = family_of(key.split("\x01")[1].split("\x1f")[0])
+        let s = if file.is_empty() { Sight { is: .Note, note: "Could not read this file from the commit" } } else if kind == .Text { read_words(file, if key.starts_with("tab") { LOOK_LINES } else { CARD_LINES }) } else { no_sight(file) }
+        s.stamp = side.sight_stamp
+        if kind == .Vector && !file.is_empty() { vector_sight(mut m, mut sh, key, file, mut s) }
+        else if !made.is_empty() {
+            if (try std.sys.Fs.read(made)).ok() is .Some(data) {
+                if (try image.decode(data.view_of(), image.Caps.default())).ok() is .Some(full) { show_sight(mut m, mut sh, key, full.pixels.view_of(), full.w.to_u64(), full.h.to_u64(), mut s) }
+            }
+        }
+        keep_sight(mut m, mut sh, key, move s)
+        return
+    }
+    // A file in a tab is compared with the disk now and then; a card that just opened is read at once.
+    let fresh: bool = m.carded() && match m.tip { .Some(t) => !m.sights.contains(t.label), .None => false }
+    if now < side.sight_ns && !fresh { return }
+    side.sight_ns = now + 400_000_000
+    let (key, stamp) = wanted_sight(m)
+    if key.is_empty() { return }
+    side.sight_stamp = stamp
+    let part: Vec<str> = key.split("\x01")[1].split("\x1f")
+    let whole: bool = key.starts_with("tab")
+    let kind: Family = family_of(part[0])
+    let here: bool = part.len() < 3
+    let how: str = match kind { .Image => "pic", .Shot | .Design | .Page | .Video | .Font => "ql", _ => "no" }
+    if here && (how == "no" || stamp == 2) {
+        let s = if kind == .Text || stamp == 2 { read_words(part[0], if whole { LOOK_LINES } else { CARD_LINES }) } else { no_sight(part[0]) }
+        s.stamp = stamp
+        if kind == .Vector && stamp != 2 { vector_sight(mut m, mut sh, key, part[0], mut s) }
+        keep_sight(mut m, mut sh, key, move s)
+        return
+    }
+    let dir: str = side_dir(side)
+    if dir.is_empty() { return }
+    let args: Vec<str> = ["$dir/preview-cache", part[0].clone(), "${if whole { LOOK_PX } else { CARD_PX }}", how]
+    if !here { args.push(part[1].clone()); args.push(part[2].clone()) }
+    if side.sight.start(sh, LOOK_SCRIPT, args, m.home, key, now) && !m.sights.contains(key) { keep_sight(mut m, mut sh, key, Sight {}) }
+}
+
+priv fn show_sight(mut m: Model, mut sh: ui.Window, key: str, rgba: [u8], w: u64, h: u64, mut s: Sight) needs { ui.WindowHost } {
+    if m.images.remove(sight_key(key)) is .Some(id) { sh.release_image(id) }
+    upload(mut m, mut sh, sight_key(key), rgba, w, h)
+    s.is = .Picture
+    s.note = ""
+    s.w = w.to_f32()
+    s.h = h.to_f32()
+}
+
+/// A drawing is made in the size it is shown in, in its own proportions.
+priv fn vector_sight(mut m: Model, mut sh: ui.Window, key: str, path: str, mut s: Sight) needs { ui.WindowHost, std.sys.Fs } {
+    if (s.size ?? 0) > 2_000_000 { return }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return }
+    let data = std.bytes.of_str(text)
+    let most: u64 = if key.starts_with("tab") { 1200 } else { CARD_PX }
+    let (w, h) = (most, most)
+    if (try svg.probe_svg_viewport(data.view_of(), 0, 0)).ok() is .Some(vp) {
+        let (rw, rh) = fit(vp.ref_w.to_f32(), vp.ref_h.to_f32(), most.to_f32(), most.to_f32())
+        if rw >= 1.0 && rh >= 1.0 { w = rw.to_u64(); h = rh.to_u64() }
+    }
+    if (try svg.render(data.view_of(), w, h)).ok() is .Some(pic) { show_sight(mut m, mut sh, key, pic.pixels.view_of(), pic.width, pic.height, mut s) }
+}
+
+/// A tab for a file that is only looked at.
+priv fn sight_tab(mut m: Model, mut next: u64, path: str) {
+    m.front.insert(m.path.clone(), next)
+    m.tabs.push(Tab { id: next, path: m.path.clone(), title: base_name(path), agent: .Viewer, sight: path.clone(), pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+    next += 1
+}
+
+/// Unsaved work, written down as it stands, so nothing is lost when the app ends without asking.
+@derive(std.Json) pub struct Left { project: str, path: str, title: str, text: str }
+@derive(std.Json) pub struct LeftAll { files: Vec<Left> }
+
+/// Keeps the text of every file with unsaved changes; `over` when the app ends the usual way, where it was asked for.
+priv fn keep_left(m: Model, mut side: Side, over: bool) needs { std.sys.Fs } {
+    let dir: str = side_dir(side)
+    if dir.is_empty() || side.second { return }
+    let all = LeftAll { files: [] }
+    let room: u64 = 16_000_000
+    if !over {
+        for t in m.tabs {
+            if !t.unsaved() { continue }
+            let .Some(e) = t.edit else { continue }
+            let text: str = e.text()
+            if text.len() > room { continue }
+            room -= text.len()
+            all.files.push(Left { project: t.path.clone(), path: if t.far_id.is_empty() { e.path.clone() } else { "" }, title: t.title.clone(), text })
+        }
+    }
+    let said: str = if all.files.is_empty() { "" } else { std.json.encode(all) }
+    if said == side.left_said { return }
+    let file: str = "$dir/recovery/drafts.json"
+    if said.is_empty() { let _ = try std.sys.Fs.remove(file); side.left_said = ""; return }
+    let _ = try std.sys.Fs.make_dir_all("$dir/recovery")
+    if (try std.sys.Fs.write_atomic(file, std.bytes.of_str(said).view_of())).ok() is .Some(_) { side.left_said = said }
+}
+
+/// Opens what was left unsaved last time, each still unsaved. A file from a server comes back as a copy here.
+priv fn bring_back(mut m: Model, mut side: Side, sh: ui.Window, fonts: Fonts, mut next: u64, now: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir: str = side_dir(side)
+    if dir.is_empty() || side.second { return }
+    let .Some(said) = (try std.sys.Fs.read_text("$dir/recovery/drafts.json")).ok() else { return }
+    let read: Option<LeftAll> = (try std.json.decode<LeftAll>(said)).ok()
+    let .Some(all) = read else { say(mut m, "Couldn't read the unsaved changes kept last time. They are still in the recovery folder.", true, now); return }
+    let was: str = m.path.clone()
+    let k: u64 = 0
+    for f in all.files {
+        let path: str = f.path.clone()
+        if path.is_empty() {
+            k += 1
+            path = "$dir/recovery/recovered-${std.sys.Clock.wall().ns / 1_000_000}-$k-${base_name(f.title)}"
+            if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(f.text).view_of())).ok() is .None { continue }
+        } else if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+            // Its file went away meanwhile; the text goes on in its place once it is saved.
+            let _ = try std.sys.Fs.make_dir_all(parent_of(path))
+            if (try std.sys.Fs.write_atomic(path, std.bytes.of_str("").view_of())).ok() is .None { continue }
+        }
+        m.path = f.project.clone()
+        // Its tab may be back already, still to be read.
+        for i in 0..m.tabs.len() { if m.tabs[i].later == path && m.tabs[i].path == m.path { fill_file(mut m, sh, fonts, i, 0, now) } }
+        edit_tab(mut m, sh, fonts, mut next, path, 0, now)
+        let at: Option<u64> = .None
+        for i in 0..m.tabs.len() { if m.tabs[i].edit is .Some(e) { if e.path == path && m.tabs[i].path == m.path { at = .Some(i) } } }
+        let .Some(i) = at else {
+            // It isn't a file the editor opens any more: the text is kept beside.
+            let _ = try std.sys.Fs.write_atomic("$dir/recovery/recovered-${std.sys.Clock.wall().ns / 1_000_000}-$k-${base_name(f.title)}", std.bytes.of_str(f.text).view_of())
+            continue
+        }
+        m.tabs[i].rich = false
+        if std.mem.take(mut m.tabs[i].edit) is .Some(e) {
+            e.reload(f.text, stamp_of(path))
+            e.saved = .None
+            m.tabs[i].edit = .Some(move e)
+        }
+        if f.path.is_empty() { m.tabs[i].title = "Recovered · ${f.title}" }
+        draw_edit(mut m, i, false, now)
+    }
+    m.path = was
+    side.left_said = said
+    if !all.files.is_empty() { say(mut m, "Unsaved changes recovered", false, now) }
+}

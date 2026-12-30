@@ -1,0 +1,490 @@
+/// The window, its terminals and the loop that joins them.
+namespace parcel
+
+priv const FRAME_NS: u64 = 8_000_000
+
+priv fn is_second() -> bool needs { std.sys.Env } { for i in 0..8u64 { if std.sys.Env.arg(i) is .Some(a) { if a == "--second" { return true } } }; false }
+
+/// Another window is another copy of the app, so neither ever waits for the other.
+priv fn another_window(mut m: Model, side: Side, now: u64) needs { std.sys.Process } {
+    let app: str = bundle_of((try std.sys.Process.self_path()).ok() ?? "")
+    if app.is_empty() { say(mut m, "This build isn't running from an app, so it has one window", true, now); return }
+    let c = std.sys.command("/usr/bin/open")
+    for a in ["-n", app, "--args", "--second"] { std.sys.arg(mut c, a) }
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+priv fn run() -> u8 needs { Dress, Line, Vault, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let probe: Option<Probe> = read_probe()
+    let headless: bool = match probe { .Some(p) => !p.shot.is_empty(), .None => false }
+    let home: str = std.sys.Env.var("HOME") ?? "/"
+    let file: str = std.sys.Env.var("PARCEL_BLOOD_STATE") ?? (if probe is .Some(_) { "" } else { "$home/Library/Application Support/Parcel Blood/tabs.json" })
+    let own: Option<Own> = if file.is_empty() { .None } else { parse_own(own_followed((try std.sys.Fs.read_text(file)).ok() ?? "")) }
+    // Another window on the same things: it takes nothing back and keeps nothing, and leaves the phone, the updates and the
+    // Mac's sleep to the first one.
+    let second: bool = is_second()
+    let home_dir: str = if file.is_empty() { "" } else { parent_of(file) }
+    let spaces: Vec<OwnSpace> = match own { .Some(o) => o.spaces.clone(), .None => [] }
+    let (workspaces, look) = load_workspaces(home, spaces, match own { .Some(o) => o.moves.clone(), .None => [] })
+    let mode: str = std.sys.Env.var("PARCEL_BLOOD_THEME") ?? look.mode.clone()
+    let path: str = workspaces[0].projects[0].path.clone()
+    let m = Model { workspaces: move workspaces, path, home: home.clone(), tabs: [], front: Map.new(), queue: [], git: Map.new(), change_icons: Map.new(), files: [], images: Map.new(), seen: Vec.zeroed_atomic_u64(LUCIDE.len() * icon_tones(false).len()), drafts: Map.new(), errors: Map.new(), dark: mode == "dark", mode: mode.clone(), last_new: kind_named(look.last_new), font_pt: std.num.clamp(look.prefs.number("terminal_font_size"), 8.0, 28.0).to_f32(), left_w: std.num.clamp(look.left_w, 170.0, 420.0), right_w: std.num.clamp(look.right_w, 220.0, 560.0), dock_h: std.num.clamp(look.dock_h, 90.0, 900.0), win_w: 1320.0, win_h: 820.0 }
+    if probe is .Some(_) { m.trial = std.sys.Env.var("PARCEL_BLOOD_CLIP") ?? "" }
+    if std.sys.Env.var("PARCEL_BLOOD_DIR") is .Some(dir) { m.path = dir }
+    if std.sys.Env.var("PARCEL_BLOOD_SIZE") is .Some(size) {
+        let parts = size.split("x")
+        if parts.len() == 2 { m.win_w = (std.num.parse_u64(parts[0]) ?? 1320).to_f32(); m.win_h = (std.num.parse_u64(parts[1]) ?? 820).to_f32() }
+    }
+    let surface: ui.SurfaceMode = if headless { .Headless { scale: .Retina2x } } else {
+        .Standard { start_hidden: true, unified_toolbar: true, tabbed: true, min_w_pt: 860.0, min_h_pt: 480.0 }
+    }
+    let sh = ui.Window.open(m.win_w, m.win_h, "Parcel", if m.dark { .Dark } else { .Light }, surface)
+    if !sh.is_open() { std.sys.Stdio.eprintln("parcel: the window didn't open"); return 1 }
+    m.spaces = move spaces
+    if own is .Some(o) { m.brought = o.brought.clone(); m.moves = o.moves.clone(); m.ids = o.ids.clone() }
+    if probe is .None { let _ = try std.sys.Fs.make_dir_all("$home/Library/Application Support/Parcel Blood") }
+    m.prefs = look.prefs
+    m.routes_base = look.routes
+    if own is .Some(o) { restore_look(mut m, o) }
+    m.shell_ok = is_program(m.prefs.text("shell"))
+    make_live(mut m)
+    m.runs = all_runs(m)
+    m.name_all()
+    if std.sys.Env.var("PARCEL_BLOOD_THEME") is .Some(forced) { m.mode = forced }
+    if m.mode == "light" || m.mode == "dark" { m.dark = m.mode == "dark"; let _ = sh.set_theme(if m.dark { .Dark } else { .Light }) }
+    // The desktop shows faintly through the ground, as in Parcel.
+    m.clear = !headless || std.sys.Env.var("PARCEL_BLOOD_CLEAR") is .Some(_)
+    if !headless { see_through(mut sh, m.dark) }
+    fit_ui(mut m, mut sh)
+    let family: str = m.prefs.text("terminal_font_family")
+    let fonts = measure(m, mut sh, headless, family)
+    m.font_ok = family.is_empty() || has_font(mut sh, family)
+    if !m.font_ok { fonts = measure(m, mut sh, headless, "") }
+    let scene = ui.Scene.open<Msg>(1024, m.win_w / m.drawn, m.win_h / m.drawn)
+    let side = Side { icons: load_icon_theme(home, bundle_of((try std.sys.Process.self_path()).ok() ?? ""), m.prefs.text("file_icons") != "default"), open: Map.new(), wanted: [], asked: Map.new(), op: [], op_out: std.bytes.Bytes.with_capacity(4096), job: [], job_out: std.bytes.Bytes.with_capacity(65536), task_out: std.bytes.Bytes.with_capacity(65536), tool_out: std.bytes.Bytes.with_capacity(4096), tree_out: std.bytes.Bytes.with_capacity(4096), hub: Quiet { out: std.bytes.Bytes.with_capacity(65536) }, sight: Quiet { out: std.bytes.Bytes.with_capacity(4096) }, kinds: Quiet { out: std.bytes.Bytes.with_capacity(1024) }, book: Quiet { out: std.bytes.Bytes.with_capacity(65536) }, pen: Quiet { out: std.bytes.Bytes.with_capacity(4096) }, logins: Logins { q: Quiet { out: std.bytes.Bytes.with_capacity(8192) }, turn: Quiet { out: std.bytes.Bytes.with_capacity(1024) } }, disk: DiskWork { out: std.bytes.Bytes.with_capacity(4096) }, renew: RenewWork { q: Quiet { out: std.bytes.Bytes.with_capacity(1024) } }, faces: FaceWork { q: Quiet { out: std.bytes.Bytes.with_capacity(65536) } }, awake: AwakeWork { ask: Quiet { out: std.bytes.Bytes.with_capacity(1024) }, hold: Quiet { out: std.bytes.Bytes.with_capacity(1024) } }, phone: PhoneWork { look: Quiet { out: std.bytes.Bytes.with_capacity(65536) }, hub: Quiet { out: std.bytes.Bytes.with_capacity(65536) }, op: Quiet { out: std.bytes.Bytes.with_capacity(4096) } }, dev: DevWork { look: Quiet { out: std.bytes.Bytes.with_capacity(65536) }, stop: Quiet { out: std.bytes.Bytes.with_capacity(256) } }, trial_out: std.bytes.Bytes.with_capacity(65536), far_out: std.bytes.Bytes.with_capacity(4096), haul_out: std.bytes.Bytes.with_capacity(4096), cart_out: std.bytes.Bytes.with_capacity(4096), system_dark: m.dark, file, second, codex_seen: codex_files(home) }
+    upload_svg(mut m, mut sh, "claude", CLAUDE_SVG)
+    if (try svg.render(std.bytes.of_str(LOGO_SVG).view_of(), 128, 128)).ok() is .Some(s) { upload(mut m, mut sh, "logo", s.pixels.view_of(), s.width, s.height) }
+    upload_svg(mut m, mut sh, "codex-light", std.text.replace(CODEX_SVG, "currentColor", "#1c1c21"))
+    upload_svg(mut m, mut sh, "codex-dark", std.text.replace(CODEX_SVG, "currentColor", "#ededed"))
+    for w in m.workspaces { for pr in w.projects { want_in(mut side, pr.icon) } }
+    // A check touches neither the pairing nor the Mac's sleep, unless it brings its own of both.
+    let kept: str = if probe is .None && !second { "$home/Library/Application Support/Parcel Blood" } else { "" }
+    side.phone.file = std.sys.Env.var("PARCEL_BLOOD_PHONE") ?? (if kept.is_empty() { "" } else { "$kept/phone.key" })
+    side.awake.tools = std.sys.Env.var("PARCEL_BLOOD_AWAKE") ?? ""
+    side.awake.mark = if !side.awake.tools.is_empty() { "${side.awake.tools}/held" } else if kept.is_empty() { "" } else { "$kept/awake" }
+    load_phone(mut m, mut side)
+    load_servers(mut m, side)
+    load_faces(mut m, mut side, home_dir, std.sys.Clock.now())
+    project_changed(mut m, mut side)
+    let ss: Vec<Session> = []
+    let next: u64 = 1
+    let taken: Vec<str> = m.dropped.clone()
+    let back: bool = m.prefs.on("restore_session") && !second
+    if second { m.reviews = [] }
+    if back && own is .Some(o) {
+        for t in o.tabs {
+            if !t.session.is_empty() { taken.push(t.session.clone()) }
+            if !t.origin.is_empty() { taken.push(t.origin.clone()) }
+            if t.front { m.front.insert(t.project.clone(), next) }
+            m.tabs.push(tab_from(m, t, next))
+            next += 1
+        }
+        m.reviews = kept_reviews(o.tabs, next - o.tabs.len())
+    }
+    // The conversations the other Parcel has open wait here, each in its project; none runs until it is clicked,
+    // and then as a copy.
+    for t in load_saved_tabs(home) {
+        if !back || taken.contains(t.session) { continue }
+        m.tabs.push(tab_from(m, OwnTab { project: t.project.clone(), cwd: t.cwd.clone(), title: if t.title.is_empty() { "Conversation" } else { t.title.clone() }, agent: t.agent.clone(), session: "", origin: t.session.clone(), front: false, used: t.used }, next))
+        // It was already waiting for an answer there.
+        if t.waiting { let i: u64 = m.tabs.len() - 1; m.tabs[i].unseen = true }
+        next += 1
+    }
+    list_strays(mut m)
+    // Counted on from the times the other Parcel wrote, so what is opened here is always newer.
+    for t in m.tabs { if t.used > m.count { m.count = t.used } }
+    fill_front(mut m, mut next)
+    bring_back(mut m, mut side, sh, fonts, mut next, std.sys.Clock.now())
+    // The tab that was in front starts again.
+    m.dock.open = if m.docked() { 1.0 } else { 0.0 }
+    if m.active() is .Some(i) { let id: u64 = m.tabs[i].id; m.queue.push(.Select(id)) } else if m.docked() { m.queue.push(.StepTab(0)) }
+    let hand = Hand { tracker: ui.terminal.InputTracker.new() }
+    let rx = std.bytes.Bytes.with_capacity(READ_BUDGET)
+    let evs: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let start: u64 = std.sys.Clock.now()
+    if probe is .None || std.sys.Env.var("PARCEL_BLOOD_UPDATES") is .Some(_) { side.tool_ns = start + (if probe is .None { 8_000_000_000 } else { 100_000_000 }) }
+    if second { m.renew.why = "The first window looks after updates." } else { begin_renew(mut m, mut side, std.sys.Env.var("PARCEL_BLOOD_RENEW") ?? "$home/Library/Application Support/Parcel Blood/update", probe is .Some(_), start) }
+    m.ws_was = m.ws
+    m.page_was = m.right_page()
+    let typed: bool = false
+    let clicked: u64 = 0
+    let dropped: Vec<u8> = Vec.filled(262_144, 0u8)
+    let drop_said: str = ""
+    let total: u64 = 0
+    let slow: u64 = 0
+    let shown: bool = headless
+    let last: u64 = 0
+    let frames: u64 = 0
+    let slowest: u64 = 0
+    let open: bool = true
+    if probe is .Some(s) { if !s.cmd.is_empty() || s.agent != .Shell { m.queue.push(.New(s.agent)) } }
+    while open {
+        let now: u64 = std.sys.Clock.now()
+        let wait: u64 = if headless { 4 } else if shown { std.num.min(wait_ms(m, side, scene, sh, ss, last, now), if probe is .Some(_) { 50 } else { std.u64.MAX }) } else { 0 }
+        let n: u64 = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut evs, 0, 32)
+            sh.poll(wait, mut into)
+        }
+        if headless && n == 0 { std.sys.Clock.sleep(std.time.millis(4)) }
+        now = std.sys.Clock.now()
+        for e in 0..n {
+            let ev: ui.engine.HostEvent = evs.get(e)
+            if ev.kind == ui.engine.EV_QUIT { m.queue.push(.Quit); m.dirty = true; continue }
+            if ev.kind == EV_PTY { for s in mut ss { s.fired = true }
+                for s in mut side.job { s.fired = true }
+                for s in mut side.op { s.fired = true }
+                for s in mut side.task { s.fired = true }
+                for s in mut side.trial { s.fired = true }
+                for s in mut side.tool { s.fired = true }
+                for s in mut side.tree { s.fired = true }
+                for s in mut side.far { s.fired = true }
+                for s in mut side.haul { s.fired = true }
+                for s in mut side.cart { s.fired = true }
+                for s in mut side.hub.run { s.fired = true }
+                for s in mut side.pen.run { s.fired = true }
+                for s in mut side.sight.run { s.fired = true }
+                for s in mut side.kinds.run { s.fired = true }
+                for s in mut side.book.run { s.fired = true }
+                for s in mut side.logins.q.run { s.fired = true }
+                for s in mut side.logins.turn.run { s.fired = true }
+                for s in mut side.disk.run { s.fired = true }
+                for s in mut side.dev.look.run { s.fired = true }
+                for s in mut side.dev.stop.run { s.fired = true }
+                for s in mut side.awake.ask.run { s.fired = true }
+                for s in mut side.renew.q.run { s.fired = true }
+                for s in mut side.faces.q.run { s.fired = true }
+                for s in mut side.awake.hold.run { s.fired = true }
+                for s in mut side.phone.look.run { s.fired = true }
+                for s in mut side.phone.hub.run { s.fired = true }
+                for s in mut side.phone.op.run { s.fired = true }
+                continue
+            }
+            if ev.kind == ui.engine.EV_KEY && !hand.twice.key(ev.mods, now) { continue }
+            route(mut m, mut ss, mut scene, sh, mut hand, ev, now)
+        }
+        if !handle(mut m, mut side, mut ss, mut sh, mut fonts, headless, mut next, now) { open = false }
+        read_sessions(mut m, mut side, mut ss, sh, mut rx, now)
+        settle(mut m, mut ss, mut scene, mut sh, m.now_ns, now)
+        if !headless { if now >= m.drip.due(m.focused) || m.drip.next_ns == 0 { if m.drip.let_go(now, m.focused, Dress.still() != 0) is .Some(which) { hand_drop(m, which) } } }
+        else if now >= m.drip.due(m.focused) || !m.focused && m.drip.since_ns > 0 || m.drip.next_ns == 0 { if m.drip.step(now, m.focused, m.drip.since_ns == 0 && Dress.still() != 0) { m.dirty = true } }
+        if !headless {
+            Dress.dress(26.0 * m.drawn.to_f64(), 22.5 * m.drawn.to_f64())
+            match Dress.menu_news() {
+                1 => { m.queue.push(.About); m.dirty = true }
+                2 => { m.queue.push(.Settings(page_no("Updates"))); m.queue.push(.Renew(.Check)); m.dirty = true }
+                3 => { m.queue.push(.ImportServers); m.dirty = true }
+                0 => {}
+                // One with a key: the key's number under the marks held with it.
+                said => if hand.twice.menu((said / 1048576 % 16).to_u32(), now) {
+                    route(mut m, mut ss, mut scene, sh, mut hand, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: (said / 1048576 % 16).to_u32(), a: said % 1048576, b: 0, t_ns: now }, now)
+                    m.dirty = true
+                }
+            }
+            let n: u64 = Dress.drop(mut dropped)
+            if n > 0 { drop_said = std.text.from_utf8_lossy(dropped.view_of()[0u64..n]) }
+        }
+        look_at_drop(mut m, mut side, mut ss, mut scene, sh, mut hand, std.mem.replace(mut drop_said, ""), now)
+        if !headless { Dress.takes(if m.drop.place == .None { 0 } else { 1 }) }
+        Dress.ink(if m.dark { 0.75 } else { 0.5 }, if m.dark { 1.0 } else { 0.1 })
+        m.now_ns = now
+        save(mut m, mut side, now, false)
+        finish_op(mut m, mut side, mut rx)
+        look_at_edit(mut m, mut side, now)
+        look_at_sights(mut m, mut side, mut sh, mut rx, now)
+        look_at_kinds(mut m, mut side, sh, mut rx, now)
+        look_at_books(mut m, mut side, sh, mut rx, now)
+        if m.dirty { fill_brands(mut m, mut sh) }
+        keep_following(mut m, mut side, now)
+        follow_folders(mut m, mut side, now)
+        if now > side.left_ns { side.left_ns = now + 5_000_000_000; keep_left(m, mut side, false) }
+        hear(mut m, mut side, now)
+        look_at_reviews(mut m, mut side, mut ss, sh, fonts, mut next, now)
+        type_out(mut m, mut side, mut ss, sh, now)
+        look_at_chat(mut m, mut side, mut ss, now)
+        look_at_act(mut m)
+        send_notes(mut m, mut side, now)
+        if !headless { show_badge(m, mut side) }
+        look_at_usage(mut m, mut side, now)
+        look_at_logins(mut m, mut side, mut ss, sh, mut rx, now)
+        look_at_git(mut m, mut side, mut sh, mut rx, now)
+        look_at_hub(mut m, mut side, sh, mut rx, now)
+        run_tasks(mut m, mut side, sh, mut rx)
+        scan_tools(mut m, mut side, now)
+        run_disk(mut m, mut side, sh, mut rx, now)
+        look_at_devs(mut m, mut side, mut ss, sh, fonts, mut next, mut rx, headless, now)
+        look_at_awake(mut m, mut side, sh, mut rx, now)
+        look_at_phone(mut m, mut side, mut ss, mut sh, fonts, mut next, mut rx, now)
+        read_tree(mut m, mut side, mut ss, sh, fonts, mut next, mut rx, now)
+        read_tests(mut m, mut side, mut rx, now)
+        look_at_tools(mut m, mut side, sh, mut rx, now)
+        look_at_renew(mut m, mut side, sh, mut rx, now)
+        look_at_faces(mut m, mut side, sh, mut rx, now)
+        look_at_vault(mut m, side, now)
+        look_at_servers(mut m, mut side, sh, fonts, mut next, mut rx, now)
+        load_picture(mut m, mut side, mut sh)
+        for shown in [m.active(), m.dock_tab()] {
+            let .Some(i) = shown else { continue }
+            let acts: Vec<ui.terminal.PaneAction> = []
+            m.tabs[i].pane.tick(now, mut acts)
+            run_actions(mut m, mut ss, i, sh, move acts, false, now)
+        }
+        // While output floods in, no more frames than the screen shows: one too many waits for the screen, and nothing is read then.
+        if last == 0 || now.saturating_sub(last) >= (if side.flood { FLOOD_FRAME_NS } else { FRAME_NS }) {
+            if frame(mut m, mut scene, mut sh, headless, now) {
+                let took: u64 = std.sys.Clock.now().saturating_sub(now)
+                frames += 1
+                total += took
+                if took > FRAME_NS { slow += 1 }
+                if frames > 1 && took > slowest { slowest = took }
+                last = now
+            }
+            if !shown {
+                sh.set_visible(true)
+                shown = true
+                started_well(mut side)
+                if !headless && std.sys.Env.var("PARCEL_BLOOD_VIEWS") is .Some(_) {
+                    let room: Vec<u8> = Vec.filled(8192, 0u8)
+                    let n: u64 = Dress.views(mut room)
+                    std.sys.Stdio.eprintln(std.text.from_utf8_lossy(room.view_of()[0u64..n]))
+                }
+            }
+        }
+        if probe is .Some(s) {
+            // One click each 0.4 s, after the command had time to finish.
+            if clicked < s.clicks.len() && now.saturating_sub(start) > 3_000_000_000 + clicked * 400_000_000 {
+                let step: str = s.clicks[clicked].clone()
+                clicked += 1
+                // "*word" sends a notification as an agent of the tab in front would.
+                if step.starts_with("*") && m.active() is .Some(i) { let _ = side.notes.add(Note { tab: m.tabs[i].id, done: false, title: m.tabs[i].title.clone(), body: std.text.replace(step[1u64..step.len()].clone(), "_", " ") }, now); continue }
+                // "<1:x,y=/path" holds a file of another app there, 2 lets go of it, 3 takes it away.
+                if step.starts_with("<") {
+                    let phase: str = step[1u64..2u64].clone()
+                    let what: str = step[3u64..step.len()].clone()
+                    let halves: Vec<str> = what.split("=")
+                    let xy = halves[0].split(",")
+                    if headless { drop_said = "$phase\x1f${xy[0]}\x1f${xy[1]}\x1e${std.text.replace(halves[1], "_", " ")}" }
+                    else { Dress.fake(std.bytes.of_str("$phase ${xy[0]} ${xy[1]} ${std.text.replace(halves[1], "_", " ")}").view_of()) }
+                    continue
+                }
+                for ev in probe_events(step, now) { route(mut m, mut ss, mut scene, sh, mut hand, ev, now) }
+            }
+            if !typed && !s.cmd.is_empty() && now.saturating_sub(start) > 1_500_000_000 && ss.len() > 0 {
+                typed = true
+                let _ = try ss[0].local.send(std.bytes.of_str("${s.cmd}\r").view_of())
+            }
+            if now.saturating_sub(start) > s.secs * 1_000_000_000 {
+                m.dirty = true
+                if !headless && std.sys.Env.var("PARCEL_BLOOD_VIEWS") is .Some(_) {
+                    let room: Vec<u8> = Vec.filled(8192, 0u8)
+                    let n: u64 = Dress.views(mut room)
+                    std.sys.Stdio.eprintln("at the end\n${std.text.from_utf8_lossy(room.view_of()[0u64..n])}")
+                }
+                let ok: bool = if headless {
+                    let _ = frame(mut m, mut scene, mut sh, true, now)
+                    sh.screenshot(s.shot)
+                } else { true }
+                // What a whole frame costs before the screen gets it, drawn again and again.
+                if headless && std.sys.Env.var("PARCEL_BLOOD_BENCH") is .Some(many) {
+                    let times: u64 = std.num.max(std.num.parse_u64(many) ?? 200, 1)
+                    let from: u64 = std.sys.Clock.now()
+                    for _k in 0..times { scene.invalidate(); let _ = scene.step_host_with(m, mut sh, draw) }
+                    std.sys.Stdio.eprintln("bench_us=${std.sys.Clock.now().saturating_sub(from) / times / 1000} nodes=${scene.node_count()}")
+                }
+                std.sys.Stdio.eprintln("ok=$ok frames=$frames avg_us=${total / std.num.max(frames, 1) / 1000} slowest_us=${slowest / 1000} over_8ms=$slow tabs=${m.tabs.len()} devs=${m.devs.open} path=${m.path} hint=${match m.tip { .Some(t) => t.label.clone(), .None => "-" }} dirty=${m.dirty} wants=${scene.wants_frame()} images=${m.images.len()} asked=${side.asked.len()} note=${side.note_said}")
+                open = false
+            }
+        }
+    }
+    save(mut m, mut side, std.sys.Clock.now(), true)
+    keep_left(m, mut side, true)
+    for f in side.told { let _ = try std.sys.Fs.remove(f) }
+    if !m.live_dir.is_empty() { let _ = try std.sys.Fs.remove(shell_said(m)); let _ = try std.sys.Fs.remove_tree(asks_dir(m)) }
+    Line.close()
+    if side.badge > 0 { let _ = try ui.desktop.set_dock_badge(.None) }
+    let Side { sight, kinds, book, hub, pen, logins, job, op, task, trial, tool, tree, far, haul, cart, disk, dev, awake, phone, renew, faces, .. } = move side
+    let FaceWork { q: face_q, .. } = move faces
+    let Quiet { run: face_runs, .. } = move face_q
+    Vec.drain_with(move face_runs) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    let RenewWork { q: renew_q, app: renew_app, dir: renew_dir, go: renewed, .. } = move renew
+    let Quiet { run: fetches, .. } = move renew_q
+    Vec.drain_with(move fetches) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    let Quiet { run: reads, .. } = move hub
+    let Quiet { run: writes, .. } = move pen
+    let Quiet { run: looks, .. } = move sight
+    let Quiet { run: finds, .. } = move kinds
+    let Quiet { run: books, .. } = move book
+    Vec.drain_with(move finds) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move books) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move looks) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move reads) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    let Logins { q, turn, .. } = move logins
+    let Quiet { run: asks, .. } = move q
+    let Quiet { run: turns, .. } = move turn
+    for s in move turns { asks.push(move s) }
+    // A login that is being changed is left to finish.
+    Vec.drain_with(move asks) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.close(move local)
+    }
+    Vec.drain_with(move writes) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    let AwakeWork { ask: awake_ask, hold: awake_hold, .. } = move awake
+    let PhoneWork { look: phone_look, hub: phone_hub, op: phone_op_run, .. } = move phone
+    let Quiet { run: wakes, .. } = move awake_ask
+    let Quiet { run: holds, .. } = move awake_hold
+    let Quiet { run: pages, .. } = move phone_look
+    let Quiet { run: far_hubs, .. } = move phone_hub
+    let Quiet { run: far_ops, .. } = move phone_op_run
+    Vec.drain_with(move pages) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move far_hubs) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move wakes) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    // Hung up: the switch is let go of, and a git command the phone asked for is left to finish.
+    Vec.drain_with(move holds) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.close(move local)
+    }
+    Vec.drain_with(move far_ops) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.close(move local)
+    }
+    let DevWork { look: dev_look, stop: dev_stop, .. } = move dev
+    let Quiet { run: dev_looks, .. } = move dev_look
+    let Quiet { run: dev_stops, .. } = move dev_stop
+    Vec.drain_with(move dev_looks) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    // What was asked to stop still is.
+    Vec.drain_with(move dev_stops) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.close(move local)
+    }
+    let DiskWork { run, what, .. } = move disk
+    // Measuring stops with the window; a cleaning that was asked for is left to finish.
+    let finish: bool = what == "clean"
+    Vec.drain_with(move run) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        if finish { let _ = ui.terminal.LocalSession.close(move local) } else { let _ = ui.terminal.LocalSession.kill_and_close(move local) }
+    }
+    Vec.drain_with(move tree) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move far) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move cart) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move haul) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move trial) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    // An update or a commit under way is left to finish.
+    Vec.drain_with(move tool) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.close(move local)
+    }
+    Vec.drain_with(move op) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.close(move local)
+    }
+    Vec.drain_with(move task) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move job) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    Vec.drain_with(move ss) { move s =>
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    for i in 0..m.tabs.len() { m.tabs[i].pane.release_gpu_media(mut sh) }
+    scene.close()
+    sh.close()
+    if renewed { swap_after(renew_app, renew_dir, m.renew.version) }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live
+        std.os.Libc, pty.PtySys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, Dress, Line, Vault
+    } {
+        std.sys.Process.ignore_sigpipe()
+        run()
+    }
+}

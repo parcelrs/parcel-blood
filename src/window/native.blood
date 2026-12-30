@@ -1,0 +1,35 @@
+/// What is done in C (see native/).
+namespace parcel
+
+/// native/window.c: the window's buttons in line with the title bar, and the blur without the system's white tint.
+/// The macOS keychain (native/vault.c).
+extern service Vault {
+    fn keep(who: [u8], what: [u8]) -> i32 = "parcel_vault_keep"
+    fn read(who: [u8], mut out: [u8]) -> u64 = "parcel_vault_read"
+    fn gone(who: [u8]) -> i32 = "parcel_vault_drop"
+}
+
+extern service Dress {
+    fn dress(x: f64, y: f64) = "parcel_dress_window"
+    /// How light the plain and the strong text is, which is how much the system thickens its letters.
+    fn ink(plain: f64, strong: f64) = "parcel_ink"
+    /// What another app drags over the window, told once; and whether the place under it takes it.
+    fn drop(mut out: [u8]) -> u64 = "parcel_drop"
+    fn takes(yes: i32) = "parcel_drop_takes"
+    fn fake(text: [u8]) = "parcel_fake_drag"
+    fn views(mut out: [u8]) -> u64 = "parcel_window_views"
+    /// macOS dictation into what has the keyboard, as Edit > Start Dictation does; 0 when nothing takes it.
+    fn dictate() -> i32 = "parcel_dictate"
+    /// Whether the person asked the system for less motion.
+    fn still() -> i32 = "parcel_still"
+    fn drip(x: f64, wide: f64, far: f64, more: f64, ground: f64, swell: f64, fall: f64, splash: f64, size: f64, rgb: u32) = "parcel_drip"
+    /// The item in the menu bar with a number beside it, and what was asked of it since the last call.
+    fn tray(on: i32, title: [u8], tip: [u8]) = "parcel_tray"
+    fn tray_news() -> i32 = "parcel_tray_news"
+    /// What was chosen in the menu bar's own menus: 1 about, 2 updates, 3 import connections, else a key.
+    fn menu_news() -> i32 = "parcel_menu_news"
+    /// Where the folder with this number is now, given where it was.
+    fn where_now(was: [u8], id: u64, mut out: [u8]) -> u64 = "parcel_where"
+    /// The process at the other end of a terminal of this app.
+    fn child_on(fd: i32) -> u64 = "parcel_child_on"
+}

@@ -1,0 +1,85 @@
+/// Projects and workspaces read again, renamed and unfolded.
+namespace parcel
+
+priv fn space_at(m: Model, id: str) -> Option<u64> {
+    for i in 1..m.workspaces.len() { if m.workspaces[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A name takes along what is kept under it: the order, the sort and the place shown.
+priv fn rename_space(mut m: Model, i: u64, name: str) {
+    let was: str = m.workspaces[i].name.clone()
+    let k: u64 = keep_space(mut m.spaces, m.workspaces[i])
+    m.spaces[k].name = name.clone()
+    m.workspaces[i].name = name.clone()
+    if m.ordered.contains(was) { m.ordered.retain { n => n != was }; m.ordered.push(name.clone()) }
+    if m.resorted.contains(was) { m.resorted.retain { n => n != was }; m.resorted.push(name.clone()) }
+}
+
+/// Folders added here, that the other Parcel doesn't list, at the top of "All folders".
+priv fn add_projects(mut m: Model) needs { std.sys.Fs } {
+    m.reread = true
+    for path in m.added {
+        let listed: bool = !((try std.sys.Fs.exists(path)).ok() ?? false)
+        for pr in m.workspaces[0].projects { if pr.path == path { listed = true } }
+        if !listed { let _ = try m.workspaces[0].projects.insert(0, plain_project(path)) }
+    }
+}
+
+/// Reads the projects again, keeping the orders made here.
+priv fn reload(mut m: Model) needs { std.sys.Fs } {
+    let (list, _) = load_workspaces(m.home, m.spaces, m.moves)
+    let name: str = m.workspaces[m.ws].name.clone()
+    for w in mut list {
+        for old in m.workspaces {
+            if old.name != w.name { continue }
+            if m.ordered.contains(w.name) { w.own = old.own.clone() }
+            if m.resorted.contains(w.name) { w.how = old.how.clone() }
+        }
+        for pr in mut w.projects { if m.used_here.lookup(pr.path) is .Some(at) { pr.used = std.num.max(pr.used, at) } }
+        w.arrange()
+    }
+    m.workspaces = move list
+    m.ws = 0
+    for i in 0..m.workspaces.len() { if m.workspaces[i].name == name { m.ws = i } }
+    add_projects(mut m)
+    for pr in mut m.workspaces[0].projects { if m.used_here.lookup(pr.path) is .Some(at) { pr.used = std.num.max(pr.used, at) } }
+    m.workspaces[0].arrange()
+    list_strays(mut m)
+    m.name_all()
+}
+
+/// A conversation in a folder no workspace lists would have no row to reach it by.
+priv fn list_strays(mut m: Model) needs { std.sys.Fs } {
+    for t in m.tabs {
+        let listed: bool = t.path.starts_with("dock:")
+        for p in m.workspaces[0].projects { if p.path == t.path { listed = true } }
+        if !listed { m.workspaces[0].projects.push(plain_project(t.path)) }
+    }
+}
+
+/// Unfolds a project; its apps are looked for the first time.
+priv fn unfold(mut m: Model, path: str) { if !m.unfolded.contains(path) { m.unfolded.push(path.clone()) } }
+
+priv fn look_for_apps(mut m: Model, mut side: Side) {
+    for path in m.unfolded {
+        if m.apps.contains(path) { continue }
+        let asked: bool = false
+        for t in side.tasks { if t.0 == "apps" && t.1 == path { asked = true } }
+        if !asked { side.tasks.push(("apps", path.clone())) }
+    }
+    if !m.pick.key.is_empty() && !m.apps.contains(m.pick.key) { let asked: bool = false; for t in side.tasks { if t.0 == "apps" && t.1 == m.pick.key { asked = true } }; if !asked { side.tasks.push(("apps", m.pick.key.clone())) } }
+    if !m.apps.contains(m.path) { let asked: bool = false; for t in side.tasks { if t.0 == "apps" && t.1 == m.path { asked = true } }; if !asked { side.tasks.push(("apps", m.path.clone())) } }
+}
+
+/// Another project came to the front: its files and git state are looked at now, and what was known shows meanwhile.
+priv fn project_changed(mut m: Model, mut side: Side) needs { std.sys.Fs } {
+    side.stale = true
+    side.looked_ns = 0
+    m.asking = 0
+    unfold(mut m, m.path.clone())
+    look_for_apps(mut m, mut side)
+    m.plans.insert(m.path.clone(), find_tests(m.path))
+    if !m.recent.contains(m.path) { m.recent.insert(m.path.clone(), load_recent(m.home, m.path)) }
+    refresh_files(mut m, mut side)
+}

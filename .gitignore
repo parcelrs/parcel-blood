@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/parcel
+/*.app/
+# The film itself, made by film/film.sh
+/film/*.mp4

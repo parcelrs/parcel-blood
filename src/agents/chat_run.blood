@@ -1,0 +1,231 @@
+/// Conversations at work: read as they grow, laid out, and written to.
+namespace parcel
+
+priv fn look_at_chat(mut m: Model, mut side: Side, mut ss: Vec<Session>, now: u64) needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let .Some(i) = m.chatting() else { return }
+    if now.saturating_sub(side.chat_ns) < 300_000_000 { return }
+    side.chat_ns = now
+    let codex: bool = m.tabs[i].agent == .Codex
+    if m.tabs[i].agent.quiet() {
+        // It takes words unless its screen asks something; what it wrote down is read beside, except Copilot's log.
+        let free: bool = !asks_on_screen(foot_of(m.tabs[i]))
+        if free != m.tabs[i].chat.fresh { m.tabs[i].chat.fresh = free; m.dirty = true }
+        if m.tabs[i].agent != .Copilot || m.tabs[i].session.is_empty() { return }
+        let file: str = "${m.home}/.copilot/session-state/${m.tabs[i].session}/events.jsonl"
+        if file != m.tabs[i].chat.file { m.tabs[i].chat.restart(file, CHAT_FIRST); m.dirty = true }
+        let (text, read) = read_from(file, m.tabs[i].chat.read, m.tabs[i].chat.most)
+        m.tabs[i].chat.read = read
+        if !text.is_empty() { m.tabs[i].chat.feed_copilot(text); m.dirty = true }
+        return
+    }
+    let mode: str = screen_mode(foot_of(m.tabs[i]), !codex)
+    if mode != m.tabs[i].chat.mode { m.tabs[i].chat.mode = mode; m.dirty = true }
+    let fresh: bool = codex && m.tabs[i].live == 0 && codex_free(screen_of(m.tabs[i]))
+    if fresh != m.tabs[i].chat.fresh { m.tabs[i].chat.fresh = fresh; m.dirty = true }
+    // The last page of several questions: it only sends what was chosen here.
+    if m.tabs[i].chat.sending {
+        if m.tabs[i].live != ASKING { m.tabs[i].chat.sending = false }
+        else if shows_choices(screen_of(m.tabs[i]), ["Submit answers"]) && session_of(ss, m.tabs[i].id) is .Some(k) {
+            let _ = try ss[k].local.send(std.bytes.of_str("1").view_of())
+            m.tabs[i].chat.sending = false
+            m.tabs[i].live = WORKING
+            m.tabs[i].last_out_ns = now
+        }
+    }
+    let file: str = m.tabs[i].chat.file.clone()
+    let session: str = m.tabs[i].session.clone()
+    if codex { file = m.tabs[i].live_file.clone() } else if session.is_empty() || !file.ends_with("/$session.jsonl") {
+        file = claude_file(m.home, session)
+        // A copy has no file of its own until something is said in it; until then it is what it was copied from.
+        if file.is_empty() { file = claude_file(m.home, m.tabs[i].origin) }
+    }
+    if file != m.tabs[i].chat.file { m.tabs[i].chat.restart(file, CHAT_FIRST); m.dirty = true }
+    if file.is_empty() { return }
+    let from: u64 = m.tabs[i].chat.read
+    let (text, read) = read_from(file, from, m.tabs[i].chat.most)
+    if from == 0 && read > m.tabs[i].chat.most { m.tabs[i].chat.cut = true }
+    m.tabs[i].chat.read = read
+    if text.is_empty() { return }
+    m.dirty = true
+    m.tabs[i].chat.feed(text, codex)
+    // Pictures and long results can fill the end of a file: further back until there is something to read.
+    if from == 0 && m.tabs[i].chat.cut && m.tabs[i].chat.turns.len() < std.num.min(m.tabs[i].chat.shown, CHAT_STEP * 4) && m.tabs[i].chat.most < CHAT_MOST {
+        let most: u64 = m.tabs[i].chat.most * 4
+        m.tabs[i].chat.restart(file, most)
+        // At the next look, so the window isn't held for long.
+        side.chat_ns = 0
+    }
+}
+
+/// Types what is due. Before Return the agent is listened to once more: if it began to ask, Return would answer.
+priv fn type_out(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    while !side.typing.is_empty() && side.typing[0].0 <= now {
+        let .Some((_, id, what)) = side.typing.try_remove(0) else { return }
+        let .Some(i) = m.index_of(id) else { continue }
+        side.heard_ns = 0
+        hear(mut m, mut side, now)
+        // One that says nothing about itself is looked at now; its conversation may never have been in front.
+        if m.tabs[i].agent.quiet() { m.tabs[i].chat.fresh = !m.tabs[i].asks_now() }
+        if !m.tabs[i].takes_words(now) {
+            // Not sent: it goes back to where it was written.
+            let back: str = if what == "\r" { "" } else { what }
+            m.tabs[i].chat.pending = []
+            if !back.is_empty() && m.tabs[i].chat.field.value.is_empty() { m.tabs[i].chat.field.set(to_field(back)) }
+            side.typing.retain { t => t.1 != id }
+            m.dirty = true
+            continue
+        }
+        if what == "\r" { if session_of(ss, id) is .Some(k) { let _ = try ss[k].local.send(std.bytes.of_str(what).view_of()) } }
+        else {
+            // Straight to the agent: the terminal would ask first about a text of several lines.
+            let words: str = std.text.replace(std.text.replace(what, "\x1b", ""), "\n", "\r")
+            if session_of(ss, id) is .Some(k) { let _ = try ss[k].local.send(std.bytes.of_str("\x1b[200~$words\x1b[201~").view_of()) }
+        }
+    }
+}
+
+/// The arrows in a message of several rows. False when there is no row further.
+priv fn climb(mut c: Chat, step: i64, keep: bool) -> bool {
+    let sel = c.field.selection
+    let to: u64 = c.writing.climb(sel.caret, step > 0) ?? (if !keep { return false } else if step > 0 { c.field.value.len() } else { 0 })
+    c.field.select(if keep { sel.anchor } else { to }, to)
+    true
+}
+
+/// Lays a message out again when it changed: whether it did, and where its caret is.
+priv fn lay_chat(mut c: Chat, sh: ui.Window, width: f32) -> (bool, u64) needs { ui.WindowHost } {
+    let changed: bool = false
+    let sel = c.field.selection
+    let marked: str = c.writing.marked.clone()
+    let value: str = c.field.value.clone()
+    let text: str = if marked.is_empty() { value } else {
+        let head: str = value[0u64..sel.start()].clone()
+        let tail: str = value[sel.end()..value.len()].clone()
+        "$head$marked$tail"
+    }
+    let caret: u64 = if marked.is_empty() { sel.caret } else { sel.start() + marked.len() }
+    let w = std.mem.replace(mut c.writing, Writing {})
+    if w.text != text || w.width != width {
+        let line = ui.TextField { value: text.clone() }
+        line.layout(sh.host_handle(), ui.FieldFont { size: WORDS_PT, face: ui.FACE_REGULAR }, 1.0e9)
+        let (bytes, xs): (Vec<u64>, Vec<f32>) = ([0], [0.0])
+        let at: u64 = 0
+        while at < text.len() { at = text.next_grapheme(at); bytes.push(at); xs.push(line.byte_x(at) ?? 0.0) }
+        w.rows = wrap(text, bytes, xs, width)
+        w.bytes = move bytes
+        w.xs = move xs
+        w.text = text
+        w.width = width
+        w.reveal(caret)
+        changed = true
+    }
+    if w.caret != caret { w.caret = caret; w.reveal(caret); changed = true }
+    c.writing = move w
+    (changed, caret)
+}
+
+priv fn lay_words(mut m: Model, sh: ui.Window, i: u64, now: u64) needs { ui.WindowHost } {
+    let width: f32 = m.words_place(i).w
+    let (changed, caret) = lay_chat(mut m.tabs[i].chat, sh, width)
+    if changed { m.dirty = true }
+    if m.caret_tab != m.tabs[i].id || m.caret_at != caret { m.caret_tab = m.tabs[i].id; m.caret_at = caret; m.caret_ns = now }
+    // It blinks while something may be typed, and then rests.
+    let past: u64 = now.saturating_sub(m.caret_ns)
+    let show: bool = past > 8_000_000_000 || (past / 530_000_000) % 2 == 0
+    if show != m.caret_on { m.caret_on = show; m.dirty = true }
+}
+
+/// Keys with ⌘ and ⌃ that mean a row here, and the clipboard, whose lines the field alone would lose.
+priv fn words_key(mut c: Chat, home: str, trial: str, sh: ui.Window, key: i32, mods: vt.KeyMods) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+    if mods.alt || mods.super_key == mods.ctrl { return false }
+    let code: i32 = if key >= 65 && key <= 90 { key + 32 } else { key }
+    let sel = c.field.selection
+    let row: Words = c.writing.rows[c.writing.row_of(sel.caret)]
+    let last: bool = row.to >= c.field.value.len() || c.field.value.byte(row.to) == 0xeeu8
+    let end: u64 = if last { row.to } else { c.field.value.prev_grapheme(row.to) }
+    let to: Option<u64> = if mods.ctrl { match code { 97 => .Some(row.from), 101 => .Some(end), _ => .None } } else {
+        match code {
+            ui.engine.HOST_KEY_LEFT => .Some(row.from)
+            ui.engine.HOST_KEY_RIGHT => .Some(end)
+            ui.engine.HOST_KEY_UP => .Some(0)
+            ui.engine.HOST_KEY_DOWN => .Some(c.field.value.len())
+            _ => .None
+        }
+    }
+    if to is .Some(at) { c.field.select(if mods.shift { sel.anchor } else { at }, at); return true }
+    if mods.ctrl { return false }
+    if code == ui.engine.HOST_KEY_BACKSPACE && sel.is_empty() && sel.caret > 0 {
+        let from: u64 = if row.from < sel.caret { row.from } else { c.field.value.prev_grapheme(sel.caret) }
+        c.field.select(from, sel.caret)
+        let _ = c.field.cut()
+        return true
+    }
+    if (code == 99 || code == 120) && !sel.is_empty() {
+        put_clip(sh, trial, from_field(c.field.selected()))
+        if code == 120 { let _ = c.field.cut() }
+        return true
+    }
+    if code == 118 {
+        let text: str = read_clip(home, sh, trial)
+        if !text.is_empty() { let _ = c.field.paste(to_field(text)) }
+        return true
+    }
+    false
+}
+
+/// Goes back to the prompts sent before, or forward again.
+priv fn recall(mut c: Chat, step: i64) {
+    if c.sent.is_empty() { return }
+    let here: bool = c.recalled < c.sent.len() && from_field(c.field.value) == c.sent[c.recalled]
+    if !here && !c.field.value.is_empty() { return }
+    if !here { if step > 0 { return }; c.recalled = c.sent.len() - 1 }
+    else if step < 0 { c.recalled = c.recalled.saturating_sub(1) }
+    else { c.recalled += 1 }
+    c.field.set(if c.recalled < c.sent.len() { to_field(c.sent[c.recalled]) } else { "" })
+}
+
+/// Gives an agent of the project the step `action`, as its routing says: a free one gets the words in its message line or
+/// is sent them, else a new one starts with them.
+priv fn ask_agent(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, action: str, what: str, text: str, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Fs }
+{
+    let r: Route = m.route(action)
+    let mode: str = r.mode(m.with_cmd)
+    m.with_cmd = false
+    let free: Option<u64> = .None
+    if mode != "new" { for i in 0..m.tabs.len() {
+        if m.tabs[i].path != m.path || !m.tabs[i].agent.smart() || !m.tabs[i].takes_words(now) || m.tabs[i].busy(now) { continue }
+        if free is .None || m.active() == .Some(i) { free = .Some(i) }
+    } }
+    if free is .Some(i) {
+        let id: u64 = m.tabs[i].id
+        m.queue.push(.Select(id))
+        if mode == "send" {
+            send_words(mut side, id, text, now)
+            m.tabs[i].typed_ns = now
+            say(mut m, "Asked the agent in this tab to $what", false, now)
+        } else {
+            if m.tabs[i].chat.on { m.tabs[i].chat.field.set(to_field(text)) } else { side.typing.push((now, id, text.clone())) }
+            say(mut m, "The prompt to $what is ready in this tab: press Return to send it", false, now)
+        }
+    } else {
+        let here: Vec<Agent> = m.kinds()
+        let agent: Agent = kind_named(if r.agent.is_empty() { m.prefs.text("commit_agent") } else { r.agent })
+        if !here.contains(agent) { agent = here[0] }
+        let id: u64 = next
+        next += 1
+        m.front.insert(m.path.clone(), id)
+        m.tabs.push(Tab { id, path: m.path.clone(), title: agent.label(), agent, first: text.clone(), model: if agent_name(agent) == r.agent { r.model.clone() } else { "" }, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+        m.grid = false
+        m.goals = false; m.disk.open = false
+        wake_tab(mut m, mut ss, sh, fonts, m.tabs.len() - 1, now)
+    }
+}
+
+/// What an agent is asked when it is to commit, word for word what the other Parcel asks.
+priv fn commit_prompt(push: bool, conventional: bool, no_credits: bool) -> str {
+    let style: str = if conventional { "Use Conventional Commits (`type(scope): summary` or `type: summary`; types: feat, fix, chore, docs, refactor, test, perf, build, ci, style)." } else { "Write the messages in the style and language of this repository's recent commits." }
+    let credits: str = if no_credits { " Add no co-author or tool attribution lines." } else { "" }
+    let third: str = if push { "3. Push: if `git rev-parse --abbrev-ref --symbolic-full-name @{upstream}` fails, run `git push --set-upstream origin HEAD`; otherwise run `git push`." } else { "3. Stop after committing; don't push or contact the remote." }
+    "Commit the current work.\n1. Inspect the diff (`git status --short`, `git diff --stat`, `git diff --cached --stat`, then the relevant hunks) before choosing commit boundaries and messages. Don't review or change the code.\n2. Commit all uncommitted changes in meaningful commits: split unrelated changes and keep each commit focused, with concise imperative messages grounded in the diff. $style$credits\n$third\nThen briefly list the commits you made${if push { " and confirm the push" } else { "" }}."
+}

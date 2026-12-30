@@ -1,0 +1,189 @@
+/// The right panel's Tests page, after the Rust Parcel's: one quiet row with how the last run went, what failed under
+/// it, and what passed on request.
+namespace parcel
+
+/// There is something to run here, or to read.
+pub fn Model.has_tests(m: Model) -> bool { (match m.plans.get_view(m.path) { .Some(p) => !p.line.is_empty(), .None => false }) || m.tests.contains(m.path) }
+
+/// The page the right panel shows: Files where Tests was chosen and this project has none.
+pub fn Model.right_page(m: Model) -> u64 { if m.page == 3 && !m.has_tests() { 0 } else { m.page } }
+
+/// The panel's tabs. In a narrow panel the counts go first, so every name stays whole.
+priv fn right_tabs(m: Model, git: Git, mut v: ui.View<Msg>) -> Vec<str> {
+    let history: str = "History"
+    if git.behind > 0 { history = "$history ↓${git.behind}" }
+    if git.ahead > 0 { history = "$history ↑${git.ahead}" }
+    if m.failing(git) { history = "$history ✕" }
+    let out: Vec<str> = ["Files", "Changes ${git.changes.len()}", history]
+    if m.has_tests() { out.push(tests_label(m.tests.lookup(m.path))) }
+    for plain in [("Changes", 1u64), ("History", 2u64)] {
+        let sum: f32 = 12.0
+        for l in out { sum += v.measure_text(l, ui.Font.sized(11.0, ui.FACE_REGULAR)) + 20.0 }
+        if sum > m.right_w { out[plain.1] = plain.0.clone() }
+    }
+    out
+}
+
+priv fn draw_tests(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let plan: TestPlan = m.plans.lookup(m.path) ?? TestPlan {}
+    let run = m.tests.get_view(m.path)
+    if !plan.line.is_empty() { draw_tests_head(m, p, plan, mut v) }
+    let .Some(t) = run else { return }
+    if t.running && t.report.cases.is_empty() && !t.output.is_empty() {
+        // The first run builds for a while: what it is doing.
+        v.row("doing", ui.Box { h: fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text_box("t", t.output[t.output.len() - 1].trim(), .Fill, .Hug, ink(mut v, p.faint, 10.5, ui.FACE_REGULAR)) }
+    }
+    if !t.report.problem.is_empty() {
+        v.col("problem", ui.Box { gap: 8.0, pad: ui.Insets.all(9.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(p.card), border_w: 1.0, border: .Some(ui.Color.with_alpha(p.danger, 0.35)) }) }) { mut v =>
+            draw_printed(m, p, t.report.problem, 14, p.text, mut v)
+            v.row("b", ui.Box {}) { mut v => text_button(mut v, p, "fix", "Fix with agent", false, true, .FixTest("")) }
+        }
+    }
+    let shown: u64 = 0
+    let failed: u64 = 0
+    for i in 0..t.report.cases.len() {
+        if t.report.cases[i].ended != .Failed { continue }
+        failed += 1
+        if shown < 200 { shown += 1; draw_case(m, p, i, t.report.cases[i], mut v) }
+    }
+    if failed > shown { note(mut v, p, "more", "${failed - shown} more") }
+    if t.running { return }
+    let rest: u64 = t.report.cases.len() - failed
+    if rest > 0 {
+        let (passed, _, ignored) = t.report.counts()
+        let open: bool = unfold_row(m, p, "passed", if ignored > 0 { "$passed passed · $ignored ignored" } else { "$passed passed" }, mut v)
+        if open {
+            let left: u64 = 300
+            // The ignored ones first: they are the ones worth a look.
+            for ignored_ones in [true, false] {
+                for i in 0..t.report.cases.len() {
+                    let c = t.report.cases[i]
+                    if left == 0 || c.ended == .Failed || (c.ended == .Ignored) != ignored_ones { continue }
+                    left -= 1
+                    draw_case(m, p, i, c, mut v)
+                }
+            }
+            if rest > 300 { note(mut v, p, "more-p", "${rest - 300} more") }
+        }
+    }
+    // A tool that names no tests: what it said is the result.
+    if t.report.cases.is_empty() && t.report.problem.is_empty() && !t.output.is_empty() {
+        if unfold_row(m, p, "output", "Output", mut v) {
+            v.col("said", ui.Box { pad: ui.Insets.all(8.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+                draw_printed(m, p, std.text.join(last_lines(t.output, 80), "\n"), 80, p.muted, mut v)
+            }
+        }
+    }
+}
+
+/// How it went or what would run, and what to do next.
+priv fn draw_tests_head(m: Model, p: Palette, plan: TestPlan, mut v: ui.View<Msg>) {
+    let running: bool = m.testing == m.path
+    let elsewhere: bool = !m.testing.is_empty() && !running
+    let (icon, tone, said, color, narrow) = match m.tests.get_view(m.path) {
+        .None => ("", "", plan.line.clone(), p.faint, false)
+        .Some(t) => {
+            let failed: u64 = t.report.counts().1
+            let narrow: bool = !t.running && plan.narrows() && failed > 0 && t.report.problem.is_empty()
+            if t.running {
+                let of: str = if t.base is .None && t.report.expected > 0 { " of ${t.report.expected}" } else { "" }
+                let done: u64 = if t.base is .None { t.report.cases.len() } else { t.reader.report.cases.len() }
+                ("", "", "Running · $done$of", p.muted, narrow)
+            }
+            else if !t.report.problem.is_empty() { ("circle-x", "r", "Didn't run", p.danger, narrow) }
+            else if t.stopped { ("circle-minus", "f", "Stopped · ${counts_text(t.report)}", p.muted, narrow) }
+            else { (if failed > 0 { "circle-x" } else { "circle-check" }, if failed > 0 { "r" } else { "g" }, "${counts_text(t.report)} · ${lasted(t.secs)}", if failed > 0 { p.danger } else { p.muted }, narrow) }
+        }
+    }
+    v.row("head", ui.Box { h: fixed(30.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 2.0 } }) { mut v =>
+        if running { v.row("spin", ui.Box { w: fixed(14.0), h: fixed(14.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "s", 12.0, p.warning) } }
+        else if !icon.is_empty() { lucide(m, mut v, "i", icon, 14.0, 12.0, tone) }
+        v.text_box("t", said, .Fill, .Hug, ink(mut v, color, 11.5, ui.FACE_REGULAR))
+        if narrow && !elsewhere {
+            v.row("failed", ui.Box { w: .Hug, h: fixed(22.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+                v.on_click(.RunTests(true))
+                v.describe_label("Run failed")
+                v.text("t", "Run failed", ink(mut v, p.text, 11.5, ui.FACE_REGULAR))
+            }
+            hint(mut v, "Run only the tests that failed", 0)
+        }
+        if running { icon_button(m, mut v, p, "stop", "square", "Stop the run", 22.0, .StopTests) }
+        else if elsewhere {
+            // One at a time: tests are heavy.
+            v.row("busy", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: 0.35 }) }) { mut v => lucide(m, mut v, "i", "play", 18.0, 13.0, "i") }
+            hint(mut v, "Tests are running in ${name_of(m, m.testing)}; one run at a time", 0)
+        }
+        else { icon_button(m, mut v, p, "run", "play", "Run the tests · at a low priority", 22.0, .RunTests(false)) }
+    }
+}
+
+priv fn lasted(secs: u64) -> str { if secs < 60 { "${std.num.max(secs, 1)} s" } else { "${secs / 60} min ${secs % 60} s" } }
+
+/// A line that shows more under it. True while it does.
+priv fn unfold_row(m: Model, p: Palette, key: str, text: str, mut v: ui.View<Msg>) -> bool {
+    let id: str = "${m.path}\n:$key"
+    let open: bool = m.tests_open.contains(id)
+    v.row(key, ui.Box { h: fixed(24.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+        v.on_click(.OpenTest(id.clone()))
+        v.describe_label(text)
+        lucide(m, mut v, "c", if open { "chevron-down" } else { "chevron-right" }, 12.0, 11.0, "f")
+        v.text("t", text, ink(mut v, p.muted, 11.5, ui.FACE_REGULAR))
+    }
+    open
+}
+
+/// What a program printed, in the terminal's letters.
+priv fn draw_printed(m: Model, p: Palette, text: str, most: u64, color: ui.Color, mut v: ui.View<Msg>) {
+    let lines = text.split("\n")
+    let w: f32 = m.right_w - 32.0
+    for i in 0..std.num.min(lines.len(), most) {
+        if lines[i].trim().is_empty() { v.spacer("l$i", fixed(1.0), fixed(7.0)) } else { v.text_box("l$i", first_bytes(lines[i], 600), fixed(w), .Hug, prose(mut v, color, 10.5, ui.FACE_USER, 14.5)) }
+    }
+    if lines.len() > most { v.text("more", "… ${lines.len() - most} more lines", prose(mut v, p.faint, 10.5, ui.FACE_REGULAR, 15.0)) }
+}
+
+priv fn draw_case(m: Model, p: Palette, i: u64, c: TestCase, mut v: ui.View<Msg>) {
+    let failed: bool = c.ended == .Failed
+    let id: str = "${m.path}\n${c.name}"
+    let parts = c.name.split("::")
+    // The module is faint and gives way; a pytest name starts with its file, the same way.
+    let leaf: str = if parts.len() > 1 && !c.suite.starts_with("doc-tests") { parts[parts.len() - 1].clone() } else { c.name.clone() }
+    let module: str = c.name[0u64..(c.name.len() - leaf.len())].clone()
+    let hovered: bool = failed && v.hover_within(v.scope_id().index(i))
+    let st = v.style(ui.Style { radius: 6.0, clip_children: true, hover_bg: if failed { .Some(p.row_hover) } else { .None }, pressed_bg: if failed { .Some(p.row_active) } else { .None } })
+    v.stack_ix(i, ui.Box { h: fixed(26.0), style: st }) { mut v =>
+        if failed { v.on_click(.OpenTest(id.clone())) }
+        v.describe_label(c.name)
+        v.row("r", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            lucide(m, mut v, "i", match c.ended { .Failed => "circle-x", .Ignored => "circle-minus", .Passed => "circle-check" }, 14.0, 12.0, if failed { "r" } else { "f" })
+            let room: f32 = m.right_w - 48.0
+            let font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+            let b: f32 = std.num.min(v.measure_text(leaf, font) + 1.0, room)
+            let a: f32 = if module.is_empty() { 0.0 } else { std.num.min(v.measure_text(module, font) + 1.0, room - b) }
+            v.row("n", ui.Box { align: .Center }) { mut v =>
+                if a > 14.0 { v.text_box("m", module, fixed(a), .Hug, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR)) }
+                v.text_box("l", leaf, fixed(b), .Hug, ink(mut v, if failed { p.text } else { p.muted }, 11.5, ui.FACE_REGULAR))
+            }
+        }
+        if hovered {
+            v.row("over", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 4.0 } }) { mut v =>
+                v.row("x", ui.Box { w: .Hug, gap: 2.0, style: v.style(ui.Style { bg: .Some(p.row_hover), radius: 6.0 }) }) { mut v =>
+                    if !c.file.is_empty() { icon_button(m, mut v, p, "open", "file-text", "Open at the line it failed", 20.0, .TestAt { file: c.file.clone(), line: c.line }) }
+                    icon_button(m, mut v, p, "fix", "sparkles", "Fix with agent", 20.0, .FixTest(c.name.clone()))
+                    icon_button(m, mut v, p, "copy", "copy", "Copy the name", 20.0, .CopyPath(c.name.clone()))
+                }
+            }
+        }
+    }
+    if !hovered { hint(mut v, if c.suite.is_empty() { c.name.clone() } else { "${c.name} · ${c.suite}" }, 0) }
+    if failed && m.tests_open.contains(id) {
+        v.col("o$i", ui.Box { gap: 3.0, pad: ui.Insets.all(8.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+            if !c.file.is_empty() { v.text_box("at", "${c.file}:${c.line}", .Fill, .Hug, prose(mut v, p.faint, 10.5, ui.FACE_REGULAR, 15.0)) }
+            if c.output.is_empty() { v.text("none", "It printed nothing.", prose(mut v, p.muted, 10.5, ui.FACE_REGULAR, 15.0)) }
+            else {
+                draw_printed(m, p, c.output, 40, p.text, mut v)
+                v.row("b", ui.Box { pad: ui.Insets { top: 5.0 } }) { mut v => text_button(mut v, p, "copy", "Copy output", false, true, .CopyPath(c.output.clone())) }
+            }
+        }
+    }
+}

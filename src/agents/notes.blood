@@ -1,0 +1,55 @@
+/// When to tell the person something while the window is behind others, after the Rust Parcel: the same tab says the
+/// same thing at most once a minute, and what comes together goes out as one.
+namespace parcel
+
+/// `kind`: 0 an agent, 1 a command that failed, 2 a transfer, 3 a plan's limit, 4 GitHub.
+pub struct Note { tab: u64, done: bool, title: str, body: str, kind: u64 = 0 }
+
+pub struct Notes {
+    queue: Vec<Note> = []
+    /// When the first of them came.
+    since_ns: u64 = 0
+    /// Tab, kind, when, and what it said.
+    last: Vec<(u64, bool, u64, str)> = []
+    /// Tabs with a notification that may still be on screen.
+    out: Vec<u64> = []
+}
+
+pub const NOTES_NS: u64 = 1_500_000_000
+
+pub fn Notes.add(mut n: Notes, note: Note, now: u64) -> bool {
+    for l in n.last { if l.0 == note.tab && l.1 == note.done && now.saturating_sub(l.2) < 60_000_000_000 && l.3 == note.body { return false } }
+    let (tab, done) = (note.tab, note.done)
+    n.last.retain { l => !(l.0 == tab && l.1 == done) }
+    n.last.push((tab, done, now, note.body.clone()))
+    n.queue.retain { q => !(q.tab == tab && q.done == done) }
+    if n.queue.is_empty() { n.since_ns = now }
+    n.queue.push(Note { tab, done, title: note.title.clone(), body: note.body.clone(), kind: note.kind })
+    true
+}
+
+/// What goes out now: one for all that wait, one for all that finished.
+pub fn Notes.due(mut n: Notes, now: u64) -> Vec<Note> {
+    let out: Vec<Note> = []
+    if n.queue.is_empty() || now.saturating_sub(n.since_ns) < NOTES_NS { return out }
+    let all: Vec<Note> = std.mem.take(mut n.queue)
+    for part in [(false, 0u64), (true, 0u64), (true, 1u64), (true, 2u64), (true, 3u64), (true, 4u64)] {
+        let (done, kind) = part
+        let count: u64 = 0
+        let first: Option<u64> = .None
+        let names: str = ""
+        let asks: str = ""
+        for i in 0..all.len() {
+            if all[i].done != done || all[i].kind != kind { continue }
+            count += 1
+            if first is .None { first = .Some(i) }
+            if !names.is_empty() { names.push(", ") ; asks.push("\n") }
+            names.push(all[i].title)
+            asks.push(all[i].body)
+        }
+        let .Some(i) = first else { continue }
+        if count == 1 { out.push(Note { tab: all[i].tab, done, title: all[i].title.clone(), body: all[i].body.clone(), kind }) }
+        else { out.push(Note { tab: all[i].tab, done, kind, title: match kind { 1 => "$count commands failed", 2 => "$count uploads finished", 3 => "$count plan limits are almost used up", 4 => "$count GitHub updates", _ => if done { "$count agents finished" } else { "$count agents need you" } }, body: if !done && asks.len() <= 260 { asks } else { names } }) }
+    }
+    out
+}

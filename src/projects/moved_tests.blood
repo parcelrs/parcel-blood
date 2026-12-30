@@ -1,0 +1,19 @@
+namespace parcel
+
+test "what is kept about a folder follows its new name" {
+    assert moved_text("/w/shop/src", "/w/shop", "/w/market") == "/w/market/src" && moved_text("dock:/w/shop", "/w/shop", "/w/market") == "dock:/w/market"
+    assert moved_text("/w/shopping", "/w/shop", "/w/market") == "/w/shopping"
+    let moves: Vec<OwnPref> = [OwnPref { key: "/w/shop", value: "/w/market" }]
+    assert moved_json("{\"a\":[\"/w/shop\",\"/w/shopping\",\"/w/shop/x\"],\"dir:/w/shop\":\"see /w/shop\"}", moves) == "{\"a\":[\"/w/market\",\"/w/shopping\",\"/w/market/x\"],\"dir:/w/market\":\"see /w/shop\"}"
+}
+
+test "a folder renamed twice, and back" {
+    let moves: Vec<OwnPref> = []
+    note_move(mut moves, "/w/a", "/w/b")
+    note_move(mut moves, "/w/b", "/w/c")
+    assert moves.len() == 2 && moves[0].value == "/w/c" && moves[1].key == "/w/b" && moves[1].value == "/w/c"
+    note_move(mut moves, "/w/c", "/w/a")
+    assert !moves.any({ x => x.key == "/w/a" }) && moves.any({ x => x.key == "/w/b" && x.value == "/w/a" })
+}
+
+test "the name of a conversations folder" { assert claude_folder("/Users/a/DEV/~x y.z") == "-Users-a-DEV--x-y-z" && claude_folder("/ü😀") == "----" }

@@ -1,0 +1,112 @@
+/// The work behind the other agents: which of them are here, which conversation each tab is in, and what was said in it.
+namespace parcel
+
+/// How often a tab's conversation is looked for: until one is found, and after that while the agent goes on.
+priv const FIND_NS: u64 = 4_000_000_000
+priv const KEEP_NS: u64 = 30_000_000_000
+/// A conversation that is shown is read again this soon after its agent did something, and now and then without.
+priv const READ_NS: u64 = 900_000_000
+
+/// Runs the script in the shell the person set up, which knows where the commands are.
+priv const IN_SHELL: str = r##"case $SHELL in */zsh|*/bash) s=$SHELL;; *) s=/bin/zsh; [ -x "$s" ] || s=/bin/sh;; esac; exec "$s" -l -i -c "$1""##
+
+/// Looks once after the start for the agents that can be started; what was found last time shows until then.
+priv fn look_at_kinds(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if side.kinds.run.is_empty() {
+        if side.kinds_ns == 0 { side.kinds_ns = now + (if m.here.is_empty() { 300_000_000 } else { 6_000_000_000 }) }
+        if now < side.kinds_ns { return }
+        side.kinds_ns = std.u64.MAX
+        let _ = side.kinds.start(sh, IN_SHELL, [KINDS_SCRIPT], m.home, "kinds", now)
+        return
+    }
+    if !drain(mut side.kinds.run, mut side.kinds.out, mut rx) { return }
+    end_session(mut side.kinds.run, 0, false)
+    let found = parse_kinds(std.text.from_utf8_lossy(side.kinds.out.view_of()))
+    if !found.is_empty() { m.here = move found; m.dirty = true }
+}
+
+/// The marks of the agents that are shown somewhere, in the colours of the window's look.
+priv fn fill_brands(mut m: Model, mut sh: ui.Window) needs { ui.WindowHost } {
+    let want: Vec<Agent> = []
+    for a in m.here { if a.quiet() { want.push(a) } }
+    for t in m.tabs { if t.agent.quiet() && !want.contains(t.agent) { want.push(t.agent) } }
+    for u in m.updates { let a: Agent = kind_named(u.key); if a.quiet() && !want.contains(a) { want.push(a) } }
+    for a in want {
+        let name: str = agent_name(a)
+        let key: str = "brand:$name:${if m.dark { "d" } else { "l" }}"
+        if m.images.contains(key) { continue }
+        if m.images.remove("brand:$name:${if m.dark { "l" } else { "d" }}") is .Some(id) { sh.release_image(id) }
+        for b in BRANDS { if b.0 == name { upload_svg(mut m, mut sh, key, std.text.replace(b.1, "currentColor", if m.dark { "#ededed" } else { "#242429" })) } }
+    }
+}
+
+priv fn folder_of(t: Tab) -> str { if t.cwd.is_empty() { project_path(t.path) } else { t.cwd.clone() } }
+
+/// Where the conversation of the tab in front is kept as a book of its own, not a file that grows.
+priv fn reads_book(t: Tab) -> bool { (t.agent == .Agy || t.agent == .OpenCode) && !t.session.is_empty() }
+
+priv fn look_at_books(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock } {
+    if !side.book.run.is_empty() {
+        if !drain(mut side.book.run, mut side.book.out, mut rx) { return }
+        end_session(mut side.book.run, 0, false)
+        let text: str = std.text.replace(std.text.replace(std.text.from_utf8_lossy(side.book.out.view_of()), "\r", ""), "\x1e", "")
+        let what: Vec<str> = side.book.what.split("|")
+        let .Some(i) = m.index_of(std.num.parse_u64(what[1]) ?? 0) else { return }
+        if what[0] == "find" {
+            let taken: Vec<str> = []
+            let alone: bool = true
+            for k in 0..m.tabs.len() {
+                if k == i { continue }
+                if !m.tabs[k].session.is_empty() { taken.push(m.tabs[k].session.clone()) }
+                if m.tabs[k].agent == m.tabs[i].agent && !m.tabs[k].asleep && folder_of(m.tabs[k]) == folder_of(m.tabs[i]) { alone = false }
+            }
+            let id: str = pick_found(parse_found(m.tabs[i].agent, folder_of(m.tabs[i]), text), m.tabs[i].session, taken, alone)
+            if id != m.tabs[i].session { m.tabs[i].session = id; m.dirty = true }
+            return
+        }
+        m.tabs[i].want_book = false
+        // It may have gone on to another conversation meanwhile.
+        if m.tabs[i].chat.file != "book:${what[2]}" { return }
+        let rows: Vec<str> = text.split("\n")
+        let stamp: str = rows[0].trim()
+        if stamp == m.tabs[i].chat.stamp { return }
+        let _ = rows.try_remove(0)
+        m.tabs[i].chat.stamp = stamp
+        let agent: Agent = m.tabs[i].agent
+        m.tabs[i].chat.steps(agent, rows)
+        m.dirty = true
+        return
+    }
+    let wall: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+    for t in mut m.tabs { if t.agent.quiet() && !t.asleep && t.born == 0 { t.born = wall - 3 } }
+    if now < side.book_ns { return }
+    side.book_ns = now + 400_000_000
+    let shown: Option<u64> = m.chatting()
+    for i in 0..m.tabs.len() { if m.tabs[i].want_book { shown = .Some(i) } }
+    if shown is .Some(i) {
+        if !reads_book(m.tabs[i]) { m.tabs[i].want_book = false }
+        if reads_book(m.tabs[i]) {
+            let key: str = "book:${m.tabs[i].session}"
+            if m.tabs[i].chat.file != key { m.tabs[i].chat.restart(key, CHAT_FIRST); m.tabs[i].chat.stamp = ""; side.read_ns = 0; m.dirty = true }
+            let since: u64 = now.saturating_sub(side.read_ns)
+            if since >= READ_NS && (m.tabs[i].want_book || m.tabs[i].last_out_ns >= side.read_ns || since > 5_000_000_000) {
+                side.read_ns = now
+                let _ = side.book.start(sh, BOOKS_SCRIPT, ["read", agent_name(m.tabs[i].agent), m.tabs[i].session.clone(), m.tabs[i].chat.stamp.clone()], m.home, "read|${m.tabs[i].id}|${m.tabs[i].session}", now)
+                return
+            }
+        }
+    }
+    for i in 0..m.tabs.len() {
+        if !m.tabs[i].seeks(now) { continue }
+        m.tabs[i].book_ns = now
+        let _ = side.book.start(sh, BOOKS_SCRIPT, ["find", agent_name(m.tabs[i].agent), folder_of(m.tabs[i]), "${m.tabs[i].born}"], m.home, "find|${m.tabs[i].id}", now)
+        return
+    }
+}
+
+/// Its conversation is to be looked for: the agent did something since the last look, and that was a while ago.
+pub fn Tab.seeks(t: Tab, now: u64) -> bool { t.may_seek() && now >= t.book_ns + (if t.session.is_empty() { FIND_NS } else { KEEP_NS }) }
+priv fn Tab.may_seek(t: Tab) -> bool { t.agent.quiet() && t.agent != .Grok && t.agent != .Kiro && !t.asleep && !t.exited && t.last_out_ns > t.book_ns }
+
+/// When the next look is due, for the window's sleep.
+pub fn Tab.seek_at(t: Tab) -> u64 { if t.may_seek() { t.book_ns + (if t.session.is_empty() { FIND_NS } else { KEEP_NS }) } else { std.u64.MAX } }

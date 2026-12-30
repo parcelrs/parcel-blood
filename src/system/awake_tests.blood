@@ -1,0 +1,22 @@
+/// Tests of when the Mac is kept awake and of the rule that allows it.
+namespace parcel
+
+test "the Mac stays awake for work and a little after" {
+    assert !stay_awake(false, true, .Some(0))
+    assert !stay_awake(true, true, .None)
+    assert stay_awake(true, false, .Some(0)) && stay_awake(true, false, .Some(89_000_000_000)) && !stay_awake(true, false, .Some(90_000_000_000))
+    assert stay_awake(true, true, .Some(1_700_000_000_000)) && !stay_awake(true, true, .Some(1_800_000_000_000))
+}
+
+test "the rule allows only the two commands" {
+    let s: str = rule_script("ada")
+    assert s.contains("ada ALL = (root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0'")
+    assert s.contains("visudo -cf \"$$t\"") && s.contains("-m 440 -o root -g wheel \"$$t\" /etc/sudoers.d/parcel-keep-awake") && s.starts_with("t=$$(")
+    assert plain_user("ada.l-1_x") && !plain_user("") && !plain_user("a b") && !plain_user("a;b") && !plain_user("ş")
+    assert for_dialog("echo \"a\\n\"") == "do shell script \"echo \\\"a\\\\n\\\"\" with administrator privileges"
+}
+
+test "the last word of the script counts" {
+    assert awake_said("") == "" && awake_said("junk") == ""
+    assert awake_said("\x1dheld\x1e") == "held" && awake_said("hi\x1dheld\x1e\x1dlow\x1e\r\n") == "low"
+}

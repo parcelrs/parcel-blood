@@ -1,0 +1,93 @@
+/// Names given here to projects, worktrees, tabs and groups, and the small panel that asks for one line.
+namespace parcel
+
+/// What the panel asks for; the text beside it says of which project, folder, tab or server.
+pub enum Ask { Project(str), Label(str), Branch(str), TreeFrom(str), Tab(u64), Group(str), Ungroup(str) }
+
+/// The names given here go over what the folders and the other Parcel say.
+pub fn Model.name_all(mut m: Model) {
+    for w in mut m.workspaces {
+        let some: bool = false
+        for pr in mut w.projects {
+            if m.names.lookup(pr.path) is .Some(n) { pr.name = if n.is_empty() { base_name(pr.path) } else { n }; some = true }
+            for t in mut pr.trees { if m.labels.lookup(t.path) is .Some(n) { t.title = n } }
+        }
+        if some { w.arrange() }
+    }
+}
+
+/// Why `text` can't be the answer; empty when it can.
+pub fn bad_answer(kind: str, text: str) -> str {
+    if text.contains("\0") || text.contains("\n") { return "That can't be a name" }
+    match kind {
+        "branch" | "from" => if text.is_empty() { "Type a branch" } else if text.contains(" ") || text.contains("\\") { "A branch has no spaces" } else { "" }
+        "label" => if text.is_empty() { "Type a name" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn ask_line(mut m: Model, kind: str, of: str, title: str, text: str, yes: str, now_is: str) {
+    m.menu = .None
+    let s = new_sheet(m, 12, title)
+    s.id = kind.clone()
+    s.project = of.clone()
+    s.text = text.clone()
+    s.yes = yes.clone()
+    s.fields[0].set(now_is)
+    s.fields[0].select_all()
+    m.sheet = .Some(move s)
+    m.sheet_given = false
+    m.dirty = true
+}
+
+priv fn ask_name(mut m: Model, side: Side, what: Ask, now: u64) needs { std.sys.Fs } {
+    match what {
+        .Project(path) => ask_line(mut m, "project", path, "Rename project", "How this project is named in Parcel. Its folder keeps its name; leave it empty to use the folder's.", "Rename", name_of(m, path))
+        .Label(path) => { let was: str = ""; for w in m.workspaces { for pr in w.projects { for t in pr.trees { if t.path == path { was = t.title.clone() } } } }; ask_line(mut m, "label", path, "Rename feature label", "How this worktree is named in the sidebar. Its branch and folder stay as they are.", "Rename", was) }
+        .Branch(path) => {
+            let was: str = ""
+            for w in m.workspaces { for pr in w.projects { for t in pr.trees { if t.path == path { was = t.branch.clone() } } } }
+            if was.is_empty() { say(mut m, "This worktree has no branch checked out", true, now); return }
+            ask_line(mut m, "branch", path, "Rename branch", "$was gets a new name; pushed copies on the remote keep the old one.", "Rename", was)
+        }
+        .TreeFrom(path) => ask_line(mut m, "from", path, "New worktree from", "An existing branch (here or on origin), or a pull request as #123.", "Create", "")
+        .Tab(id) => if m.index_of(id) is .Some(i) { let was: str = m.tabs[i].title.clone(); ask_line(mut m, "tab", "$id", "Rename tab", "The name shown on the tab. Leave it empty to show the agent's own title again.", "Rename", was) }
+        .Group(id) => {
+            let (was, all): (str, Vec<str>) = ("", [])
+            for s in m.globals() { if s.id == id { was = s.group.clone() }; if !s.group.is_empty() && !all.contains(s.group) { all.push(s.group.clone()) } }
+            all.sort_by { a, b => std.text.cmp(a, b) }
+            ask_line(mut m, "group", id, if was.is_empty() { "Move to group" } else { "Rename group" }, if all.is_empty() { "Type a group name. Connections with the same group are listed together." } else { "Existing groups: ${joined_list(all)}" }, "Move", was)
+        }
+        .Ungroup(id) => to_group(mut m, side, id, "", now)
+    }
+}
+
+priv fn to_group(mut m: Model, side: Side, id: str, group: str, now: u64) needs { std.sys.Fs } {
+    for o in mut m.own_servers { if "own:${o.id}" == id { o.group = group.clone() } }
+    let bad: str = keep_servers(m, side)
+    if !bad.is_empty() { say(mut m, bad, true, now) }
+    m.dirty = true
+}
+
+/// The panel was answered. What it can't be is said in it.
+priv fn name_given(mut m: Model, mut side: Side, sh: ui.Window, s: Sheet, now: u64) -> str
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Fs }
+{
+    let text: str = s.fields[0].value.trim()
+    let bad: str = bad_answer(s.id, text)
+    if !bad.is_empty() { return bad }
+    match s.id {
+        "project" => { m.names.insert(s.project.clone(), text); reload(mut m) }
+        "label" => { m.labels.insert(s.project.clone(), text); reload(mut m) }
+        "branch" => {
+            if !side.op.is_empty() { return "Git is still busy with something else" }
+            run_op(mut m, mut side, sh, "Renaming…", "rename-branch", s.project, [text])
+            if !side.op.is_empty() { m.renaming = true }
+        }
+        "from" => make_tree(mut m, mut side, sh, s.project, text, now)
+        "tab" => if m.index_of(std.num.parse_u64(s.project) ?? 0) is .Some(i) { m.tabs[i].named = !text.is_empty(); if !text.is_empty() { m.tabs[i].title = text } else { m.tabs[i].title = m.tabs[i].said_title.clone(); if m.tabs[i].title.is_empty() { m.tabs[i].title = m.tabs[i].agent.label() } } }
+        "group" => to_group(mut m, side, s.project, text, now)
+        _ => {}
+    }
+    ""
+}

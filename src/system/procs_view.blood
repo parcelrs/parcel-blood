@@ -1,0 +1,419 @@
+/// The panel of what runs for development, after the Rust Parcel's popover in the menu bar (`ui/servers.rs`): its head,
+/// what it all uses, the tabs, and a card for each server, watcher and check.
+namespace parcel
+
+pub enum DevDo {
+    Show, Shut, Tab(u64), Again, Prefs
+    /// A server's card or a check's was opened or closed; a process with some under it was folded.
+    Open(u64), OpenJob(u64), Fold { port: u64, pid: u64 }
+    /// Choosing several servers to stop.
+    Pick(bool), StopPicked
+    Stop(u64), StopJob(u64), Restart(u64), Browse(u64), Copy(u64), Go(u64)
+}
+
+pub struct DevPage {
+    open: bool = false, tab: u64 = 0, loaded: bool = false
+    now: Devs = Devs {}
+    /// Memory in MB and CPU of each server, a look apart.
+    past: Map<u64, Vec<(f32, f32)>> = Map.new()
+    shown: Vec<u64> = [], jobs: Vec<u64> = [], folded: Vec<(u64, u64)> = []
+    picking: bool = false, picked: Vec<u64> = []
+    /// Asked to stop and not gone yet: servers by port, the others by process.
+    going: Vec<u64> = [], jobs_going: Vec<u64> = []
+    /// Checks the last look saw, and those that ended.
+    checks: Vec<(u64, str, str, u64)> = []
+    ends: Vec<DevEnd> = []
+    /// The phone looks at a project until then.
+    asked_ns: u64 = 0
+}
+
+/// Ten minutes of looks two seconds apart.
+priv const DEV_PAST: u64 = 300
+priv const DEV_W: f32 = 420.0
+
+/// A new look: what is gone is forgotten, checks that went have ended.
+pub fn DevPage.take(mut d: DevPage, move devs: Devs, now: u64) {
+    let past: Map<u64, Vec<(f32, f32)>> = Map.new()
+    for s in devs.servers {
+        let l: Vec<(f32, f32)> = d.past.remove(s.port) ?? []
+        l.push((s.rss.to_f32() / 1048576.0, s.cpu))
+        if l.len() > DEV_PAST { let _ = l.try_remove(0) }
+        past.insert(s.port, move l)
+    }
+    d.past = move past
+    let list = devs.servers
+    let jobs = devs.jobs
+    d.shown.retain { k => list.any({ s => s.port == k }) }
+    d.picked.retain { k => list.any({ s => s.port == k }) }
+    d.going.retain { k => list.any({ s => s.port == k }) }
+    d.jobs.retain { k => jobs.any({ j => j.pid == k }) }
+    d.jobs_going.retain { k => jobs.any({ j => j.pid == k }) }
+    d.folded.retain { k => list.any({ s => s.port == k.0 && s.procs.any({ x => x.pid == k.1 }) }) }
+    let was: Vec<(u64, str, str, u64)> = std.mem.take(mut d.checks)
+    for j in jobs { if j.kind == .Check { d.checks.push((j.pid, j.command.clone(), j.project.clone(), j.up)) } }
+    for c in was { if !d.checks.any({ x => x.0 == c.0 }) { d.ended(DevEnd { command: c.1.clone(), project: c.2.clone(), secs: c.3, at_ns: now }) } }
+    d.now = move devs
+    d.loaded = true
+}
+
+pub fn DevPage.ended(mut d: DevPage, move e: DevEnd) {
+    let at: u64 = e.at_ns
+    d.ends.retain { x => at.saturating_sub(x.at_ns) < DEV_KEEP_NS }
+    d.ends.push(move e)
+    if d.ends.len() > 30 { let _ = d.ends.try_remove(0) }
+}
+
+/// The tab whose terminal something was started from.
+pub fn Model.dev_tab(m: Model, above: Vec<u64>) -> Option<u64> {
+    for i in 0..m.tabs.len() { if m.tabs[i].pid > 0 && above.contains(m.tabs[i].pid) { return .Some(i) } }
+    .None
+}
+
+priv fn dev_dot(mut v: ui.View<Msg>, key: str, pt: f32, color: ui.Color) { v.rect(key, ui.Box { w: fixed(pt), h: fixed(pt), style: v.style(ui.Style { corners: .Capsule, bg: .Some(color) }) }) }
+
+priv fn dev_pill(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, ground: ui.Color, face: u8) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(19.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ground) }) }) { mut v => v.text("t", text, ink(mut v, color, 11.0, face)) }
+}
+
+/// How something moved, as a thin line.
+priv fn dev_trace(mut v: ui.View<Msg>, key: str, wide: f32, values: Vec<f32>, color: ui.Color) {
+    let list: Vec<f32> = values.clone()
+    let most: f32 = 1.0
+    for x in list { most = std.num.max(most, x) }
+    most *= 1.15
+    v.canvas_static(key, ui.Size { w: wide, h: 20.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.25, ink: color }
+        let (x0, y1): (f32, f32) = (c.bounds.x, c.bounds.y + 20.0)
+        if list.len() < 2 { c.line(ui.canvas.Pt.new(x0, y1 - 2.0), ui.canvas.Pt.new(x0 + wide, y1 - 2.0), st); return }
+        let step: f32 = wide / (list.len() - 1).to_f32()
+        for i in 1..list.len() {
+            let a: f32 = y1 - 20.0 * std.num.clamp(list[i - 1] / most, 0.05, 0.95)
+            let b: f32 = y1 - 20.0 * std.num.clamp(list[i] / most, 0.05, 0.95)
+            c.line(ui.canvas.Pt.new(x0 + step * (i - 1).to_f32(), a), ui.canvas.Pt.new(x0 + step * i.to_f32(), b), st)
+        }
+    }
+}
+
+pub fn draw_devs(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let d = m.devs
+    let top: f32 = TITLE_H / 2.0 + 17.0
+    let most: f32 = std.num.max(std.num.min(m.win_h - top - 12.0, 666.0), 160.0)
+    let box_style = v.style(ui.Style { overlay: true, radius: 12.0, bg: .Some(p.window), border_w: 1.0, border: .Some(p.border), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if p.dark { 0.35 } else { 0.12 }, clip_children: true, fade_enter: true, enter_dy: -5.0 })
+    v.stack("devs", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.on_click(.Dev(.Shut))
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(m.win_w - 10.0 - DEV_W, 8.0), top } }) { mut v =>
+            v.col("box", ui.Box { w: fixed(DEV_W), max_h: most, style: box_style }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { h: fixed(42.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    let c = d.now.counts()
+                    lucide(m, mut v, "i", "server", 14.0, 14.0, "i")
+                    v.text("t", "Dev processes", ink(mut v, p.text, 13.0, ui.FACE_BOLD))
+                    dev_pill(mut v, "n", "${c.0 + c.1 + c.2}", p.muted, p.strong, ui.FACE_REGULAR)
+                    v.space()
+                    icon_button(m, mut v, p, "again", "refresh-cw", "Refresh now", 24.0, .Dev(.Again))
+                    icon_button(m, mut v, p, "prefs", "settings", "Settings", 24.0, .Dev(.Prefs))
+                }
+                draw_dev_sums(m, p, mut v)
+                let (s, w, c) = d.now.counts()
+                let labels: Vec<str> = [if s > 0 { "Servers $s" } else { "Servers" }, if w > 0 { "Watchers $w" } else { "Watchers" }, if c > 0 { "Checks $c" } else { "Checks" }, "Heavy"]
+                v.row("tabs", ui.Box { pad: ui.Insets { left: 10.0, right: 10.0, bottom: 8.0 } }) { mut v => tracked_wide(mut v, p, "tab", 12.0, DEV_W - 22.0, labels, d.tab, { i => .Dev(.Tab(i)) }) }
+                v.scroll("in${d.tab}", ui.Box { w: fixed(DEV_W - 2.0), max_h: std.num.max(most - 215.0, 100.0) }) { mut v =>
+                    v.col("list", ui.Box { gap: 5.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+                        match d.tab {
+                            0 => {
+                                if d.now.servers.is_empty() { dev_none(m, p, mut v, "No servers running", "Start a dev server in any terminal.") }
+                                for x in d.now.servers { draw_dev_server(m, p, x, mut v) }
+                            }
+                            1 => draw_dev_jobs(m, p, .Watcher, mut v)
+                            2 => draw_dev_jobs(m, p, .Check, mut v)
+                            _ => draw_dev_heavy(m, p, mut v)
+                        }
+                    }
+                }
+                v.row("foot", ui.Box { h: fixed(42.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    if d.picking {
+                        text_button(mut v, p, "done", "Done", false, true, .Dev(.Pick(false)))
+                        v.space()
+                        let n: u64 = d.picked.len()
+                        dev_stop(mut v, p, "Stop $n · ${mem_text(d.now.picked(d.picked))}", n > 0)
+                    } else {
+                        if d.tab == 0 { text_button(mut v, p, "pick", "Select servers", false, !d.now.servers.is_empty(), .Dev(.Pick(true))) }
+                        v.space()
+                        v.text("t", "Updated every 2s", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The button that stops what was ticked.
+priv fn dev_stop(mut v: ui.View<Msg>, p: Palette, label: str, enabled: bool) {
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(p.danger), opacity: if enabled { 1.0 } else { 0.35 }, hover_bg: if enabled { .Some(ui.Color.over_srgb(p.danger, p.text, 0.12)) } else { .None } })
+    v.row("stop", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        if enabled { v.on_click(.Dev(.StopPicked)) }
+        v.describe_label(label)
+        v.text("t", label, ink(mut v, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 12.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn draw_dev_sums(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let d = m.devs.now
+    let (rss, cpu) = d.weight()
+    let each: f32 = (DEV_W - 22.0 - 8.0) / 2.0
+    v.col("sums", ui.Box { gap: 6.0, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 8.0 } }) { mut v =>
+        v.row("two", ui.Box { gap: 8.0 }) { mut v =>
+            for k in 0..2u64 {
+                v.col_ix(k, ui.Box { w: fixed(each), gap: 4.0, pad: ui.Insets.xy(10.0, 8.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(p.card) }) }) { mut v =>
+                    v.row("l", ui.Box { h: fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
+                        lucide(m, mut v, "i", if k == 0 { "memory-stick" } else { "activity" }, 12.0, 12.0, "i")
+                        v.text("t", if k == 0 { "Dev memory" } else { "Dev CPU" }, ink(mut v, p.muted, 11.0, ui.FACE_REGULAR))
+                    }
+                    say_line(mut v, "n", if k == 0 { mem_text(rss) } else { cpu_text(cpu) }, p.text, 15.0, ui.FACE_MONO)
+                }
+                if k == 1 { hint(mut v, "Everything listed here and what it started. 100% is one core.", 0) }
+            }
+        }
+        if d.total > 0 {
+            v.row("mac", ui.Box { h: fixed(18.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.text("t", "Computer", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                v.space()
+                v.text("n", "${(d.cpu + 0.5).to_u64()}% CPU · ${mem_text(d.used)} / ${mem_text(d.total)}", ink(mut v, p.faint, 11.0, ui.FACE_MONO))
+            }
+        }
+    }
+}
+
+/// Nothing on a tab: a spinner during the first look, then what would be here.
+priv fn dev_none(m: Model, p: Palette, mut v: ui.View<Msg>, title: str, about: str) {
+    v.col("none", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 24.0) }) { mut v =>
+        if m.devs.loaded { lucide(m, mut v, "i", "radio", 22.0, 22.0, "f") } else { ui.kit.spinner(mut v, "s", 20.0, p.muted) }
+        say_line(mut v, "t", if m.devs.loaded { title } else { "Looking…" }, p.muted, 13.0, ui.FACE_REGULAR)
+        say_line(mut v, "a", about, p.faint, 11.0, ui.FACE_REGULAR)
+    }
+}
+
+/// Memory over CPU at the end of a row.
+priv fn dev_use(mut v: ui.View<Msg>, p: Palette, rss: u64, cpu: f32) {
+    v.col("use", ui.Box { w: fixed(70.0), gap: 3.0, align: .End }) { mut v =>
+        say_line(mut v, "m", mem_text(rss), if rss >= 2147483648 { p.warning } else { p.text }, 12.0, ui.FACE_MONO)
+        say_line(mut v, "c", "${cpu_text(cpu)} CPU", p.faint, 11.0, ui.FACE_MONO)
+    }
+}
+
+priv fn draw_dev_server(m: Model, p: Palette, s: DevServer, mut v: ui.View<Msg>) {
+    let d = m.devs
+    let open: bool = d.shown.contains(s.port) && !d.picking
+    let going: bool = d.going.contains(s.port)
+    v.col("s${s.port}", ui.Box { style: v.style(ui.Style { radius: 8.0, bg: .Some(p.card), clip_children: true, opacity: if going { 0.45 } else { 1.0 } }) }) { mut v =>
+        let id: ui.Id = v.scope_id().child("row")
+        let over: bool = v.hover_within(id)
+        v.stack("row", ui.Box { h: fixed(56.0), style: v.style(ui.Style { hover_bg: .Some(p.card_hover) }) }) { mut v =>
+            v.on_click(.Dev(.Open(s.port)))
+            v.describe_label(if s.project.is_empty() { s.name.clone() } else { s.project.clone() })
+            v.row("r", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                if d.picking { tick_box(m, p, mut v, d.picked.contains(s.port)) } else { lucide(m, mut v, "f", if open { "chevron-down" } else { "chevron-right" }, 12.0, 12.0, "f") }
+                v.col("t", ui.Box { gap: 3.0 }) { mut v =>
+                    v.row("n", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        dev_dot(mut v, "d", 5.0, p.success)
+                        fill_line(mut v, "t", if s.project.is_empty() { s.name.clone() } else { s.project.clone() }, p.text, 13.0, ui.FACE_BOLD)
+                        if forgotten(s.up, s.cpu) { dev_pill(mut v, "idle", "Idle · ${up_text(s.up)}", p.warning, p.card_hover, ui.FACE_REGULAR) }
+                        dev_pill(mut v, "p", ":${s.port}", p.muted, p.card_hover, ui.FACE_MONO)
+                    }
+                    fill_line(mut v, "c", "${if s.branch.is_empty() { s.name.clone() } else { s.branch.clone() }} · ${up_text(s.up)}", p.faint, 11.0, ui.FACE_REGULAR)
+                }
+                let cpu: Vec<f32> = []
+                if d.past.get_view(s.port) is .Some(l) { for x in l { cpu.push(x.1) } }
+                dev_trace(mut v, "past", 56.0, cpu, if s.cpu >= 50.0 { p.warning } else { ui.Color.with_alpha(p.muted, 0.7) })
+                dev_use(mut v, p, s.rss, s.cpu)
+            }
+            if over && !d.picking && !going {
+                over_end(mut v, p.card_hover, 0.0) { mut v =>
+                    icon_button(m, mut v, p, "web", "arrow-up-right", "Open in browser", 20.0, .Dev(.Browse(s.port)))
+                    icon_button(m, mut v, p, "x", "square", "Stop server", 20.0, .Dev(.Stop(s.port)))
+                }
+            }
+        }
+        if open { draw_dev_tree(m, p, s, mut v) }
+    }
+}
+
+/// An opened server: how it moved, its processes, where it was started, and what can be done with it.
+priv fn draw_dev_tree(m: Model, p: Palette, s: DevServer, mut v: ui.View<Msg>) {
+    let d = m.devs
+    let wide: f32 = DEV_W - 2.0 - 16.0 - 20.0
+    v.col("tree", ui.Box { gap: 8.0, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+        v.rect("line", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+        let (mem, cpu): (Vec<f32>, Vec<f32>) = ([], [])
+        if d.past.get_view(s.port) is .Some(l) { for x in l { mem.push(x.0); cpu.push(x.1) } }
+        let half: f32 = (wide - 12.0) / 2.0
+        v.row("charts", ui.Box { gap: 12.0 }) { mut v =>
+            v.col("m", ui.Box { w: fixed(half), gap: 4.0 }) { mut v => say_line(mut v, "l", "Memory · 10 min", p.faint, 11.0, ui.FACE_REGULAR); dev_trace(mut v, "c", half, mem, ui.Color.with_alpha(p.muted, 0.7)) }
+            v.col("c", ui.Box { w: fixed(half), gap: 4.0 }) { mut v => say_line(mut v, "l", "CPU · 10 min", p.faint, 11.0, ui.FACE_REGULAR); dev_trace(mut v, "c", half, cpu, ui.Color.with_alpha(p.muted, 0.7)) }
+        }
+        v.row("heads", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            fill_line(mut v, "t", "Processes · ${s.procs.len()}", p.faint, 11.0, ui.FACE_REGULAR)
+            v.row("c", ui.Box { w: fixed(48.0), justify: .End }) { mut v => say_line(mut v, "t", "CPU", p.faint, 11.0, ui.FACE_REGULAR) }
+            v.row("m", ui.Box { w: fixed(68.0), justify: .End }) { mut v => say_line(mut v, "t", "Memory", p.faint, 11.0, ui.FACE_REGULAR) }
+        }
+        let folded: Vec<u64> = []
+        for f in d.folded { if f.0 == s.port { folded.push(f.1) } }
+        let most: u64 = 1
+        for x in s.procs { most = std.num.max(most, x.rss) }
+        v.col("procs", ui.Box { gap: 2.0 }) { mut v =>
+            for r in shown_procs(s.procs, folded) {
+                let x = s.procs[r.0]
+                let deep: f32 = std.num.min(x.deep, 6).to_f32() * 12.0
+                v.stack("p${x.pid}", ui.Box { h: fixed(36.0), style: v.style(ui.Style { radius: 5.0, hover_bg: if r.1 { .Some(p.card_hover) } else { .None } }) }) { mut v =>
+                    if r.1 { v.on_click(.Dev(.Fold { port: s.port, pid: x.pid })) }
+                    v.describe_label("${base_name(x.name)}, process ${x.pid}")
+                    v.canvas_static("rails", ui.Size { w: deep + 4.0, h: 36.0 }) { mut c =>
+                        let k: f32 = 0.0
+                        while k < deep { c.line(ui.canvas.Pt.new(c.bounds.x + 4.5 + k, c.bounds.y + 1.0), ui.canvas.Pt.new(c.bounds.x + 4.5 + k, c.bounds.y + 35.0), ui.canvas.StrokeStyle { width: 1.0, ink: p.card_line }); k += 12.0 }
+                    }
+                    v.row("r", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: deep } }) { mut v =>
+                        v.row("n", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                            if r.1 { lucide(m, mut v, "f", if folded.contains(x.pid) { "chevron-right" } else { "chevron-down" }, 10.0, 10.0, "f") } else { v.spacer("f", fixed(10.0), fixed(1.0)) }
+                            v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                                v.row("a", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                    say_line(mut v, "t", base_name(x.name), if x.pid == s.pid { p.text } else { p.muted }, 12.0, ui.FACE_REGULAR)
+                                    if x.pid == s.pid { dev_dot(mut v, "d", 4.0, p.success) }
+                                }
+                                fill_line(mut v, "b", "PID ${x.pid}", p.faint, 10.0, ui.FACE_MONO)
+                            }
+                        }
+                        v.row("c", ui.Box { w: fixed(48.0), justify: .End }) { mut v => say_line(mut v, "t", cpu_text(x.cpu), if x.cpu >= 50.0 { p.warning } else { p.muted }, 12.0, ui.FACE_MONO) }
+                        dev_share(mut v, p, 68.0, x.rss, most)
+                    }
+                }
+                hint(mut v, cut_long(if x.args.is_empty() { x.name.clone() } else { x.args.clone() }, 60), 0)
+            }
+        }
+        fill_line(mut v, "cmd", s.command, p.faint, 11.0, ui.FACE_MONO)
+        dev_from(m, p, s.above, mut v)
+        v.row("do", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            small(mut v, p, "web", "Open in browser", .Dev(.Browse(s.port)))
+            icon_button(m, mut v, p, "copy", "copy", "Copy URL", 22.0, .Dev(.Copy(s.port)))
+            v.space()
+            icon_button(m, mut v, p, "again", "rotate-cw", "Restart server", 24.0, .Dev(.Restart(s.port)))
+            dev_end(mut v, p, .Dev(.Stop(s.port)))
+        }
+    }
+}
+
+priv fn cut_long(s: str, most: u64) -> str {
+    let (n, i): (u64, u64) = (0, 0)
+    while i < s.len() { if s.byte(i) < 128u8 || s.byte(i) >= 192u8 { if n == most { return "${s[0u64..i]}…" }; n += 1 }; i += 1 }
+    s.clone()
+}
+
+/// A share of the largest under its number.
+priv fn dev_share(mut v: ui.View<Msg>, p: Palette, wide: f32, rss: u64, most: u64) {
+    v.col("share", ui.Box { w: fixed(wide), gap: 3.0, align: .End }) { mut v =>
+        say_line(mut v, "m", mem_text(rss), if rss >= 2147483648 { p.warning } else { p.text }, 12.0, ui.FACE_MONO)
+        v.stack("bar", ui.Box { w: fixed(40.0), h: fixed(2.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.strong) }) }) { mut v =>
+            let w: f32 = 40.0 * rss.to_f32() / most.to_f32()
+            if w >= 0.5 { v.rect("f", ui.Box { w: fixed(std.num.min(w, 40.0)), h: fixed(2.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.with_alpha(p.muted, 0.45)) }) }) }
+        }
+    }
+}
+
+/// The terminal it was started from; a click goes there.
+priv fn dev_from(m: Model, p: Palette, above: Vec<u64>, mut v: ui.View<Msg>) {
+    let .Some(i) = m.dev_tab(above) else { return }
+    v.row("from", ui.Box { w: .Hug, h: fixed(18.0), gap: 4.0, align: .Center }) { mut v =>
+        v.on_click(.Dev(.Go(m.tabs[i].id)))
+        v.describe_label("Go to ${m.tabs[i].title}")
+        lucide(m, mut v, "i", "square-terminal", 12.0, 12.0, "i")
+        v.text("t", "Started from ${m.tabs[i].title}", v.style(ui.Style { color: .Some(p.muted), hover_color: .Some(p.text), inherit_hover: true, font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap }))
+    }
+}
+
+priv fn dev_end(mut v: ui.View<Msg>, p: Palette, msg: Msg) {
+    v.row("stop", ui.Box { w: .Hug, h: fixed(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.card_press), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label("Stop")
+        v.text("t", "Stop", ink(mut v, p.danger, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn draw_dev_jobs(m: Model, p: Palette, kind: DevKind, mut v: ui.View<Msg>) {
+    let d = m.devs
+    let ends: Vec<DevEnd> = if kind == .Check { dev_ends(d.ends, m.now_ns) } else { [] }
+    if !d.now.jobs.any({ j => j.kind == kind }) && ends.is_empty() {
+        if kind == .Watcher { dev_none(m, p, mut v, "No watchers running", "Programs that rebuild on every change, like pnpm dev, show up here.") }
+        else { dev_none(m, p, mut v, "No checks running", "Lint, type checks, tests and builds show up here while they run.") }
+    }
+    for j in d.now.jobs {
+        if j.kind != kind { continue }
+        let open: bool = d.jobs.contains(j.pid)
+        let going: bool = d.jobs_going.contains(j.pid)
+        v.col("j${j.pid}", ui.Box { style: v.style(ui.Style { radius: 8.0, bg: .Some(p.card), clip_children: true, opacity: if going { 0.45 } else { 1.0 } }) }) { mut v =>
+            let id: ui.Id = v.scope_id().child("row")
+            let over: bool = v.hover_within(id)
+            v.stack("row", ui.Box { h: fixed(64.0), style: v.style(ui.Style { hover_bg: .Some(p.card_hover) }) }) { mut v =>
+                v.on_click(.Dev(.OpenJob(j.pid)))
+                v.describe_label(j.command)
+                v.row("r", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    lucide(m, mut v, "f", if open { "chevron-down" } else { "chevron-right" }, 12.0, 12.0, "f")
+                    v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+                        v.row("n", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            dev_dot(mut v, "d", 5.0, if kind == .Check { p.accent } else { p.success })
+                            fill_line(mut v, "t", j.project, p.text, 13.0, ui.FACE_BOLD)
+                            if forgotten(j.up, j.cpu) { dev_pill(mut v, "idle", "Idle · ${up_text(j.up)}", p.warning, p.card_hover, ui.FACE_REGULAR) }
+                        }
+                        fill_line(mut v, "c", j.command, p.muted, 11.0, ui.FACE_MONO)
+                        let from: str = match m.dev_tab(j.above) { .Some(i) => " · ${m.tabs[i].title}", .None => "" }
+                        fill_line(mut v, "u", "${up_text(j.up)}$from", p.faint, 11.0, ui.FACE_REGULAR)
+                    }
+                    dev_use(mut v, p, j.rss, j.cpu)
+                }
+                if over && !going { over_end(mut v, p.card_hover, 0.0) { mut v => icon_button(m, mut v, p, "x", "square", "Stop", 20.0, .Dev(.StopJob(j.pid))) } }
+            }
+            if open {
+                v.col("more", ui.Box { gap: 8.0, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+                    v.rect("line", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+                    v.text_box("cmd", j.command, .Fill, .Hug, prose(mut v, p.faint, 11.0, ui.FACE_MONO, 15.0))
+                    say_line(mut v, "n", "${if j.procs.len() == 1 { "1 process" } else { "${j.procs.len()} processes" }} · PID ${j.pid}", p.faint, 11.0, ui.FACE_REGULAR)
+                    dev_from(m, p, j.above, mut v)
+                    v.row("do", ui.Box { justify: .End }) { mut v => dev_end(mut v, p, .Dev(.StopJob(j.pid))) }
+                }
+            }
+        }
+    }
+    if ends.is_empty() { return }
+    v.row("ended", ui.Box { h: fixed(22.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text("t", "Finished in the last 10 minutes", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+    for i in 0..ends.len() {
+        let e = ends[i]
+        v.row_ix(i, ui.Box { h: fixed(48.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(p.card) }) }) { mut v =>
+            dev_dot(mut v, "d", 5.0, if e.code == 0 { p.success } else if e.code > 0 { p.danger } else { p.muted })
+            v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+                fill_line(mut v, "n", if e.project.is_empty() { "Project" } else { e.project.clone() }, p.text, 13.0, ui.FACE_BOLD)
+                fill_line(mut v, "c", e.command, p.faint, 11.0, ui.FACE_MONO)
+            }
+            v.col("e", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
+                say_line(mut v, "s", if e.code == 0 { "passed" } else if e.code > 0 { "exit ${e.code}" } else { "finished" }, if e.code > 0 { p.danger } else { p.muted }, 12.0, ui.FACE_REGULAR)
+                let ago: u64 = m.now_ns.saturating_sub(e.at_ns) / 1_000_000_000
+                say_line(mut v, "a", "${if e.secs < 60 { "${e.secs}s" } else { up_text(e.secs) }} · ${if ago < 60 { "just now" } else { "${up_text(ago)} ago" }}", p.faint, 11.0, ui.FACE_MONO)
+            }
+        }
+    }
+}
+
+priv fn draw_dev_heavy(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let list = m.devs.now.heavy
+    if list.is_empty() { dev_none(m, p, mut v, "Nothing to show yet", "The programs using the most memory and CPU show up here."); return }
+    v.row("about", ui.Box { h: fixed(18.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text("t", "Using the most right now. 100% CPU is one logical core.", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+    let most: u64 = 1
+    for h in list { most = std.num.max(most, h.rss) }
+    for h in list {
+        v.row("h${h.name}", ui.Box { h: fixed(48.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(p.card) }) }) { mut v =>
+            v.col("t", ui.Box { gap: 3.0 }) { mut v =>
+                fill_line(mut v, "n", h.name, p.text, 13.0, ui.FACE_BOLD)
+                fill_line(mut v, "c", if h.count == 1 { "1 process" } else { "${h.count} processes" }, p.faint, 11.0, ui.FACE_REGULAR)
+            }
+            v.row("c", ui.Box { w: fixed(56.0), justify: .End }) { mut v => say_line(mut v, "t", cpu_text(h.cpu), if h.cpu >= 50.0 { p.warning } else { p.muted }, 12.0, ui.FACE_MONO) }
+            dev_share(mut v, p, 70.0, h.rss, most)
+        }
+    }
+}

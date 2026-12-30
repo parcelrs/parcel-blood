@@ -1,0 +1,318 @@
+/// What is said between this app and the phone's: the pairing, the encryption and the messages, as the other Parcel has
+/// them, so the same phone app and relay do for both. The relay carries only bytes it can't read; its room is the hash of
+/// the key the two sides share. Everything here is pure.
+namespace parcel
+
+// ---- the page in the settings ----
+
+/// How the phone's link stands. The key itself stays out of here.
+pub struct PhonePage { paired: bool = false, online: bool = false, error: str = "", qr: bool = false, relay: ui.TextField = ui.TextField {}, side: u64 = 0 }
+
+/// `Moved`: another address was typed.
+pub enum PhoneDo { Code, Forget, Copy, Moved }
+
+// ---- the address, the key and the room ----
+
+/// The relay's address with the schemes given, without a slash at its end; empty when it can't be one.
+priv fn relay_as(relay: str, secure: str, plain: str) -> str {
+    let r: str = relay.trim()
+    while r.ends_with("/") { r = r[0u64..(r.len() - 1u64)].clone() }
+    for (from, to) in [("wss://", secure.clone()), ("https://", secure.clone()), ("ws://", plain.clone()), ("http://", plain.clone())] {
+        if r.starts_with(from) && r.len() > from.len() { return "$to${r[from.len()..r.len()]}" }
+    }
+    if r.is_empty() || r.contains("://") || r.contains(" ") { "" } else { "$secure$r" }
+}
+
+pub fn room_of(key: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(key))[0u64..32u64].clone() }
+
+pub fn socket_of(relay: str, key: [u8]) -> str {
+    let base: str = relay_as(relay, "wss://", "ws://")
+    if base.is_empty() { "" } else { "$base/ws?room=${room_of(key)}&role=mac" }
+}
+
+/// What the phone reads off the screen: the relay's address, and the key after the #, which is never sent to it.
+pub fn pair_link(relay: str, key: [u8]) -> str { "${relay_as(relay, "https://", "http://")}/#${std.enc.base64_str(key, .UrlNoPad)}" }
+
+pub fn key_from(text: str) -> Vec<u8> {
+    let k: Vec<u8> = (try std.enc.base64_decode_vec(std.bytes.of_str(text.trim()).view_of(), .UrlNoPad)).ok() ?? []
+    if k.len() == 32 { k } else { [] }
+}
+
+/// A frame: twelve bytes used once, then the text encrypted with its seal.
+pub fn sealed(key: [u8], nonce: [u8], plain: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 28)
+    if (try std.crypto.aes_gcm_seal(key, nonce, [], plain, mut out)).ok() is .None { return [] }
+    let all: Vec<u8> = []
+    for b in nonce { all.push(b) }
+    for b in out.view_of() { all.push(b) }
+    all
+}
+
+pub fn unsealed(key: [u8], frame: [u8]) -> Option<str> {
+    if frame.len() < 28 { return .None }
+    let out = std.bytes.Bytes.with_capacity(frame.len())
+    if (try std.crypto.aes_gcm_open(key, frame[0u64..12u64], [], frame[12u64..frame.len()], mut out)).ok() is .None { return .None }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+// ---- what the phone is told ----
+
+@derive(std.Json) pub struct PhAgent { id: str, project: str, title: str, state: u64, agent: str, branch: str, ask: Option<str>, used: u64, review: Option<PhOpinion> }
+@derive(std.Json) pub struct PhOpinion { text: str, tone: str, actions: Vec<str>, other: Option<str> }
+@derive(std.Json) pub struct PhProject { root: str, name: str, workspace: str, order: u64, used: u64 }
+@derive(std.Json) pub struct PhUsage { five_hour_percent: Option<f64>, five_hour_resets_at: Option<str>, week_percent: Option<f64>, week_resets: Option<i64> }
+@derive(std.Json) pub struct PhLogin { profile: str, account: str, active: bool, usage: Option<PhUsage>, as_of: Option<i64>, needs_login: bool, problem: Option<str> }
+@derive(std.Json) pub struct PhTool { tool: str, title: str, logged_in: bool, account: str, profile: str, usage: Option<PhUsage>, saved: Vec<PhLogin> }
+@derive(std.Json) pub struct PhAwake { on: bool, holding: bool, ready: bool }
+@derive(std.Json) pub struct PhState { t: str, agents: Vec<PhAgent>, projects: Vec<PhProject>, tools: Vec<str>, workspaces: Vec<str>, accounts: Vec<PhTool>, switching: Option<str>, awake: PhAwake }
+@derive(std.Json) pub struct PhIcons { t: str, icons: Map<str, str> }
+@derive(std.Json) pub struct PhScreen { t: str, id: str, lines: Vec<str> }
+@derive(std.Json) pub struct PhTurn { role: str, text: str, options: Vec<str>, id: Option<str>, answered: bool, answer: Option<str>, note: Option<str>, failed: bool }
+@derive(std.Json) pub struct PhChat { t: str, id: str, messages: Vec<PhTurn>, session: Option<str> }
+@derive(std.Json) pub struct PhNote { t: str, text: str }
+@derive(std.Json) pub struct PhSent { t: str, id: str, text: str, ok: bool }
+@derive(std.Json) pub struct PhBusy { t: str, root: str, what: str, done: bool }
+@derive(std.Json) pub struct PhWords { title: str, body: str, agent: str }
+@derive(std.Json) pub struct PhPush { t: str, waiting: u64, enc: str }
+
+@derive(std.Json) pub struct PhTree { path: str, name: str, branch: str, main: bool, current: bool }
+@derive(std.Json) pub struct PhChange { path: str, status: str, staged: bool }
+@derive(std.Json) pub struct PhPull { number: u64, title: str, url: str, draft: bool, checks: str, checks_name: str, merge_state: str, review: str }
+@derive(std.Json) pub struct PhCommit { short: str, subject: str, when: str, pushed: bool }
+@derive(std.Json) pub struct PhCmd { label: str, command: str, production: bool, primary: bool }
+@derive(std.Json) pub struct PhDeploy { id: str, name: str, kind: str, commands: Vec<PhCmd> }
+@derive(std.Json) pub struct PhServer { pid: u64, port: u64, name: str, command: str, uptime: u64 }
+@derive(std.Json) pub struct PhDetail {
+    t: str, root: str, name: str, branch: str, base: str, worktrees: Vec<PhTree>, ahead: u64, behind: u64, behind_base: u64
+    staged: u64, unstaged: u64, untracked: u64, conflicts: u64, has_remote: bool, has_upstream: bool, changes: Vec<PhChange>
+    pr: Option<PhPull>, merged: bool, commits: Vec<PhCommit>, deploys: Vec<PhDeploy>, servers: Vec<PhServer>, merge_methods: Vec<str>, web_url: Option<str>
+}
+
+pub fn note_json(text: str) -> str { std.json.encode(PhNote { t: "note", text: text.clone() }) }
+
+/// The relay's push: how many wait, in the clear, and who asks what, sealed for the phone.
+pub fn push_json(key: [u8], nonce: [u8], waiting: u64, title: str, body: str, agent: str) -> str {
+    let words: str = std.json.encode(PhWords { title: title.clone(), body: body.clone(), agent: agent.clone() })
+    let shut: Vec<u8> = sealed(key, nonce, std.bytes.of_str(words).view_of())
+    std.json.encode(PhPush { t: "push", waiting, enc: std.enc.base64_str(shut.view_of(), .UrlNoPad) })
+}
+
+/// The title without the moving sign agents put before it, which would change with every look.
+pub fn still_title(title: str) -> str {
+    let at: u64 = 0
+    for c in title.chars() {
+        let n: u32 = c
+        if n >= 48u32 && n <= 57u32 || n >= 65u32 && n <= 90u32 || n >= 97u32 && n <= 122u32 || n >= 192u32 && n < 0x2000u32 || n >= 0x3040u32 && n < 0xe000u32 { break }
+        at += if n < 0x80u32 { 1 } else if n < 0x800u32 { 2 } else if n < 0x10000u32 { 3 } else { 4 }
+    }
+    let rest: str = title[std.num.min(at, title.len())..title.len()].trim()
+    if rest.is_empty() { title.clone() } else { rest }
+}
+
+/// The screen's last `most` rows that say something, without the frames around them.
+pub fn bare_lines(screen: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.text.replace(screen, "\r", "").split("\n") {
+        let line: str = ""
+        let said: bool = false
+        for c in raw.chars() {
+            let n: u32 = c
+            if n == 0u32 || n >= 0x2500u32 && n <= 0x259fu32 { line.push(" "); continue }
+            if n >= 48u32 && n <= 57u32 || n >= 65u32 && n <= 90u32 || n >= 97u32 && n <= 122u32 || n >= 192u32 && n < 0x2000u32 || n >= 0x3040u32 && n < 0xe000u32 { said = true }
+            std.text.push_char(mut line, c)
+        }
+        if said { out.push(line.trim()) }
+    }
+    while out.len() > most { let _ = out.try_remove(0) }
+    out
+}
+
+pub fn role_of(w: Who) -> str { match w { .User => "user", .Agent => "assistant", .Thought => "thinking", .Tool => "tool", .Question => "question", .Helper => "subagent" } }
+
+/// The last lines of what a tool said, no longer than `most`: all of it would make every message to the phone heavy.
+priv fn last_words(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let from: u64 = std.text.floor_char_boundary(text, text.len() - most)
+    if std.text.find_sub_in(text, from, text.len(), "\n") is .Some(i) { from = i + 1 }
+    "⋯\n${text[from..text.len()]}"
+}
+
+/// The newest turns holding `most` that aren't tools, with the tools among them: a long run of tools would else push every
+/// prompt and answer out.
+pub fn last_turns(turns: Vec<Turn>, most: u64) -> Vec<PhTurn> {
+    let from: u64 = 0
+    let seen: u64 = 0
+    let i: u64 = turns.len()
+    while i > 0 { i -= 1; if turns[i].who != .Tool { seen += 1; if seen > most { from = i + 1; break } } }
+    let out: Vec<PhTurn> = []
+    for k in from..turns.len() {
+        let t = turns[k]
+        out.push(PhTurn { role: role_of(t.who), text: t.text.clone(), options: t.options.clone(), id: .Some(if t.id.is_empty() { "${t.key}" } else { t.id.clone() }), answered: t.done, answer: if t.answer.is_empty() { .None } else { .Some(if t.who == .Tool { last_words(t.answer, 700) } else { t.answer.clone() }) }, note: if t.deed.say.is_empty() { .None } else { .Some(t.deed.say.clone()) }, failed: t.failed })
+    }
+    out
+}
+
+pub fn usage_of(q: Quota) -> PhUsage {
+    PhUsage {
+        five_hour_percent: if q.five < 0.0 { .None } else { .Some(q.five) }
+        five_hour_resets_at: if q.five_at <= 0 { .None } else { .Some(std.time.format_rfc3339(std.time.Timestamp { ns: q.five_at * 1_000_000_000 })) }
+        week_percent: if q.week < 0.0 { .None } else { .Some(q.week) }
+        week_resets: if q.week_at <= 0 { .None } else { .Some(q.week_at) }
+    }
+}
+
+// ---- what the phone asks ----
+
+/// The bytes of a key by its name; none for one that isn't offered.
+pub fn key_named(name: str) -> str {
+    match name {
+        "enter" => "\r", "escape" => "\x1b", "up" => "\x1b[A", "down" => "\x1b[B", "right" => "\x1b[C", "left" => "\x1b[D"
+        "tab" => "\t", "shift-tab" => "\x1b[Z", "ctrl-c" => "\x03", "backspace" => "\x7f"
+        _ => {
+            let n: u64 = 0
+            for c in name.chars() { if c < 32u32 || c == 127u32 { return "" }; n += 1 }
+            if n == 1 { name.clone() } else { "" }
+        }
+    }
+}
+
+/// A name for a file from the phone that can't lead anywhere else.
+pub fn safe_file(name: str) -> str {
+    let last: str = base_name(std.text.replace(name, "\\", "/"))
+    let out: str = ""
+    for c in last.chars() { if c >= 32u32 && c != 127u32 { std.text.push_char(mut out, c) } }
+    out = out.trim()
+    if out.is_empty() || out.starts_with(".") { "file" } else { out }
+}
+
+pub fn is_picture_name(name: str) -> bool {
+    let n: str = name.lower()
+    for e in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic"] { if n.ends_with(e) { return true } }
+    false
+}
+
+priv fn only_digits(t: str) -> bool { for b in std.bytes.of_str(t) { if b < 48u8 || b > 57u8 { return false } }; !t.is_empty() && t.len() < 12 }
+
+/// What the phone may have done to a project, as `OP_SCRIPT` takes it: what, its words, and the rest. None when it can't be.
+pub fn phone_op(action: str, arg: str, base: str, branch: str, changed: Vec<str>) -> Result<(str, str, Vec<str>), str> {
+    let a: str = arg.trim()
+    let number: bool = !a.is_empty() && only_digits(a.split("|")[0].trim())
+    match action {
+        "stage_all" => .Ok(("stage", "", ["."]))
+        "unstage_all" => .Ok(("unstage", "", ["."]))
+        // Only what the phone had on its screen, nothing that came after.
+        "discard_all" => if changed.is_empty() { .Err("Nothing to discard") } else { .Ok(("discard", "", changed.clone())) }
+        "commit" | "commit_push" => if a.is_empty() { .Err("A commit needs a message") } else { .Ok((if action == "commit" { "commit" } else { "commit-push" }, arg.clone(), ["."])) }
+        "push" => .Ok(("push", "", []))
+        "fetch" => .Ok(("fetch", "", []))
+        "update" => if base.is_empty() { .Err("It isn't known which branch this one merges into") } else { .Ok(("update", base.clone(), [])) }
+        "create_pr" => if base.is_empty() || branch.is_empty() || base == branch { .Err("Switch to a branch to open a pull request from it") } else { .Ok(("pr-create", if a.is_empty() { branch.clone() } else { a }, [base.clone(), "", "", "quiet"])) }
+        "ready_pr" => if number { .Ok(("pr-ready", "", [a])) } else { .Err("Which pull request?") }
+        "merge" => {
+            let part = a.split("|")
+            if !number || part.len() != 2 { return .Err("Which pull request?") }
+            let way: str = part[1].trim()
+            if way != "squash" && way != "merge" && way != "rebase" { return .Err("It can't be merged that way") }
+            .Ok(("pr-merge", way, [part[0].trim()]))
+        }
+        "switch_branch" => if a.is_empty() || a.starts_with("-") { .Err("Which branch?") } else { .Ok(("switch", a, [])) }
+        _ => .Err("Unknown command $action")
+    }
+}
+
+/// What is said on the phone once it worked.
+pub fn op_done(action: str) -> str {
+    match action {
+        "stage_all" => "Staged", "unstage_all" => "Unstaged", "discard_all" => "Changes discarded", "commit" => "Committed", "commit_push" => "Committed and pushed"
+        "push" => "Pushed", "fetch" => "Fetched", "update" => "Branch updated", "create_pr" => "Pull request opened", "ready_pr" => "Ready for review", "merge" => "Merged", "switch_branch" => "Switched", _ => "Done"
+    }
+}
+
+/// Runs `$$2…` through the login shell, so hooks find the tools the person's own terminal finds.
+pub const LOGIN_SCRIPT: str = r#"s=$1; shift
+case $s in */zsh|*/bash) exec "$s" -l -c 'exec "$@"' parcel /bin/sh -c "$@" ;; *) exec /bin/sh -c "$@" ;; esac"#
+
+/// After `GIT_SCRIPT`: the repository's folders, and its page on the web.
+pub const PAGE_SCRIPT: str = r#"; g worktree list --porcelain; s
+u=$(g remote get-url "$(g remote | head -1)" | sed -E 's#^ssh://##; s#^[a-z]+@([^:/]+)[:/]#https://\1/#; s#^(https?://)[^/@]*@#\1#; s#\.git$##'); case $u in http*) printf %s "$u" ;; esac; s"#
+
+/// The folders `git worktree list --porcelain` names, the main one first.
+pub fn parse_trees(text: str, here: str) -> Vec<PhTree> {
+    let out: Vec<PhTree> = []
+    for part in std.text.replace(text, "\r", "").split("\n\n") {
+        let path: str = ""
+        let branch: str = ""
+        for l in part.split("\n") {
+            if l.starts_with("worktree ") { path = l[9u64..l.len()].clone() }
+            if l.starts_with("branch refs/heads/") { branch = l[18u64..l.len()].clone() }
+        }
+        if path.is_empty() || part.contains("\nprunable") { continue }
+        out.push(PhTree { path: path.clone(), name: base_name(path), branch, main: out.is_empty(), current: path == here })
+    }
+    out
+}
+
+priv fn check_word(c: Option<Checks>) -> str { match c { .Some(x) => match x.state { .Pending => "pending", .Passing => "passing", .Failing => "failing", .Stopped => "cancelled" }, .None => "" } }
+
+/// A project's page.
+pub fn detail_of(root: str, name: str, git: Git, trees: Vec<PhTree>, web: str, hub: Option<Hub>, tools: Vec<Target>, servers: Vec<DevServer>) -> PhDetail {
+    let (staged, unstaged, untracked, conflicts): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let changes: Vec<PhChange> = []
+    for c in git.changes {
+        if c.conflict { conflicts += 1 } else if c.staged { staged += 1 } else if c.status == "U" { untracked += 1 } else { unstaged += 1 }
+        if changes.len() < 500 { changes.push(PhChange { path: c.path.clone(), status: c.status.clone(), staged: c.staged }) }
+    }
+    let commits: Vec<PhCommit> = []
+    for c in git.commits { if commits.len() < 12 { commits.push(PhCommit { short: c.hash.clone(), subject: c.subject.clone(), when: c.when.clone(), pushed: git.upstream && !c.unpushed }) } }
+    let pr: Option<PhPull> = .None
+    let merged: bool = false
+    let ways: Vec<str> = []
+    if hub is .Some(h) { if h.error.is_empty() {
+        if h.pull_of(git.branch) is .Some(x) {
+            let named: str = match x.checks { .Some(c) => c.name.clone(), .None => "" }
+            pr = .Some(PhPull { number: x.number, title: x.title.clone(), url: x.url.clone(), draft: x.draft, checks: check_word(x.checks), checks_name: named, merge_state: x.merge.clone(), review: match x.review { "APPROVED" => "approved", "CHANGES_REQUESTED" => "changesrequested", "REVIEW_REQUIRED" => "required", _ => "none" } })
+        } else { merged = h.merged.contains(git.branch) }
+        // The one the repository proposes first.
+        if h.ways.contains(h.way) { ways.push(h.way.clone()) }
+        for w in h.ways { if w != h.way { ways.push(w.clone()) } }
+    } }
+    let deploys: Vec<PhDeploy> = []
+    for t in tools {
+        let list: Vec<PhCmd> = []
+        for c in t.cmds { list.push(PhCmd { label: c.label.clone(), command: c.line.clone(), production: c.risky, primary: c.main }) }
+        deploys.push(PhDeploy { id: t.id.clone(), name: t.name.clone(), kind: t.kind.clone(), commands: move list })
+    }
+    let up: Vec<PhServer> = []
+    for s in servers { if s.root == root || s.cwd == root || s.cwd.starts_with("$root/") { up.push(PhServer { pid: s.pid, port: s.port, name: s.name.clone(), command: s.command.clone(), uptime: s.up }) } }
+    PhDetail {
+        t: "project", root: root.clone(), name: name.clone(), branch: git.branch.clone(), base: git.base.clone(), worktrees: trees.clone(), ahead: git.ahead, behind: git.behind, behind_base: git.late
+        staged, unstaged, untracked, conflicts, has_remote: git.remote, has_upstream: git.upstream, changes: move changes, pr: move pr, merged, commits: move commits
+        deploys: move deploys, servers: move up, merge_methods: move ways, web_url: if web.is_empty() { .None } else { .Some(web.clone()) }
+    }
+}
+
+/// How a second opinion stands on an agent's tab, as the phone shows it.
+pub fn opinion_of(m: Model, t: Tab) -> Option<PhOpinion> {
+    let .Some(c) = corner_of(m, t) else { return .None }
+    if c.kind == 0 { return .Some(PhOpinion { text: "Second opinion from ${m.reviewer_for(t.agent).full()}", tone: "offer", actions: ["start"], other: .None }) }
+    let .Some(k) = m.review_of(t.id) else { return .None }
+    let r = m.reviews[k]
+    if r.stage == .Over { return .None }
+    let stop: Vec<str> = if r.auto { ["stop"] } else { [] }
+    let (tone, actions): (str, Vec<str>) = match c.kind {
+        1 => ("working", if r.stage == .Queued && !r.auto { ["dismiss"] } else { stop })
+        2 => ("waiting", stop)
+        3 => ("ready", ["send", "dismiss"])
+        _ => ("undecided", ["more", "finish"])
+    }
+    .Some(PhOpinion { text: c.text.clone(), tone, actions, other: .Some(phone_id(m, if t.id == r.source { r.reviewer } else { r.source })) })
+}
+
+/// A tab's name on the phone. Tabs are counted anew in every run, so the run is part of it: a phone that remembers one of
+/// yesterday's never writes to another agent.
+pub fn phone_id(m: Model, id: u64) -> str { "${m.run_id}-$id" }
+pub fn tab_named(m: Model, name: str) -> Option<u64> {
+    if m.run_id.is_empty() || !name.starts_with("${m.run_id}-") { return .None }
+    let .Some(id) = (try std.num.parse_u64(name[(m.run_id.len() + 1u64)..name.len()])).ok() else { return .None }
+    m.index_of(id)
+}

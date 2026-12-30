@@ -1,0 +1,56 @@
+namespace parcel
+
+/// Letters 10 wide each.
+priv fn laid(text: str, width: f32) -> Writing {
+    let bytes: Vec<u64> = [0]
+    let xs: Vec<f32> = [0.0]
+    let at: u64 = 0
+    while at < text.len() { at = text.next_grapheme(at); bytes.push(at); xs.push(xs[xs.len() - 1] + 10.0) }
+    let rows = wrap(text, bytes, xs, width)
+    Writing { rows: move rows, text: text.clone(), width, bytes: move bytes, xs: move xs }
+}
+
+test "a message is broken after spaces and at its own new lines" {
+    let w = laid(to_field("one two three\n\nx"), 80.0)
+    assert w.rows.len() == 4
+    assert w.text[w.rows[0].from..w.rows[0].to] == "one two "
+    assert w.text[w.rows[1].from..w.rows[1].to] == "three"
+    assert w.rows[2].from == w.rows[2].to
+    assert w.text[w.rows[3].from..w.rows[3].to] == "x"
+    assert from_field(w.text) == "one two three\n\nx"
+}
+
+test "a word wider than the box is cut between letters, also Turkish ones" {
+    let w = laid("ğüşiöçığüş", 40.0)
+    assert w.rows.len() == 3
+    assert w.text[w.rows[0].from..w.rows[0].to] == "ğüşi"
+    assert w.text[w.rows[2].from..w.rows[2].to] == "üş"
+}
+
+test "the arrows keep their place through a short row" {
+    let w = laid(to_field("abcdef\nab\nabcdef"), 500.0)
+    let end: u64 = 5
+    let .Some(a) = w.climb(end, true) else { assert false; return }
+    assert a == w.rows[1].to
+    let .Some(b) = w.climb(a, true) else { assert false; return }
+    assert b == w.rows[2].from + 5
+    assert w.climb(b, true) is .None
+    assert w.climb(2, false) is .None
+}
+
+test "the pointer finds the letter, and a row's end isn't the next row's start" {
+    let w = laid("one two three", 80.0)
+    assert w.near(0, 21.0) == 2
+    assert w.near(0, 900.0) == 7
+    assert w.near(1, 900.0) == 13
+    assert w.near(1, -5.0) == 8
+}
+
+test "a long message scrolls with its caret" {
+    let w = laid(to_field("1\n2\n3\n4\n5\n6\n7\n8\n9\n10"), 80.0)
+    assert w.rows.len() == 10 && w.shown() == WORDS_MOST
+    w.reveal(w.text.len())
+    assert w.top == 2
+    w.reveal(0)
+    assert w.top == 0
+}

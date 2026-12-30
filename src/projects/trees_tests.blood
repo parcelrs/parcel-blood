@@ -1,0 +1,10 @@
+/// Names and setup commands of new worktrees.
+namespace parcel
+
+test "a worktree gets a name, a place and its setup" {
+    assert tree_name("0102abcd-0000-4000-8000-000000000000") == "brisk-canyon-abcd"
+    assert trees_home("/h", ".my app") == "/h/.parcel/worktrees/my-app"
+    assert setup_lines("{\"setup\":[\"a\",{\"run\":\"b\"},\" \"]}").len() == 2
+    assert setup_lines("{\"scripts\":{\"setup\":\"npm i\"}}")[0] == "npm i"
+    assert setup_lines("nope").is_empty() && !TREE_SCRIPT.contains("\0")
+}

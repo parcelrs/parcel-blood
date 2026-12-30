@@ -1,0 +1,382 @@
+/// What this app remembers between runs, in a file of its own. The Rust Parcel's file is never written.
+namespace parcel
+
+@derive(std.Json) pub struct OwnTab {
+    project: str
+    cwd: str
+    title: str
+    agent: str
+    /// The conversation it holds, once known.
+    session: str
+    /// The conversation it was copied from.
+    origin: str
+    front: bool
+    /// When it was last in front, for the deck's order.
+    used: u64 = 0
+    /// Shown as a conversation.
+    chat: bool = false
+    /// Its title was given by hand.
+    named: bool = false
+    /// The tab whose work it reviews: its place in the list from 1, 0 for none; and whether the review went back.
+    review_of: u64 = 0
+    review_sent: bool = false
+}
+
+@derive(std.Json) pub struct OwnOrder { name: str, paths: Vec<str> }
+
+@derive(std.Json) pub struct Own {
+    workspace: str
+    path: str
+    left_w: f64
+    right_w: f64
+    left_hidden: bool
+    right_hidden: bool
+    page: u64
+    font: f64
+    tabs: Vec<OwnTab>
+    orders: Vec<OwnOrder>
+    /// Conversations of the other Parcel that were closed here.
+    dropped: Vec<str>
+    /// Projects whose bottom terminal is open, and its height.
+    docks: Vec<str> = []
+    dock_h: f64 = 230.0
+    /// "light", "dark", "system"; empty follows the other Parcel.
+    mode: str = ""
+    /// Projects unfolded in the sidebar, folders added here, and the kind of tab opened last.
+    unfolded: Vec<str> = []
+    added: Vec<str> = []
+    last_new: str = ""
+    recent_open: bool = false
+    /// The agents that were here last time.
+    here: Vec<str> = []
+    /// How steps go to agents, where that was chosen here.
+    routes: Vec<OwnPref> = []
+    /// The files opened last, by project.
+    recents: Vec<OwnOrder> = []
+    /// 0 for a file from before the window looked like the other Parcel's: its sizes are taken over once.
+    look: u64 = 0
+    /// The settings changed here.
+    prefs: Vec<OwnPref> = []
+    /// How workspaces are sorted when that was chosen here (name and sort), and when projects were last used here.
+    sorts: Vec<OwnPref> = []
+    used: Vec<OwnUse> = []
+    /// The branch each project's own merges into, where one was chosen, and versions of agents that were skipped.
+    bases: Vec<OwnPref> = []
+    skipped: Vec<str> = []
+    /// Workspaces made or changed here.
+    spaces: Vec<OwnSpace> = []
+    /// What of them came from another program.
+    brought: Vec<Brought> = []
+    /// Commands that ran here, and the environment chosen for a tool.
+    runs: Vec<RunRecord> = []
+    envs: Vec<OwnPref> = []
+    /// Where the ship button of a project goes, when not to Git.
+    ships: Vec<OwnPref> = []
+    /// Names given here to projects and worktrees, by folder.
+    names: Vec<OwnPref> = []
+    labels: Vec<OwnPref> = []
+    /// What the disk knows the projects' folders by, and the ones that got another name since.
+    ids: Vec<OwnPref> = []
+    moves: Vec<OwnPref> = []
+}
+
+/// A workspace as it is here. One with the id of the other Parcel's stands in its place, or hides it when `gone`.
+@derive(std.Json) pub struct OwnSpace { id: str, name: str, icon: str = "", folders: Vec<str> = [], gone: bool = false }
+
+/// What the ids of workspaces made here start with.
+priv const HERE: str = "here-"
+
+/// The workspaces of the other Parcel with the changes made here, then the ones made here.
+pub fn with_spaces(theirs: Vec<Workspace>, ours: Vec<OwnSpace>) -> Vec<Workspace> {
+    let out: Vec<Workspace> = []
+    for w in theirs {
+        let put: bool = false
+        for o in ours { if o.id == w.id && !put { put = true; if !o.gone { out.push(space_of(o)) } } }
+        if !put { out.push(w.clone()) }
+    }
+    for o in ours { if o.id.starts_with(HERE) && !o.gone { out.push(space_of(o)) } }
+    out
+}
+
+priv fn space_of(o: OwnSpace) -> Workspace {
+    let projects: Vec<Project> = []
+    for f in o.folders { projects.push(Project { name: base_name(f), path: f.clone() }) }
+    Workspace { id: o.id.clone(), name: o.name.clone(), icon: o.icon.clone(), folders: o.folders.clone(), projects: move projects }
+}
+
+/// Workspaces are told apart by name, so a name is taken once ("All folders" too).
+pub fn name_free(list: Vec<Workspace>, id: str, name: str) -> bool {
+    let n: str = name.trim().lower()
+    for w in list { if w.id != id && w.name.lower() == n { return false } }
+    true
+}
+
+pub fn new_space(mut ours: Vec<OwnSpace>, name: str) -> str {
+    let k: u64 = 1
+    while true {
+        let taken: bool = false
+        for o in ours { if o.id == "$HERE$k" { taken = true } }
+        if !taken { break }
+        k += 1
+    }
+    ours.push(OwnSpace { id: "$HERE$k", name: name.trim() })
+    "$HERE$k"
+}
+
+/// The place in `ours` of what is kept of a workspace, put there first when it was never changed here.
+pub fn keep_space(mut ours: Vec<OwnSpace>, w: Workspace) -> u64 {
+    for i in 0..ours.len() { if ours[i].id == w.id { return i } }
+    ours.push(OwnSpace { id: w.id.clone(), name: w.name.clone(), icon: w.icon.clone(), folders: w.folders.clone() })
+    ours.len() - 1
+}
+
+/// Forgets a workspace; the folders stay where they are. One of the other Parcel's is only hidden here.
+pub fn drop_space(mut ours: Vec<OwnSpace>, w: Workspace) {
+    let i: u64 = keep_space(mut ours, w)
+    if w.id.starts_with(HERE) { let _ = ours.try_remove(i) } else { ours[i].gone = true; ours[i].folders = [] }
+}
+
+@derive(std.Json) pub struct OwnUse { path: str, at: u64 }
+
+pub fn encode_own(o: Own) -> str { std.json.encode(o) }
+
+pub fn parse_own(text: str) -> Option<Own> { (try std.json.decode<Own>(text)).ok() }
+
+/// `items` in the order of `wanted`; the ones it doesn't name stay at the end as they were.
+pub fn in_order(items: Vec<Project>, wanted: Vec<str>) -> Vec<Project> {
+    let out: Vec<Project> = []
+    for w in wanted { for p in items { if p.path == w { out.push(p.clone()); break } } }
+    for p in items { if !wanted.contains(p.path) { out.push(p.clone()) } }
+    out
+}
+
+/// The slot of a tab whose left edge is at `at`: it takes a place when it passes a neighbour's middle.
+pub fn tab_slot(widths: Vec<f32>, me: u64, at: f32) -> u64 {
+    let slot: u64 = me
+    let x: f32 = 0.0
+    for k in 0..widths.len() {
+        let mid: f32 = x + widths[k] / 2.0
+        if k < me && at < mid { return k }
+        if k > me && at + widths[me] > mid { slot = k }
+        x += widths[k]
+    }
+    slot
+}
+
+/// What the login shell runs for a tab. `known` says the conversation was already written to disk.
+pub fn agent_command(agent: Agent, session: str, origin: str, known: bool) -> str {
+    let id: str = if is_session_id(session) { session.clone() } else { "" }
+    let from: str = if is_session_id(origin) { origin.clone() } else { "" }
+    match agent {
+        .Claude => {
+            if known && !id.is_empty() { return "claude --resume $id" }
+            let own: str = if id.is_empty() { "" } else { " --session-id $id" }
+            // A copy: the one it came from may be running in the other Parcel, and two programs writing one
+            // conversation would spoil it.
+            if !from.is_empty() { return "claude --resume $from --fork-session$own" }
+            "claude$own"
+        }
+        .Codex => {
+            // Its update question would stand between the tab and its conversation.
+            let run: str = "codex -c check_for_update_on_startup=false"
+            if !id.is_empty() { "$run resume $id" } else if !from.is_empty() { "$run fork $from" } else { run }
+        }
+        .Shell | .Viewer => ""
+        _ => quiet_command(agent, id)
+    }
+}
+
+/// The arguments for the login shell. An agent runs inside it, so it finds the PATH the user set up, and leaves
+/// a shell behind when it ends.
+/// What zsh reads first when a tab starts it: the person's own setup is given back at once, so everything after this is as
+/// it is anywhere else, and a command that ran for long and failed is written down.
+pub const ZSH_FIRST: str = r##"if [[ -n $PARCEL_BLOOD_ZDOTDIR ]]; then export ZDOTDIR=$PARCEL_BLOOD_ZDOTDIR; else unset ZDOTDIR; fi
+unset PARCEL_BLOOD_ZDOTDIR
+[[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source "${ZDOTDIR:-$HOME}/.zshenv"
+if [[ -o interactive && -n $PARCEL_BLOOD_SAYS ]]; then
+  typeset -g _parcel_says=$PARCEL_BLOOD_SAYS _parcel_tab=$PARCEL_BLOOD_TAB _parcel_ran= ; typeset -gi _parcel_at=0
+  _parcel_preexec() { _parcel_ran=${1%%$'\n'*}; _parcel_at=$SECONDS }
+  _parcel_precmd() {
+    local code=$?; local -i took=$(( SECONDS - _parcel_at ))
+    # Only what may be a check is written down when it went well: a command line can hold a secret.
+    if [[ -n $_parcel_ran ]]; then
+      local long= ; (( code && code != 130 && code != 143 && took >= ${PARCEL_BLOOD_LONG:-30} )) && long=1
+      if [[ -n $long || $_parcel_ran == *(test|lint|check|tsc|build|verify|clippy|jest|spec|prettier|format|fmt|ruff|mypy|pyright|phpstan|psalm|gradle|mvn|biome|vet|bench|ci)* ]]; then
+        print -r -- "$_parcel_tab"$'\x1f'"$code"$'\x1f'"$took"$'\x1f'"${_parcel_ran[1,160]}"$'\x1f'"$long" >> $_parcel_says 2>/dev/null
+      fi
+    fi
+    _parcel_ran=
+  }
+  typeset -ga preexec_functions precmd_functions
+  preexec_functions+=(_parcel_preexec); precmd_functions=(_parcel_precmd $precmd_functions)
+fi
+unset PARCEL_BLOOD_SAYS PARCEL_BLOOD_TAB
+"##
+
+/// The commands that ended, as the shells wrote them: tab, status, seconds, command, and whether it ran for long and failed.
+pub fn parse_ended(text: str) -> Vec<(u64, u64, u64, str, bool)> {
+    let out: Vec<(u64, u64, u64, str, bool)> = []
+    for line in text.split("\n") {
+        let f: Vec<str> = line.split("\x1f")
+        if f.len() < 4 { continue }
+        out.push((std.num.parse_u64(f[0]) ?? 0, std.num.parse_u64(f[1]) ?? 1, std.num.parse_u64(f[2]) ?? 0, f[3].trim(), f.len() > 4 && f[4].trim() == "1"))
+    }
+    out
+}
+
+pub fn shell_args(command: str) -> Vec<str> {
+    if command.is_empty() { return ["-l", "-i"] }
+    ["-l", "-i", "-c", "$command; exec \"$$SHELL\" -l -i"]
+}
+
+/// A shell names itself "user@computer:folder"; only the folder says anything here.
+pub fn shell_title(title: str, cwd: str) -> str {
+    let at = title.split("@")
+    if at.len() < 2 || at[0].contains(" ") { return title.clone() }
+    let rest = title.split(":")
+    let folder: str = if rest.len() > 1 { rest[rest.len() - 1].trim() } else { "" }
+    if folder.is_empty() || folder == "~" { if folder.is_empty() { base_name(cwd) } else { folder } } else { base_name(folder) }
+}
+
+/// A file a terminal named, as a full path.
+pub fn full_path(path: str, cwd: str, home: str) -> str {
+    if path.starts_with("/") { return path.clone() }
+    if path.starts_with("~/") { return "$home${path[1u64..path.len()]}" }
+    if path.starts_with("./") { return "$cwd${path[1u64..path.len()]}" }
+    "$cwd/$path"
+}
+
+/// Only addresses a browser or mail program takes.
+pub fn is_web_link(url: str) -> bool {
+    let u: str = url.lower()
+    u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:")
+}
+
+/// The conversation a Codex file is named after ("rollout-<time>-<id>.jsonl").
+pub fn codex_id(name: str) -> str {
+    if !name.starts_with("rollout-") || !name.ends_with(".jsonl") || name.len() < 50 { return "" }
+    let id: str = name[(name.len() - 42u64)..(name.len() - 6u64)].clone()
+    if is_session_id(id) { id } else { "" }
+}
+
+/// The folder Codex writes today's conversations to: the last year, month and day there is.
+pub fn codex_day(home: str) -> str needs { std.sys.Fs } {
+    let dir: str = "$home/.codex/sessions"
+    for _ in 0..3u64 {
+        let last: str = ""
+        for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+            if e.kind is .Dir && (last.is_empty() || std.text.cmp(e.name, last) is .Greater) { last = e.name.clone() }
+        }
+        if last.is_empty() { return "" }
+        dir = "$dir/$last"
+    }
+    dir
+}
+
+pub fn codex_files(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir: str = codex_day(home)
+    let out: Vec<str> = []
+    if dir.is_empty() { return out }
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if e.name.ends_with(".jsonl") { out.push("$dir/${e.name}") } }
+    out
+}
+
+/// Whether Claude already wrote this conversation down.
+pub fn claude_knows(home: str, session: str) -> bool needs { std.sys.Fs } { !claude_file(home, session).is_empty() }
+
+/// The file of a conversation, empty when there is none yet.
+pub fn claude_file(home: str, session: str) -> str needs { std.sys.Fs } {
+    if !is_session_id(session) { return "" }
+    let root: str = "$home/.claude/projects"
+    for e in (try std.sys.Fs.list(root)).ok() ?? [] {
+        if e.kind is .Dir && ((try std.sys.Fs.exists("$root/${e.name}/$session.jsonl")).ok() ?? false) { return "$root/${e.name}/$session.jsonl" }
+    }
+    ""
+}
+
+/// The bottom terminals of a project live beside its tabs under a name of their own.
+pub fn dock_key(path: str) -> str { "dock:$path" }
+
+/// The project a tab belongs to, whether it is a tab or a bottom terminal.
+pub fn project_path(path: str) -> str { if path.starts_with("dock:") { path[5u64..path.len()].clone() } else { path.clone() } }
+
+/// What Claude is asked to tell: each event adds a line to the file of its tab. The settings go to one start only;
+/// the user's own stay as they are. A finished tool says only that it finished, not what it read.
+pub const LIVE_SCRIPT: str = r#"#!/bin/sh
+[ -n "$PARCEL_BLOOD_LIVE" ] || exit 0
+umask 077
+if [ "$1" = tool ]; then cat > /dev/null; echo '{"hook_event_name":"PostToolUse"}' >> "$PARCEL_BLOOD_LIVE"
+else x=$(cat); printf '%s\n' "$x" >> "$PARCEL_BLOOD_LIVE"; fi
+exit 0
+"#
+
+priv fn live_hook(script: str, word: str, matcher: str) -> str {
+    "[{\"matcher\":\"$matcher\",\"hooks\":[{\"type\":\"command\",\"timeout\":5,\"command\":${std.json.encode("/bin/sh '$script' $word")}}]}]"
+}
+
+pub fn live_settings(script: str, no_credits: bool) -> str {
+    let tell: str = live_hook(script, "say", "")
+    let quiet: str = if no_credits { "\"attribution\":{\"commit\":\"\",\"pr\":\"\"},\"includeCoAuthoredBy\":false," } else { "" }
+    "{$quiet\"hooks\":{\"SessionStart\":$tell,\"UserPromptSubmit\":$tell,\"PreToolUse\":${live_hook(script, "say", "AskUserQuestion|ExitPlanMode")},\"PostToolUse\":${live_hook(script, "tool", "")},\"Notification\":$tell,\"PermissionRequest\":$tell,\"Stop\":$tell}}"
+}
+
+/// What one event says: the state it leaves the agent in (0 when it changes nothing), what is asked, the conversation.
+pub struct News { live: u64 = 0, again: bool = false, ask: str = "", session: str = "", file: str = "" }
+
+priv fn word_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+/// One line, short enough for a hint.
+priv fn short(text: str) -> str {
+    let line: str = std.text.replace(text.trim(), "\n", " ")
+    if line.len() <= 160 { line } else { "${line[0u64..std.text.floor_char_boundary(line, 158)]}…" }
+}
+
+pub fn read_news(line: str) -> News {
+    let .Some(v) = (try std.json.Value.parse(line)).ok() else { return News {} }
+    let n = News { session: word_at(v, "session_id"), file: word_at(v, "transcript_path") }
+    let tool: str = word_at(v, "tool_name")
+    match word_at(v, "hook_event_name") {
+        "UserPromptSubmit" | "PostToolUse" => n.live = WORKING
+        "SessionStart" | "Stop" => n.live = DONE
+        "PreToolUse" => {
+            n.live = ASKING
+            n.ask = "Wants you to approve a plan"
+            if tool == "AskUserQuestion" {
+                n.ask = "Asks you something"
+                if v.get_view("tool_input") is .Some(i) { if i.get_view("questions") is .Some(q) { if q.at_view(0) is .Some(first) {
+                    let said: str = word_at(first, "question")
+                    if !said.is_empty() { n.ask = short(said) }
+                } } }
+            }
+        }
+        "PermissionRequest" => {
+            n.live = ASKING
+            let what: str = ""
+            if v.get_view("tool_input") is .Some(i) { what = word_at(i, "command"); if what.is_empty() { what = base_name(word_at(i, "file_path")) } }
+            n.ask = short("Needs approval: $tool $what")
+            // Claude asks for these through its approval too; the question was told already.
+            n.again = tool == "AskUserQuestion" || tool == "ExitPlanMode"
+        }
+        "Notification" => match word_at(v, "notification_type") {
+            "permission_prompt" | "elicitation_dialog" => { n.live = ASKING; n.again = true; n.ask = short(word_at(v, "message")) }
+            _ => {}
+        }
+        _ => {}
+    }
+    n
+}
+
+/// Whether Codex is in a turn, from the end of its conversation file; 0 when that part doesn't say.
+pub fn codex_live(text: str) -> u64 {
+    let live: u64 = 0
+    for line in text.split("\n") {
+        if !line.contains("\"type\":\"event_msg\"") { continue }
+        // What was said may hold the same words; the event's own name comes first.
+        let .Some(v) = (try std.json.Value.parse(line)).ok() else { continue }
+        let .Some(p) = v.get_view("payload") else { continue }
+        match word_at(p, "type") { "task_started" | "turn_started" => live = WORKING, "task_complete" | "turn_complete" | "turn_aborted" => live = DONE, _ => {} }
+    }
+    live
+}

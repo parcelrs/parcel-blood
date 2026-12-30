@@ -1,0 +1,110 @@
+/// Finds the pictures of the projects the other Parcel knows none for, one project at a time beside the window.
+namespace parcel
+
+@derive(std.Json) pub struct FaceFound { path: str, icon: str, logo: bool, at: u64 }
+@derive(std.Json) pub struct FaceBook { faces: Vec<FaceFound> }
+
+/// `book` is what was found before, shown at once; each project is looked at again once a run.
+pub struct FaceWork { q: Quiet, dir: str = "", book: Vec<FaceFound> = [], looked: Vec<str> = [], next_ns: u64 = 0, from: str = "", small: str = "" }
+
+priv fn load_faces(mut m: Model, mut side: Side, dir: str, now: u64) needs { std.sys.Fs } {
+    side.faces.dir = dir.clone()
+    if dir.is_empty() { return }
+    if (try std.sys.Fs.read_text("$dir/faces.json")).ok() is .Some(text) { if (try std.json.decode<FaceBook>(text)).ok() is .Some(b) { side.faces.book = b.faces.clone() } }
+    side.faces.next_ns = now + 2_500_000_000
+    put_faces(mut m, mut side)
+}
+
+/// Gives every project without a picture the one found for it.
+priv fn put_faces(mut m: Model, mut side: Side) needs { std.sys.Fs } {
+    for w in 0..m.workspaces.len() {
+        for k in 0..m.workspaces[w].projects.len() {
+            // What the other Parcel made may be gone with it.
+            if !m.workspaces[w].projects[k].icon.is_empty() && !there(m.workspaces[w].projects[k].icon) { m.workspaces[w].projects[k].icon = "" }
+            if !m.workspaces[w].projects[k].icon.is_empty() { continue }
+            for f in side.faces.book {
+                if f.path != m.workspaces[w].projects[k].path || f.icon.is_empty() || !there(f.icon) { continue }
+                m.workspaces[w].projects[k].icon = f.icon.clone()
+                m.workspaces[w].projects[k].logo = f.logo
+                want_in(mut side, f.icon)
+            }
+        }
+    }
+}
+
+priv fn keep_face(mut m: Model, mut side: Side, path: str, icon: str, logo: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let was: str = ""
+    for f in side.faces.book { if f.path == path { was = f.icon.clone() } }
+    side.faces.book.retain { f => f.path != path }
+    side.faces.book.push(FaceFound { path: path.clone(), icon: icon.clone(), logo, at: (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() })
+    if was == icon { return }
+    let _ = try std.sys.Fs.write_atomic("${side.faces.dir}/faces.json", std.bytes.of_str(std.json.encode(FaceBook { faces: side.faces.book.clone() })).view_of())
+    // Shown before: the new one takes its place.
+    for w in mut m.workspaces { for p in mut w.projects { if p.path == path && !was.is_empty() && p.icon == was { p.icon = "" } } }
+    put_faces(mut m, mut side)
+    m.dirty = true
+}
+
+priv fn face_due(side: Side, now: u64) -> u64 {
+    for s in side.faces.q.run { if s.fired { return now + 4_000_000 } }
+    if side.faces.q.run.is_empty() && side.faces.next_ns > 0 { std.num.max(side.faces.next_ns, now) } else { std.u64.MAX }
+}
+
+priv fn look_at_faces(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    if side.faces.dir.is_empty() { return }
+    // The list was read again, which starts from the other Parcel's pictures.
+    if m.reread { m.reread = false; put_faces(mut m, mut side) }
+    if side.faces.q.run.is_empty() {
+        if side.faces.next_ns == 0 || now < side.faces.next_ns { return }
+        for w in m.workspaces { for p in w.projects {
+            if side.faces.looked.contains(p.path) { continue }
+            let mine: bool = p.icon.is_empty() || side.faces.book.any({ f => f.path == p.path && f.icon == p.icon })
+            side.faces.looked.push(p.path.clone())
+            // The home folder isn't a project.
+            if !mine || p.path == m.home || p.path == "/" { continue }
+            if side.faces.q.start(sh, FACE_SCRIPT, [p.path.clone()], "/", "find", now) { side.faces.from = p.path.clone(); return }
+        } }
+        // Added since: looked at when the list is read again.
+        side.faces.next_ns = now + 5_000_000_000
+        return
+    }
+    if !drain(mut side.faces.q.run, mut side.faces.q.out, mut rx) { return }
+    end_session(mut side.faces.q.run, 0, false)
+    side.faces.next_ns = now + 60_000_000
+    let path: str = side.faces.from.clone()
+    if side.faces.q.what == "small" {
+        let made: str = side.faces.small.clone()
+        let done: bool = false
+        if (try std.sys.Fs.read(made)).ok() is .Some(data) { if (try image.decode(data.view_of(), image.Caps.default())).ok() is .Some(img) {
+            if (try image.png_encode(tidy_icon(img))).ok() is .Some(png) { done = (try std.sys.Fs.write_atomic(made, png.view_of())).ok() is .Some(_) }
+        } }
+        if done { keep_face(mut m, mut side, path, made, false) } else { let _ = try std.sys.Fs.remove(made); logo_for(mut m, mut side, path) }
+        return
+    }
+    let files: Vec<str> = []
+    for l in std.text.replace(std.text.replace(std.text.from_utf8_lossy(side.faces.q.out.view_of()), "\r", ""), "\x1e", "").split("\n") { if l.starts_with("./") { files.push(l[2u64..l.len()].clone()) } }
+    let icon: str = icon_in(path, files)
+    if icon.is_empty() { logo_for(mut m, mut side, path); return }
+    if icon.lower().ends_with(".svg") {
+        // One the drawing can't read gives way to the logo.
+        let fine: bool = match (try std.sys.Fs.read_text(icon)).ok() { .Some(t) => (try svg.render(std.bytes.of_str(t).view_of(), 48, 48)).ok() is .Some(_), .None => false }
+        if fine { keep_face(mut m, mut side, path, icon, false) } else { logo_for(mut m, mut side, path) }
+        return
+    }
+    let changed: u64 = match (try std.sys.Fs.stat(icon)).ok() { .Some(s) => (s.modified.ns / 1_000_000_000).to_u64(), .None => 0 }
+    side.faces.small = "${side.faces.dir}/faces/${name_sum("$icon $changed")}.png"
+    if there(side.faces.small) { let made: str = side.faces.small.clone(); keep_face(mut m, mut side, path, made, false); return }
+    if !side.faces.q.start(sh, FACE_SMALL, [icon, side.faces.small.clone()], "/", "small", now) { logo_for(mut m, mut side, path) }
+}
+
+priv fn logo_for(mut m: Model, mut side: Side, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let logo: str = side.icons.logo(stack_logo(path))
+    keep_face(mut m, mut side, path, if !logo.is_empty() && there(logo) { logo } else { "" }, true)
+}
+
+/// A file name for a text.
+pub fn name_sum(text: str) -> str {
+    let h: u64 = 5381
+    for b in std.bytes.of_str(text).view_of() { h = (h * 131 + b.to_u64()) % 1_000_000_007_000_003 }
+    "$h"
+}

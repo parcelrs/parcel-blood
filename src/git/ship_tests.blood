@@ -1,0 +1,47 @@
+/// How steps go to agents, and what a commit gets.
+namespace parcel
+
+test "a step's routing" {
+    let r = Route {}
+    assert r.whole("fix_ci").click == "prepare" && r.whole("fix_ci").cmd == "new"
+    let d = Route { click: "dialog", cmd: "dialog", agent: "agy", model: "x|y" }
+    assert d.whole("commit").mode(false) == "dialog" && d.whole("fix_ci").mode(false) == "prepare" && d.whole("fix_ci").mode(true) == "new"
+    let k = Route { agent: "codex", model: "gpt-5", click: "send", cmd: "new" }
+    assert route_from(k.packed()) == k && route_from("odd") == Route {}
+    let v = (try std.json.Value.parse("{\"settings\":{\"action_routes\":{\"commit\":{\"agent\":\"\",\"model\":\"\",\"click\":\"dialog\",\"cmd_click\":\"new\"}}},\"project_action_routes\":{\"/p\":{\"fix_ci\":{\"agent\":\"codex\",\"click\":\"send\"}}}}")).ok() ?? std.json.Value.Null
+    let all = routes_in(v)
+    assert all.lookup("commit") == .Some("||dialog|new") && all.lookup("fix_ci@/p") == .Some("codex||send|") && all.lookup("fix_ci") is .None
+}
+
+test "a routing of this project and one for all" {
+    let m = small_window()
+    let at: str = m.main_folder()
+    m.reroute("commit", "click", "dialog")
+    assert m.route("commit").click == "dialog" && m.route_here("commit") is .None
+    m.route_scope("commit", true)
+    m.reroute("commit", "click", "send")
+    assert m.route("commit").click == "send" && m.route_all("commit").click == "dialog" && m.routes.contains("commit@$at")
+    m.route_scope("commit", false)
+    assert m.route("commit").click == "dialog" && m.route_here("commit") is .None
+}
+
+test "first words as each agent takes them" {
+    assert first_words(.Agy, "agy", "hi") == "agy -i 'hi'" && first_words(.OpenCode, "opencode", "hi") == "opencode --prompt 'hi'"
+    assert first_words(.Codex, "codex", "- fix") == "codex -- '- fix'" && first_words(.Kiro, "kiro-cli", "hi") == "kiro-cli chat 'hi'" && first_words(.Claude, "claude", "it's") == "claude 'it'\\''s'"
+}
+
+test "characters that hide" {
+    assert unhidden("plain") == ("plain", 0)
+    assert unhidden("a\u{200B}b\u{00A0}c\u{202E}d") == ("ab cd", 3)
+    assert unhidden("👩\u{200D}💻 ğüş") == ("👩\u{200D}💻 ğüş", 0)
+}
+
+test "the message an agent wrote" {
+    assert parse_message("hi\x1dAdd a thing\r\n\r\nWhy.\n\nCo-Authored-By: Claude <x>\n\x1d0\x1d\x1e", "Claude Code") is .Ok(t) && t == "Add a thing\n\nWhy."
+    assert parse_message("\x1d\x1d127\x1dnot found\x1e", "Codex") is .Err(e) && e == "Codex is not installed."
+    assert parse_message("", "Codex") is .Err(f) && f == "Codex took too long."
+}
+
+test "limits almost used up" {
+    assert almost_out("claude", Quota { five: 91.2, five_at: 50, week: 12.0 }, 10).len() == 1 && almost_out("claude", Quota { five: 91.0, five_at: 5 }, 10).is_empty()
+}

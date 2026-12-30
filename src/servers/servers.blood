@@ -1,0 +1,683 @@
+/// The servers files go to: read from VS Code's `sftp.json`, a project's `.parcel/connections.json` and the
+/// connections of the other Parcel, and spoken to with the system's own ssh, sftp and curl. None of those files is
+/// ever written; what is added here has a file of its own. A typed password stays in memory.
+namespace parcel
+
+/// `kind`: "sftp", "ssh", "ftp", "ftps", "ftpsi" (TLS from the start), "webdav" or "webdavs" (over HTTPS). `file` is where it is written, `own` when that is this app's.
+pub struct Server {
+    id: str, name: str, kind: str = "sftp", host: str, port: u64 = 22, user: str = "", secret: str = "", secret_id: str = "", key: str = "", pass_id: str = "", path: str = "/"
+    context: str = "", ignore: Vec<str> = [], group: str = "", root: str = "", file: str = "", own: bool = false
+}
+
+/// One added here, as its file keeps it (the names are those of `sftp.json`). `passwordKey` names a keychain item.
+@derive(std.Json) pub struct OwnServer {
+    id: str = "", name: str = "", protocol: str = "sftp", host: str = "", port: u64 = 22, username: str = "", privateKeyPath: str = "", remotePath: str = "/", group: str = ""
+    /// The project it is for, when it isn't for all of them; the folder of it that goes there; what stays.
+    project: str = "", context: str = "", ignore: Vec<str> = []
+}
+/// `kept`: the servers whose password is in the keychain, by id. The password itself is in no file.
+@derive(std.Json) pub struct OwnServers { connections: Vec<OwnServer> = [], kept: Vec<str> = [] }
+
+pub struct Remote { name: str, path: str, dir: bool = false, link: bool = false, size: u64 = 0, at: i64 = 0, mode: str = "" }
+
+pub fn protocol_name(kind: str) -> str { match kind { "ssh" => "SSH", "ftp" => "FTP", "ftps" => "FTPS", "ftpsi" => "FTPS 990", "webdav" => "WebDAV", "webdavs" => "WebDAVS", _ => "SFTP" } }
+pub fn protocol_port(kind: str) -> u64 { match kind { "ftp" | "ftps" => 21, "ftpsi" => 990, "webdav" => 80, "webdavs" => 443, _ => 22 } }
+pub fn Server.ssh(s: Server) -> bool { s.kind == "sftp" || s.kind == "ssh" }
+pub fn Server.dav(s: Server) -> bool { s.kind == "webdav" || s.kind == "webdavs" }
+pub fn Server.line(s: Server) -> str { "${protocol_name(s.kind)} · ${if s.user.is_empty() { "" } else { "${s.user}@" }}${s.host}" }
+
+/// JSON without the comments and trailing commas editors allow in it.
+pub fn plain_json(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    let n: u64 = raw.len()
+    let i: u64 = 0
+    let quoted: bool = false
+    while i < n {
+        let c: u8 = raw[i]
+        if quoted {
+            out.push_byte(c)
+            if c == 92u8 && i + 1 < n { out.push_byte(raw[i + 1]); i += 1 } else if c == 34u8 { quoted = false }
+            i += 1
+            continue
+        }
+        if c == 47u8 && i + 1 < n && raw[i + 1] == 47u8 { while i < n && raw[i] != 10u8 { i += 1 }; continue }
+        if c == 47u8 && i + 1 < n && raw[i + 1] == 42u8 { i += 2; while i + 1 < n && !(raw[i] == 42u8 && raw[i + 1] == 47u8) { i += 1 }; i += 2; continue }
+        if c == 34u8 { quoted = true }
+        if c == 125u8 || c == 93u8 {
+            // A comma just before, with only blanks between, goes.
+            let k: u64 = out.len()
+            while k > 0 && (out.byte(k - 1) == 32u8 || out.byte(k - 1) == 10u8 || out.byte(k - 1) == 13u8 || out.byte(k - 1) == 9u8) { k -= 1 }
+            if k > 0 && out.byte(k - 1) == 44u8 { out.truncate(k - 1) }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn field_of(v: std.json.Value, over: Option<view std.json.Value>, key: str) -> Option<view std.json.Value> {
+    if over is .Some(o) { if o.get_view(key) is .Some(x) { return .Some(x) } }
+    v.get_view(key)
+}
+
+priv fn said_text(v: std.json.Value, over: Option<view std.json.Value>, key: str) -> str {
+    let .Some(x) = field_of(v, over, key) else { return "" }
+    if x.as_str() is .Some(s) { return s }
+    if x.as_u64() is .Some(n) { "$n" } else { "" }
+}
+
+priv fn read_server(v: std.json.Value, over: Option<view std.json.Value>, id: str, fallback: str) -> Option<Server> {
+    let kind: str = match said_text(v, over, "protocol").lower() {
+        "" | "sftp" => "sftp"
+        "ssh" => "ssh"
+        "ftps" => "ftps"
+        "ftps-implicit" => "ftpsi"
+        "webdav" => "webdav"
+        "webdavs" | "webdav+https" | "https" => "webdavs"
+        "ftp" => match field_of(v, over, "secure") {
+            .Some(x) => if x.as_bool() == .Some(true) { "ftps" } else { match x.as_str() ?? "" { "implicit" => "ftpsi", "explicit" | "control" => "ftps", _ => "ftp" } }
+            .None => "ftp"
+        }
+        _ => return .None
+    }
+    let host: str = said_text(v, over, "host")
+    if host.is_empty() { return .None }
+    let port: u64 = std.num.parse_u64(said_text(v, over, "port")) ?? protocol_port(kind)
+    let name: str = said_text(v, over, "name")
+    let context: str = said_text(v, over, "context")
+    if context.is_empty() { context = said_text(v, over, "localPath") }
+    let path: str = said_text(v, over, "remotePath")
+    let ignore: Vec<str> = []
+    if field_of(v, over, "ignore") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { ignore.push(s) } } } }
+    .Some(Server {
+        id: id.clone(), name: if name.is_empty() { fallback.clone() } else { name }, kind, host, port, user: said_text(v, over, "username"), secret: said_text(v, over, "password"), secret_id: said_text(v, over, "passwordKey")
+        key: said_text(v, over, "privateKeyPath"), pass_id: said_text(v, over, "passphraseKey"), path: if path.is_empty() { "/" } else { path }, context, ignore, group: said_text(v, over, "group")
+    })
+}
+
+/// The servers of one file. A project's file may give profiles: each is one more server that changes some of it.
+pub fn parse_servers(text: str, file: str, root: str) -> Vec<Server> {
+    let out: Vec<Server> = []
+    let .Some(top) = (try std.json.Value.parse(plain_json(text))).ok() else { return out }
+    let one: bool = top.is_object() && top.get_view("host") is .Some(_)
+    let n: u64 = if one { 1 } else { top.len() }
+    if !one && !top.is_array() { return out }
+    let fallback: str = if root.is_empty() { "Connection" } else { base_name(root) }
+    for i in 0..n {
+        let v: view std.json.Value = if one { top } else { match top.at_view(i) { .Some(x) => x, .None => continue } }
+        let .Some(s) = read_server(v, .None, "$file#$i", fallback) else { continue }
+        let base: str = s.name.clone()
+        s.root = root.clone()
+        s.file = file.clone()
+        out.push(move s)
+        if v.get_view("profiles") is .Some(p) {
+            if p is .Object { keys, .. } {
+                for k in 0..keys.len() {
+                    let name: str = keys.get(k).clone()
+                    let .Some(o) = p.get_view(name) else { continue }
+                    let .Some(x) = read_server(v, .Some(o), "$file#$i/$name", fallback) else { continue }
+                    x.name = "$base · $name"
+                    x.root = root.clone()
+                    x.file = file.clone()
+                    out.push(move x)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn own_server(o: OwnServer) -> Server {
+    Server { id: "own:${o.id}", name: o.name.clone(), kind: o.protocol.clone(), host: o.host.clone(), port: o.port, user: o.username.clone(), key: o.privateKeyPath.clone(), path: if o.remotePath.is_empty() { "/" } else { o.remotePath.clone() }, group: o.group.clone(), root: o.project.clone(), context: o.context.clone(), ignore: o.ignore.clone(), own: true }
+}
+
+/// The connection files of the project `$$1` and of folders up to three deep in it.
+pub const SERVERS_SCRIPT: str = r#"cd "$1" 2>/dev/null || exit 0
+find . -maxdepth 5 \( -name node_modules -o -name target -o -name vendor -o -name dist -o -name build -o -name out -o -name .git -o -name .next -o -name storage -o -name backups -o -name uploads \) -prune -o -type f \( -path '*/.vscode/sftp.json' -o -path '*/.parcel/connections.json' \) -size -200k -print 2>/dev/null | sort | head -40 | while IFS= read -r f; do printf '%s\037' "$1/${f#./}"; cat "$f"; printf '\035'; done
+printf '\036'"#
+
+pub fn parse_server_files(text: str) -> Vec<Server> {
+    let out: Vec<Server> = []
+    for part in text.split("\x1d") {
+        let f = part.split("\x1f")
+        if f.len() < 2 { continue }
+        let file: str = f[0].trim()
+        let root: str = parent_of(parent_of(file))
+        for s in parse_servers(f[1], file, root) { out.push(s.clone()) }
+    }
+    out
+}
+
+pub fn parent_of(path: str) -> str {
+    let parts = (if path.len() > 1 && path.ends_with("/") { path[0u64..(path.len() - 1u64)].clone() } else { path.clone() }).split("/")
+    if parts.len() < 2 { return "/" }
+    let out: str = ""
+    for i in 1..(parts.len() - 1) { out = "$out/${parts[i]}" }
+    if out.is_empty() { "/" } else { out }
+}
+
+pub fn joined(dir: str, name: str) -> str { if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+
+/// A path for sftp's own command lines.
+pub fn sftp_word(path: str) -> str { "\"${std.text.replace(std.text.replace(path, "\\", "\\\\"), "\"", "\\\"")}\"" }
+
+/// A path from the top for curl's address.
+pub fn url_path(path: str) -> str {
+    let out: str = ""
+    let hex: str = "0123456789ABCDEF"
+    for b in std.bytes.of_str(path) {
+        let plain: bool = b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 47u8
+        if plain { out = "$out${std.text.from_utf8_lossy([b])}" }
+        else { let (h, l): (u64, u64) = ((b / 16u8).to_u64(), (b % 16u8).to_u64()); out = "$out%${hex[h..(h + 1u64)]}${hex[l..(l + 1u64)]}" }
+    }
+    if out.starts_with("/") { "%2F${out[1u64..out.len()]}" } else { out }
+}
+
+/// Speaks to one server. `$$1` is what to do; the server and its password come in the environment, never as arguments.
+/// It prints "ok", or why not: a kind, a tab and a line; then what was asked for.
+///   list DIR · batch LINES (sftp's own) · trust (the key just shown) · put (local, its address, its first name, its name)… ·
+///   get (address, local)… · ftp COMMAND…
+pub const REMOTE_SCRIPT: str = r#"printf '\002'
+umask 077
+no() { printf '%s\037%s\036' "$1" "$2"; exit 0; }
+d=/tmp/parcel-blood-$(id -u); mkdir -p "$d" 2>/dev/null
+{ [ -d "$d" ] && [ -O "$d" ] && [ ! -L "$d" ]; } || no failed "$d isn't this user's own folder"
+case $P_HOST$P_USER in -*) no failed "This host name can't be used" ;; esac
+what=$1; shift
+ctl=$d/$(printf '%s@%s:%s' "$P_USER" "$P_HOST" "$P_PORT" | cksum | tr ' ' -)
+err=$ctl.$$; w=; trap '[ -z "$w" ] || kill $w 2>/dev/null; rm -f "$err" "$err".*' EXIT; trap 'exit 1' TERM HUP
+# While files move: who to hold or stop, and how much of the one under way was read or written.
+case $what in put|get|batch) printf '\005p%s\005' $$
+  while sleep 0.4 </dev/null >/dev/null 2>&1; do lsof -w -nP -c sftp -c curl -a -g $$ -a -d 3-40 -Fton -o -o0 2>/dev/null | awk '/^t/ {t = $0} /^o0t/ {o = substr($0, 4)} /^n/ {if (t == "tREG" && $0 !~ /\/parcel-blood-|known_hosts/) x = o} END {if (x != "") printf "\005%s\005", x}'; done 2>/dev/null & w=$! ;;
+esac
+if [ -z "$P_SECRET" ] && [ -n "$P_ITEM" ]; then P_SECRET=$(security find-generic-password -s com.insya.parcel.connections -a "$P_ITEM" -w 2>/dev/null); export P_SECRET; fi
+last() { tr -d '\r' < "$err" | grep -v '^$' | tail -1; }
+if [ "$P_KIND" = sftp ] || [ "$P_KIND" = ssh ]; then
+  known="${P_DIR:-$d}/known_hosts"
+  if [ "$what" = trust ]; then mkdir -p "${known%/*}"; cat "$ctl.scan" >> "$known" 2>/dev/null; rm -f "$ctl.scan"; what=list; fi
+  a=$1
+  set -- -o ControlPath="$ctl" -o ConnectTimeout=12 -o ServerAliveInterval=15 -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o "UserKnownHostsFile=\"$HOME/.ssh/known_hosts\" \"$known\"" -o Port="$P_PORT"
+  [ -z "$P_USER" ] || set -- "$@" -o User="$P_USER"
+  [ -z "$P_KEY" ] || { case $P_KEY in "~/"*) P_KEY=$HOME/${P_KEY#"~/"} ;; esac; [ -f "$P_KEY" ] || no failed "The key $P_KEY isn't there"; set -- "$@" -i "$P_KEY" -o IdentitiesOnly=yes; }
+  if ! ssh "$@" -O check -- "$P_HOST" 2>/dev/null; then
+    rm -f "$ctl"
+    if [ -n "$P_SECRET" ]; then
+      printf '#!/bin/sh\nprintf "%%s\\n" "$P_SECRET"\n' > "$err.ask"; chmod 700 "$err.ask"
+      SSH_ASKPASS="$err.ask" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 ssh "$@" -o NumberOfPasswordPrompts=1 -M -N -f -o ControlPersist=600 -- "$P_HOST" </dev/null >/dev/null 2>"$err"; rc=$?
+    else ssh "$@" -o BatchMode=yes -M -N -f -o ControlPersist=600 -- "$P_HOST" </dev/null >/dev/null 2>"$err"; rc=$?; fi
+    if [ $rc != 0 ]; then
+      if grep -q 'IDENTIFICATION HAS CHANGED' "$err"; then no changed "The key of $P_HOST has changed, so nothing was sent to it. If you expected this, take its old key out of known_hosts."
+      elif grep -q 'Host key verification failed\|host key is known' "$err"; then
+        ssh-keyscan -T 8 -p "$P_PORT" -- "$P_HOST" > "$ctl.scan" 2>/dev/null
+        [ -s "$ctl.scan" ] || no failed "$P_HOST didn't show its key"
+        no unknown "$(ssh-keygen -lf "$ctl.scan" 2>/dev/null | awk '{k = $NF; gsub(/[()]/, "", k); printf "%s%s %s", (NR > 1 ? "\n" : ""), k, $2}')"
+      elif grep -q 'Permission denied\|Too many authentication' "$err"; then no auth "$([ -n "$P_SECRET" ] && echo "$P_HOST didn't take this password" || echo "$P_HOST asks for a password")"
+      else no failed "$(last)"; fi
+    fi
+  fi
+  case $what in
+    list) c="-ls -lan ."; [ -z "$a" ] || c="cd $a
+$c"; a="$c
+pwd" ;;
+  esac
+  [ "$P_KIND" = sftp ] || { printf 'ok\036\036'; exit 0; }
+  printf '%s\n' "$a" | env -u LC_ALL TZ=UTC0 LANG=C LC_TIME=C LC_CTYPE=en_US.UTF-8 sftp -q -b - "$@" -- "$P_HOST" > "$err.out" 2>"$err" &
+  # What went through so far, while it goes on.
+  p=$!; n=0; so() { m=$(tr -cd '\006' < "$err.out" | wc -c | tr -d ' '); [ "$m" = "$n" ] || { n=$m; printf '\006%s\006' "$n"; }; }
+  while kill -0 $p 2>/dev/null; do sleep 0.15; so; done; so
+  if wait $p; then printf 'ok\036'; tr -d '\006' < "$err.out" | grep -v '^sftp> '; printf '\036'; else no failed "$(last)"; fi
+  exit 0
+fi
+if [ "$P_KIND" = webdav ] || [ "$P_KIND" = webdavs ]; then
+  if [ "$P_KIND" = webdavs ]; then at=https; own=443; else at=http; own=80; fi
+  h=${P_HOST#*://}; h=${h%/}; [ "$P_PORT" = $own ] || h=$(printf %s "$h" | sed "s,^[^/]*,&:$P_PORT,")
+  at=$at://$h
+  q() { printf %s "$1" | sed 's/[\\"]/\\&/g'; }
+  # Paths come as curl's FTP takes them, with the first slash written out.
+  u() { case $1 in %2F*) printf '/%s' "${1#%2F}" ;; /*) printf %s "$1" ;; *) printf '/%s' "$1" ;; esac; }
+  c() { o=$1; shift; { [ -z "$P_USER" ] || printf 'user = "%s:%s"\n' "$(q "$P_USER")" "$(q "$P_SECRET")"; } | curl -sS -K - --basic -H Expect: --connect-timeout 12 --speed-time 60 --speed-limit 1 -o "$o" -w '%{http_code}' "$@" 2>"$err"; }
+  look() { c "$err.out" -X PROPFIND -H "Depth: $1" -H 'Content-Type: application/xml; charset=utf-8' --data-binary '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>' "$at$2"; }
+  # curl's own end first, then what the server answered.
+  must() { case $1 in 0) ;; 60) no failed "The certificate of $P_HOST can't be trusted" ;; *) no failed "$(last | sed 's/^curl: ([0-9]*) //')" ;; esac
+    case $2 in 2??) ;; 401) no auth "$([ -n "$P_SECRET" ] && echo "$P_HOST didn't take this password" || echo "$P_HOST asks for a password")" ;; 403) no failed "$P_HOST doesn't allow this" ;; 404) no failed "Not found on the server" ;; 405) no failed "The server doesn't allow this here" ;; 507) no failed "There is no room left on the server" ;; 3??) no failed "The server sends this elsewhere; check the remote path and whether it needs HTTPS" ;; *) no failed "The server answered $2" ;; esac; }
+  folders() { left=${1#/}; so=; while case $left in */*) true ;; *) false ;; esac; do so=$so/${left%%/*}; left=${left#*/}; [ "$(look 0 "$so/")" = 207 ] || c /dev/null -X MKCOL "$at$so/" >/dev/null; done; }
+  case $what in
+    list) p=$(u "$1"); r=$(look 1 "${p%/}/"); must $? "$r"; [ "$r" = 207 ] || no failed "This folder isn't a WebDAV one"
+      printf 'ok\036'; tr -d '\r\036\006\002' < "$err.out"; printf '\036' ;;
+    put) n=0; while [ $# -ge 4 ]; do p=$(u "$2"); r=$(c "$err.out" -T "$1" "$at$p"); e=$?
+        case $r in 404|409) folders "$p"; r=$(c "$err.out" -T "$1" "$at$p"); e=$? ;; esac
+        if [ $e = 0 ]; then case $r in 2??) r=$(c "$err.out" -X MOVE -H "Destination: $at${p%.parcel-*}" -H 'Overwrite: T' "$at$p"); e=$? ;; esac; fi
+        case $e$r in 02??) ;; *) cp "$err" "$err.first"; c /dev/null -X DELETE "$at$p" >/dev/null; cp "$err.first" "$err"; must $e "$r" ;; esac
+        n=$((n + 1)); printf '\006%s\006' $n; shift 4; done; printf 'ok\036\036' ;;
+    get) n=0; while [ $# -ge 2 ]; do r=$(c "$2" "$at$(u "$1")"); e=$?; case $e$r in 02??) ;; *) rm -f "$2"; must $e "$r" ;; esac; n=$((n + 1)); printf '\006%s\006' $n; shift 2; done; printf 'ok\036\036' ;;
+    there) n=0; l=; [ $# -le 40 ] || { printf 'ok\036all\036'; exit 0; }
+      for f in "$@"; do r=$(look 0 "$(u "$f")"); e=$?; case $e$r in 0404|0409) ;; *) must $e "$r"; l="$l $n" ;; esac; n=$((n + 1)); done; printf 'ok\036%s\036' "$l" ;;
+    ftp) from=; for w in "$@"; do p=$(u "${w#* }"); case $w in
+        MKD*) r=$(c /dev/null -X MKCOL "$at$p/"); e=$?; [ "$r" != 405 ] || no failed "There is already something with this name" ;;
+        RNFR*) from=$p; continue ;;
+        RNTO*) r=$(c /dev/null -X MOVE -H "Destination: $at$p" -H 'Overwrite: F' "$at$from"); e=$?; [ "$r" != 412 ] || no failed "There is already something with this name" ;;
+        # A folder would go with everything in it; as on other servers, only an empty one does.
+        RMD*) r=$(look 1 "$p/"); must $? "$r"; [ "$(grep -o -i '<[a-z0-9]*:*response[ >]' "$err.out" | wc -l)" -le 1 ] || no failed "Only empty folders can be deleted"; r=$(c /dev/null -X DELETE "$at$p/"); e=$? ;;
+        *) r=$(c /dev/null -X DELETE "$at$p"); e=$? ;; esac; must $e "$r"; done; printf 'ok\036\036' ;;
+  esac
+  exit 0
+fi
+case $P_KIND in ftp) at=ftp; tls= ;; ftps) at=ftp; tls=--ssl-reqd ;; ftpsi) at=ftps; tls= ;; *) no failed "This kind of server isn't supported here" ;; esac
+if [ -z "$P_SECRET" ] && [ -n "$P_USER" ] && [ "$P_USER" != anonymous ]; then no auth "$P_HOST asks for a password"; fi
+q() { printf %s "$1" | sed 's/[\\"]/\\&/g'; }
+at=$at://$P_HOST:$P_PORT
+c() { printf 'user = "%s:%s"\n' "$(q "${P_USER:-anonymous}")" "$(q "$P_SECRET")" | curl -sS -K - --connect-timeout 12 --speed-time 60 --speed-limit 1 $tls "$@" 2>"$err"; }
+why() { case $1 in 67) no auth "$P_HOST didn't take this password" ;; 60) no failed "The certificate of $P_HOST can't be trusted" ;; *) no failed "$(last | sed 's/^curl: ([0-9]*) //')" ;; esac; }
+case $what in
+  list) c -X MLSD "$at/${1%/}/" > "$err.out"; rc=$?
+    if [ $rc != 0 ] && [ $rc != 67 ] && [ $rc != 7 ] && [ $rc != 6 ] && [ $rc != 28 ] && [ $rc != 60 ]; then c "$at/${1%/}/" > "$err.out"; rc=$?; fi
+    [ $rc = 0 ] || why $rc
+    printf 'ok\036'; tr -d '\r' < "$err.out"; printf '\036' ;;
+  put) n=0; while [ $# -ge 4 ]; do
+      c --ftp-create-dirs -T "$1" -Q "-RNFR $3" -Q "-RNTO $4" "$at/$2" >/dev/null || { rc=$?; e=$(last); cp "$err" "$err.first"; c -I -Q "DELE $3" "$at/" >/dev/null; cp "$err.first" "$err"; why $rc; }
+      n=$((n + 1)); printf '\006%s\006' $n; shift 4; done; printf 'ok\036\036' ;;
+  get) n=0; while [ $# -ge 2 ]; do c -o "$2" "$at/$1" || why $?; n=$((n + 1)); printf '\006%s\006' $n; shift 2; done; printf 'ok\036\036' ;;
+  # Which of these are there, by number; many are taken to be.
+  there) n=0; l=; [ $# -le 40 ] || { printf 'ok\036all\036'; exit 0; }
+    for f in "$@"; do c -I "$at/$f" >/dev/null; rc=$?; case $rc in 0) l="$l $n" ;; 6|7|28|60|67) why $rc ;; esac; n=$((n + 1)); done; printf 'ok\036%s\036' "$l" ;;
+  ftp) n=$#; while [ $n -gt 0 ]; do set -- "$@" -Q "$1"; shift; n=$((n - 1)); done; c -I "$@" "$at/" >/dev/null || why $?; printf 'ok\036\036' ;;
+esac"#
+
+/// A shell on a server, over the connection that is open already: host, user, port, key, folder, where the keys of servers are.
+pub const SHELL_SCRIPT: str = r#"d=/tmp/parcel-blood-$(id -u); ctl=$d/$(printf '%s@%s:%s' "$2" "$1" "$3" | cksum | tr ' ' -)
+host=$1; user=$2; port=$3; key=$4; dir=$5; known=${6:-$d}/known_hosts
+case $key in "~/"*) key=$HOME/${key#"~/"} ;; esac
+set -- -t -o ControlPath="$ctl" -o "UserKnownHostsFile=\"$HOME/.ssh/known_hosts\" \"$known\"" -p "$port"
+[ -z "$user" ] || set -- "$@" -l "$user"
+[ -z "$key" ] || set -- "$@" -i "$key" -o IdentitiesOnly=yes
+[ -n "$dir" ] || exec ssh "$@" -- "$host"
+q=$(printf %s "$dir" | sed "s/'/'\\\\''/g")
+exec ssh "$@" -- "$host" "cd '$q' 2>/dev/null; exec \"\${SHELL:-/bin/sh}\" -l""#
+
+/// What a run of `REMOTE_SCRIPT` said: "ok", or the kind of what went wrong; then its words.
+pub fn parse_remote(raw: str) -> (str, str) {
+    let after = without_signs(std.text.replace(raw, "\r", "")).split("\x02")
+    let parts = after[after.len() - 1].split("\x1e")
+    // Only the last part of what counts up is the answer.
+    let head = parts[0].split("\x06")
+    let f = head[head.len() - 1].split("\x1f")
+    if f.len() > 1 { return (f[0].trim(), f[1].trim()) }
+    if f[0].trim() == "ok" && parts.len() > 1 { return ("ok", parts[1].clone()) }
+    ("failed", "It stopped without saying why")
+}
+
+priv fn without_signs(raw: str) -> str {
+    if !raw.contains("\x05") { return raw.clone() }
+    let parts = raw.split("\x05")
+    let out: str = ""
+    for i in 0..parts.len() { if i % 2 == 0 { out = "$out${parts[i]}" } }
+    out
+}
+
+/// Who a run that moves files is, and how far into the file under way it was last.
+pub fn remote_signs(raw: str) -> (u64, u64) {
+    let parts = raw.split("\x05")
+    let (pid, at): (u64, u64) = (0, 0)
+    for i in 0..parts.len() {
+        if i % 2 == 0 || i + 1 == parts.len() { continue }
+        if parts[i].starts_with("p") { pid = std.num.parse_u64(parts[i][1u64..parts[i].len()]) ?? 0 } else { at = std.num.parse_u64(parts[i]) ?? at }
+    }
+    (pid, at)
+}
+
+/// How many files went through so far.
+pub fn remote_count(raw: str) -> u64 {
+    let parts = raw.split("\x06")
+    if parts.len() < 3 { return 0 }
+    std.num.parse_u64(parts[parts.len() - (if parts.len() % 2 == 1 { 2 } else { 3 })]) ?? 0
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "Dec 30 05:53" and "Dec 30  2025", both in UTC.
+priv fn listed_time(month: str, day: str, rest: str, now: i64) -> i64 {
+    let mo: u64 = 0
+    for i in 0..12u64 { if MONTHS[i] == month { mo = i + 1 } }
+    if mo == 0 { return 0 }
+    let d: u64 = std.num.parse_u64(day) ?? 1
+    let hm = rest.split(":")
+    if hm.len() < 2 { return (day_number("$rest-${two(mo)}-${two(d)}") ?? 0) * 86_400 }
+    let year: u64 = std.num.parse_u64(day_of(now)[0u64..4u64]) ?? 1970
+    let part: i64 = ((std.num.parse_u64(hm[0]) ?? 0) * 3600 + (std.num.parse_u64(hm[1]) ?? 0) * 60).to_i64()
+    let at: i64 = (day_number("$year-${two(mo)}-${two(d)}") ?? 0) * 86_400 + part
+    if at > now + 172_800 { (day_number("${year - 1}-${two(mo)}-${two(d)}") ?? 0) * 86_400 + part } else { at }
+}
+
+priv fn hex_half(b: u8) -> u64 { if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() } else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() } else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() } else { 99 } }
+
+/// "%C5%9F" is "ş"; anything else stays.
+pub fn url_plain(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 37u8 && i + 2 < raw.len() {
+            let (h, l): (u64, u64) = (hex_half(raw[i + 1]), hex_half(raw[i + 2]))
+            if h < 16 && l < 16 { out.push_byte((h * 16 + l).to_u8()); i += 3; continue }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// "Tue, 03 Nov 2026 10:15:00 GMT".
+pub fn http_time(text: str) -> i64 {
+    let f = text.trim().split(" ")
+    if f.len() < 5 { return 0 }
+    let mo: u64 = 0
+    for i in 0..12u64 { if MONTHS[i].lower() == f[2].lower() { mo = i + 1 } }
+    let hm = f[4].split(":")
+    if mo == 0 || hm.len() < 3 { return 0 }
+    let day: i64 = day_number("${f[3]}-${two(mo)}-${two(std.num.parse_u64(f[1]) ?? 1)}") ?? 0
+    day * 86_400 + ((std.num.parse_u64(hm[0]) ?? 0) * 3600 + (std.num.parse_u64(hm[1]) ?? 0) * 60 + (std.num.parse_u64(hm[2]) ?? 0)).to_i64()
+}
+
+/// What a WebDAV folder answered, whatever its server calls the namespace.
+priv fn parse_dav(xml: str, dir: str) -> Vec<Remote> {
+    let out: Vec<Remote> = []
+    let own: str = trim_slash(dir)
+    let e = Remote { name: "", path: "" }
+    let href: str = ""
+    for part in xml.split("<") {
+        let end: u64 = part.len()
+        for i in 0..part.len() { if part.byte(i) == 62u8 { end = i; break } }
+        if end == part.len() { continue }
+        let inside: str = part[0u64..end].lower()
+        let bits = inside.split(" ")
+        let tag: str = bits[0].trim()
+        let closes: bool = tag.starts_with("/")
+        if tag.ends_with("/") { tag = tag[0u64..(tag.len() - 1u64)].clone() }
+        let words = tag.split(":")
+        let name: str = std.text.replace(words[words.len() - 1], "/", "")
+        let after: str = part[(end + 1u64)..part.len()].trim()
+        let said: str = std.text.replace(std.text.replace(std.text.replace(after, "&lt;", "<"), "&gt;", ">"), "&amp;", "&")
+        if closes {
+            if name != "response" { continue }
+            // The address may be whole or from the top.
+            let path: str = href.clone()
+            let halves = href.split("://")
+            if halves.len() > 1 { let rest = halves[1].split("/"); path = ""; for k in 1..rest.len() { path = "$path/${rest[k]}" } }
+            path = trim_slash(url_plain(path))
+            let names = path.split("/")
+            e.name = names[names.len() - 1].clone()
+            if path != own && !e.name.is_empty() && e.name != "." && e.name != ".." && !e.name.contains("\n") { e.path = joined(dir, e.name); out.push(e.clone()) }
+            continue
+        }
+        match name {
+            "response" => { e = Remote { name: "", path: "" }; href = "" }
+            "href" => if href.is_empty() { href = said }
+            "collection" => e.dir = true
+            "getcontentlength" => e.size = std.num.parse_u64(said) ?? 0
+            "getlastmodified" => e.at = http_time(said)
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn trim_slash(path: str) -> str { let p: str = path.clone(); while p.ends_with("/") { p = p[0u64..(p.len() - 1u64)].clone() }; p }
+
+/// A folder's entries and the folder itself, folders first. A name that could lead elsewhere is left out.
+pub fn parse_listing(text: str, asked: str, now: i64) -> (str, Vec<Remote>) {
+    if text.trim().starts_with("<") { return (asked.clone(), parse_dav(text, asked)) }
+    let out: Vec<Remote> = []
+    let dir: str = asked.clone()
+    let lines = text.split("\n")
+    for l in lines { if l.starts_with("Remote working directory: ") { dir = l[26u64..l.len()].trim() } }
+    for l in lines {
+        if l.is_empty() || l.starts_with("Remote working directory: ") || l.starts_with("total ") { continue }
+        let e = Remote { name: "", path: "" }
+        let eq: Vec<str> = l.split(";")
+        if eq.len() > 1 && l.contains("=") && !l.starts_with("-") && !l.starts_with("d") && !l.starts_with("l") {
+            // "type=file;size=3;modify=20261230055300; name"
+            let facts: Vec<str> = l.split("; ")
+            if facts.len() < 2 { continue }
+            e.name = l[(facts[0].len() + 2u64)..l.len()].clone()
+            for f in facts[0].lower().split(";") {
+                let kv = f.split("=")
+                if kv.len() < 2 { continue }
+                match kv[0] {
+                    "type" => { e.dir = kv[1] == "dir"; e.link = kv[1].contains("link"); if kv[1] == "cdir" || kv[1] == "pdir" { e.name = "." } }
+                    "size" => e.size = std.num.parse_u64(kv[1]) ?? 0
+                    "modify" => if kv[1].len() >= 12 {
+                        let t: str = kv[1].clone()
+                        e.at = (day_number("${t[0u64..4u64]}-${t[4u64..6u64]}-${t[6u64..8u64]}") ?? 0) * 86_400 + ((std.num.parse_u64(t[8u64..10u64]) ?? 0) * 3600 + (std.num.parse_u64(t[10u64..12u64]) ?? 0) * 60).to_i64()
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            // "drwxr-xr-x    ? 501 20   96 Dec 30 05:53 a dir"
+            let raw = std.bytes.of_str(l)
+            let f: Vec<str> = []
+            let at: u64 = 0
+            while f.len() < 8 && at < raw.len() {
+                while at < raw.len() && raw[at] == 32u8 { at += 1 }
+                let from: u64 = at
+                while at < raw.len() && raw[at] != 32u8 { at += 1 }
+                f.push(l[from..at].clone())
+            }
+            if f.len() < 8 || at + 1 >= raw.len() || f[0].len() < 10 { continue }
+            e.name = l[(at + 1u64)..l.len()].clone()
+            e.dir = f[0].starts_with("d")
+            e.link = f[0].starts_with("l")
+            e.mode = octal(f[0])
+            if e.link { e.name = e.name.split(" -> ")[0].clone() }
+            e.size = std.num.parse_u64(f[4]) ?? 0
+            e.at = listed_time(f[5], f[6], f[7], now)
+        }
+        if e.name.starts_with("./") { e.name = e.name[2u64..e.name.len()].clone() }
+        if e.name.is_empty() || e.name == "." || e.name == ".." || e.name.contains("/") { continue }
+        e.path = joined(dir, e.name)
+        out.push(move e)
+    }
+    (dir, move out)
+}
+
+/// Sorted by name (0), size (1) or time (2); folders stay together at the top.
+pub fn sort_remote(mut list: Vec<Remote>, by: u64, up: bool, folders: bool) {
+    list.sort_by { a, b =>
+        if folders && a.dir != b.dir { return if a.dir { .Less } else { .Greater } }
+        let less: bool = match by { 1 => a.size < b.size, 2 => a.at < b.at, _ => a.name.lower() < b.name.lower() }
+        let more: bool = match by { 1 => a.size > b.size, 2 => a.at > b.at, _ => a.name.lower() > b.name.lower() }
+        if less == more { if a.name < b.name { .Less } else { .Greater } } else if less == up { .Less } else { .Greater }
+    }
+}
+
+pub fn size_text(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let v: f64 = n.to_f64()
+    let unit: u64 = 0
+    while v >= 1024.0 && unit < 4 { v /= 1024.0; unit += 1 }
+    let tenths: u64 = (v * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10} ${match unit { 1 => "KB", 2 => "MB", 3 => "GB", _ => "TB" }}"
+}
+
+pub fn age_text(at: i64, now: i64) -> str {
+    if at <= 0 { return "" }
+    let s: i64 = std.num.max(now - at, 0)
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60}m ago" } else if s < 86_400 { "${s / 3600}h ago" } else if s < 2_592_000 { "${s / 86_400}d ago" } else { "${s / 2_592_000}mo ago" }
+}
+
+/// One file on its way: where it is here, where it goes, and its path below the folder both share.
+pub struct Send { local: str, remote: str, rel: str, mode: str = "", size: u64 = 0, there: bool = false }
+
+priv const NEVER: [str; 5] = [".git", ".vscode", ".stackerftp", ".stackerconnect", ".parcel"]
+priv const SELDOM: [str; 4] = ["node_modules", ".DS_Store", ".idea", "Thumbs.db"]
+
+/// Whether `text` fits `glob`: `*` within a name, `**` across folders, `?` one letter.
+pub fn fits(glob: [u8], text: [u8]) -> bool {
+    if glob.len() == 0 { return text.len() == 0 }
+    if glob[0] == 42u8 {
+        let deep: bool = glob.len() > 1 && glob[1] == 42u8
+        let rest: [u8] = glob[(if deep { 2u64 } else { 1u64 })..glob.len()]
+        // "**/" also stands for no folder at all.
+        if deep && rest.len() > 0 && rest[0] == 47u8 { if fits(rest[1u64..rest.len()], text) { return true } }
+        for i in 0..=text.len() {
+            if fits(rest, text[i..text.len()]) { return true }
+            if i < text.len() && !deep && text[i] == 47u8 { return false }
+        }
+        return false
+    }
+    if text.len() == 0 || (glob[0] != text[0] && !(glob[0] == 63u8 && text[0] != 47u8)) { return false }
+    fits(glob[1u64..glob.len()], text[1u64..text.len()])
+}
+
+/// Left out of transfers: by the server's own list or the usual one, and always what git and editors keep.
+pub fn Server.ignores(s: Server, rel: str) -> bool {
+    let list: Vec<str> = s.ignore.clone()
+    if list.is_empty() { for x in SELDOM { list.push(x.clone()) } }
+    for x in NEVER { list.push(x.clone()) }
+    let text = std.bytes.of_str(rel)
+    for x in list {
+        let g: str = x.trim()
+        while g.starts_with("/") { g = g[1u64..g.len()].clone() }
+        while g.ends_with("/") { g = g[0u64..(g.len() - 1u64)].clone() }
+        if g.is_empty() { continue }
+        for form in [g.clone(), "**/$g", "$g/**", "**/$g/**"] { if fits(std.bytes.of_str(form), text) { return true } }
+    }
+    false
+}
+
+/// Files that hold keys or passwords by their name: asked about before they go anywhere.
+pub fn is_secret(rel: str) -> bool {
+    let n: str = base_name(rel).lower()
+    n.starts_with(".env") || n.ends_with(".pem") || n.ends_with(".key") || n.starts_with("id_rsa") || n.starts_with("id_ed25519") || n == "sftp.json" || n.contains("secret") || n == ".htpasswd"
+}
+
+/// The folder here that the server's path stands for. Empty when it lies outside the project.
+pub fn Server.local(s: Server, project: str) -> str {
+    let base: str = if s.root.is_empty() { project.clone() } else { s.root.clone() }
+    let at: str = s.context.trim()
+    let whole: str = if at.is_empty() { base } else if at.starts_with("$project/") || at == project { at } else { "$base/$at" }
+    let parts: Vec<str> = []
+    for x in whole.split("/") { if x == ".." { let _ = try parts.pop() } else if !x.is_empty() && x != "." { parts.push(x.clone()) } }
+    let out: str = ""
+    for x in parts { out = "$out/$x" }
+    if out == project || out.starts_with("$project/") { out } else { "" }
+}
+
+pub const UPLOADS: u64 = 1000
+
+/// Every file of `paths` (folders with all that is in them) that goes to the server; links and what is ignored stay.
+pub fn plan_upload(s: Server, project: str, paths: Vec<str>) -> Result<Vec<Send>, str> needs { std.sys.Fs } {
+    let root: str = s.local(project)
+    if root.is_empty() { return .Err("The local folder of this server is outside the project") }
+    let out: Vec<Send> = []
+    let left: Vec<str> = paths.clone()
+    while !left.is_empty() {
+        let .Some(p) = left.try_remove(left.len() - 1) else { break }
+        if !p.starts_with("$root/") { continue }
+        let rel: str = p[(root.len() + 1u64)..p.len()].clone()
+        if s.ignores(rel) || rel.contains("\n") { continue }
+        if (try std.sys.Fs.read_link(p)).ok() is .Some(_) { continue }
+        let .Some(st) = (try std.sys.Fs.stat(p)).ok() else { continue }
+        if st.kind is .Dir { for e in (try std.sys.Fs.list(p)).ok() ?? [] { left.push("$p/${e.name}") }; continue }
+        if !(st.kind is .File) { continue }
+        out.push(Send { local: p.clone(), remote: joined(s.path, rel), rel, size: st.len })
+        if out.len() > UPLOADS { return .Err("That is more than $UPLOADS files. Upload smaller folders.") }
+    }
+    if out.is_empty() { return .Err("Nothing there to upload: it is ignored, a link, or outside ${short_path(root, "")}") }
+    out.sort_by { a, b => if a.rel < b.rel { .Less } else { .Greater } }
+    .Ok(move out)
+}
+
+/// The commands that ask which of these are on the server already.
+pub fn there_lines(list: Vec<Send>) -> str {
+    let out: str = ""
+    for x in list { out = "$out-ls -ln ${sftp_word(x.remote)}\n" }
+    out
+}
+
+/// "-rwxr-xr-x" as "755".
+pub fn octal(text: str) -> str {
+    let out: str = ""
+    for k in 0..3u64 {
+        let n: u64 = 0
+        for b in 0..3u64 { n = n * 2 + (if text.byte(1 + k * 3 + b) == 45u8 || text.byte(1 + k * 3 + b) == 83u8 || text.byte(1 + k * 3 + b) == 84u8 { 0 } else { 1 }) }
+        out = "$out$n"
+    }
+    out
+}
+
+/// The files an answer to `there_lines` shows, by path, with their rights.
+pub fn modes_of(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for l in text.split("\n") {
+        if !l.starts_with("-") || l.len() < 12 { continue }
+        let raw = std.bytes.of_str(l)
+        // The path begins after the eighth word.
+        let at: u64 = 0
+        for _ in 0..8u64 { while at < raw.len() && raw[at] == 32u8 { at += 1 }; while at < raw.len() && raw[at] != 32u8 { at += 1 } }
+        if at + 1 < l.len() { out.insert(l[(at + 1u64)..l.len()].clone(), octal(l[0u64..10u64])) }
+    }
+    out
+}
+
+/// Why this can't be a server; empty when it can.
+pub fn bad_server(host: str, port: str, user: str) -> str {
+    if host.is_empty() { return "It needs a host" }
+    let odd: bool = host.starts_with("-") || user.starts_with("-")
+    for b in std.bytes.of_str(host) { if !(b >= 48u8 && b <= 58u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 45u8 || b == 46u8 || b == 95u8 || b >= 0x80u8) { odd = true } }
+    for b in std.bytes.of_str(user) { if b < 32u8 { odd = true } }
+    if odd { return "This host or user name can't be used" }
+    if !port.is_empty() { let n: u64 = std.num.parse_u64(port) ?? 0; if n == 0 || n > 65_535 { return "The port is a number up to 65535" } }
+    ""
+}
+
+/// The hosts of an ssh config that stand for one server; patterns are left out.
+pub fn parse_ssh_config(text: str) -> Vec<OwnServer> {
+    let out: Vec<OwnServer> = []
+    let open: bool = false
+    for line in text.split("\n") {
+        let l: str = std.text.replace(std.text.replace(line.trim(), "\t", " "), "=", " ")
+        if l.is_empty() || l.starts_with("#") { continue }
+        let key: str = l.split(" ")[0].lower()
+        let value: str = std.text.replace(l[key.len()..l.len()].trim(), "\"", "")
+        if key == "host" || key == "match" {
+            open = key == "host" && !value.is_empty() && !value.contains("*") && !value.contains("?") && !value.contains("!")
+            if open { let name: str = value.split(" ")[0].clone(); out.push(OwnServer { name: name.clone(), host: name }) }
+            continue
+        }
+        if !open { continue }
+        let i: u64 = out.len() - 1
+        match key { "hostname" => out[i].host = value, "user" => out[i].username = value, "port" => out[i].port = std.num.parse_u64(value) ?? 22, "identityfile" => out[i].privateKeyPath = value, _ => {} }
+    }
+    out.retain { o => bad_server(o.host, "${o.port}", o.username).is_empty() && o.host != "github.com" && o.host != "gitlab.com" }
+    out
+}
+
+/// Each file under a name of its own first and moved over the old one when it is whole; the folders it needs first.
+pub fn put_lines(s: Server, list: Vec<Send>, mark: str) -> str {
+    let out: str = ""
+    let made: Map<str, bool> = Map.new()
+    let base: str = if s.path == "/" { "" } else if s.path.ends_with("/") { s.path[0u64..(s.path.len() - 1u64)].clone() } else { s.path.clone() }
+    for x in list {
+        let dir: str = parent_of(x.remote)
+        if dir.starts_with("$base/") && !made.contains(dir) {
+            let at: str = base.clone()
+            let below: str = dir[(base.len() + 1u64)..dir.len()].clone()
+            for part in below.split("/") {
+                at = "$at/$part"
+                if !made.contains(at) { made.insert(at.clone(), true); out = "$out-mkdir ${sftp_word(at)}\n" }
+            }
+        }
+        let first: str = "${x.remote}.parcel-$mark"
+        out = "${out}put ${sftp_word(x.local)} ${sftp_word(first)}\n${if x.mode.is_empty() { "" } else { "-chmod ${x.mode} ${sftp_word(first)}\n" }}rename ${sftp_word(first)} ${sftp_word(x.remote)}\n!printf '\\006'\n"
+    }
+    out
+}
+
+pub fn put_words(list: Vec<Send>, mark: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in list { let first: str = "${x.remote}.parcel-$mark"; out.push(x.local.clone()); out.push(url_path(first)); out.push(move first); out.push(x.remote.clone()) }
+    out
+}

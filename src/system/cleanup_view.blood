@@ -1,0 +1,148 @@
+/// The Disk page: how full the disk is, the developer caches and the projects' build output by size, and cleaning what
+/// was ticked after a question.
+namespace parcel
+
+fn known(j: Junk) -> u64 { if j.size > 0 { j.size.to_u64() } else { 0 } }
+
+priv fn draw_disk(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let (_, _, pw, ph) = m.pane()
+    let _ = ph
+    let w: f32 = std.num.min(pw, 1000.0) - 48.0
+    let d = m.disk
+    let busy: bool = d.busy()
+    let could: u64 = 0
+    for j in d.items { if !j.needed { could += known(j) } }
+    v.scroll("disk", ui.Box { w: .Fill, h: .Fill, gap: 16.0, align: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.col("head", ui.Box { w: fixed(w), gap: 12.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { radius: 12.0, border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+            let used: u64 = d.total.saturating_sub(d.free)
+            v.row("r", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.row("i", ui.Box { w: fixed(36.0), h: fixed(36.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 9.0, bg: .Some(p.strong) }) }) { mut v => lucide(m, mut v, "i", "hard-drive", 18.0, 18.0, "i") }
+                v.col("t", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text_box("a", if d.total > 0 { "${size_text(d.free)} free" } else { "Disk" }, .Fill, .Hug, ink(mut v, p.text, 19.0, ui.FACE_BOLD))
+                    v.text_box("b", if d.total > 0 { "${size_text(used)} used of ${size_text(d.total)}" } else if busy { "Reading the disk…" } else { "Couldn't read the disk's size" }, .Fill, .Hug, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+                }
+                if busy { ui.kit.spinner(mut v, "s", 12.0, p.icon); v.text("w", "Scanning…", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+                else { v.text("n", size_text(could), ink(mut v, p.success, 13.0, ui.FACE_BOLD)); v.text("w", "reclaimable", ink(mut v, p.muted, 13.0, ui.FACE_REGULAR)) }
+                icon_button(m, mut v, p, "again", "refresh-cw", "Scan again", 24.0, .Disk(.Scan))
+            }
+            v.row("bar", ui.Box { h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.strong), clip_children: true }) }) { mut v =>
+                if d.total > 0 {
+                    let inner: f32 = w - 34.0
+                    let full: f32 = used.to_f32() / d.total.to_f32()
+                    let part: f32 = std.num.min(could, used).to_f32() / d.total.to_f32()
+                    v.rect("u", ui.Box { w: fixed(std.num.max((full - part) * inner, 0.5)), h: fixed(6.0), style: v.style(ui.Style { bg: .Some(if full > 0.92 { p.danger } else if full > 0.82 { p.warning } else { ui.Color.with_alpha(p.text, 0.7) }) }) })
+                    v.rect("c", ui.Box { w: fixed(std.num.max(part * inner, 0.5)), h: fixed(6.0), style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(p.success, 0.7)) }) })
+                }
+            }
+        }
+        disk_part(m, p, w, false, "Developer caches", "No developer caches found.", mut v)
+        disk_part(m, p, w, true, "Project build output", "No build output found in this workspace's projects.", mut v)
+        v.row("foot", ui.Box { w: fixed(w), gap: 12.0, align: .Center }) { mut v =>
+            let sum: u64 = 0
+            for j in d.items { if d.picked.contains(j.key) { sum += known(j) } }
+            let n: u64 = d.picked.len()
+            v.text_box("t", if n == 0 { "Tick rows to clean several at once. Nothing is deleted without asking." } else { "$n ticked · deleted for good, not moved to the Trash" }, .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+            text_button(mut v, p, "go", "Clean selected (${size_text(sum)})", true, n > 0, .Disk(.AskPicked))
+        }
+    }
+}
+
+priv fn disk_part(m: Model, p: Palette, w: f32, project: bool, title: str, empty: str, mut v: ui.View<Msg>) {
+    let d = m.disk
+    let rows: Vec<u64> = []
+    let (total, busy): (u64, bool) = (0, !d.listed)
+    for i in 0..d.items.len() { if d.items[i].project == project { rows.push(i); total += known(d.items[i]); if !d.items[i].measured() || d.items[i].cleaning { busy = true } } }
+    let list = d.items
+    rows.sort_by { a, b =>
+        let (x, y): (u64, u64) = (known(list[a]), known(list[b]))
+        if x != y { return if x > y { .Less } else { .Greater } }
+        let (i, j): (bool, bool) = (list[a].measured(), list[b].measured())
+        if i != j { return if i { .Less } else { .Greater } }
+        if list[a].key < list[b].key { .Less } else { .Greater }
+    }
+    let can = d.pickable(project)
+    let all: bool = !can.is_empty() && !can.any({ k => !d.picked.contains(k) })
+    v.col(if project { "projects" } else { "caches" }, ui.Box { w: fixed(w), style: v.style(ui.Style { radius: 12.0, border_w: 1.0, border: .Some(p.border), clip_children: true }) }) { mut v =>
+        v.row("h", ui.Box { h: fixed(40.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.row("all", ui.Box { w: fixed(14.0), h: fixed(14.0), style: v.style(ui.Style { opacity: if can.is_empty() { 0.35 } else { 1.0 } }) }) { mut v =>
+                if !can.is_empty() { v.on_click(.Disk(.All(project))); v.describe_label(if all { "Tick none" } else { "Tick all" }) }
+                tick_box(m, p, mut v, all)
+            }
+            v.text("t", title, ink(mut v, p.text, 13.0, ui.FACE_BOLD))
+            v.text("n", "${rows.len()}", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+            v.spacer("s", .Fill, fixed(1.0))
+            if busy { ui.kit.spinner(mut v, "b", 12.0, p.icon) }
+            v.text("z", size_text(total), ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+        }
+        if rows.is_empty() && d.listed {
+            v.rect("l", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+            v.row("none", ui.Box { h: fixed(40.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => v.text("t", empty, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) }
+        }
+        // Past the biggest ones there is little left to win, and thousands of rows would only slow the page.
+        let most: u64 = std.num.min(rows.len(), 150)
+        for k in 0..most {
+            let j = d.items[rows[k]]
+            let on: bool = d.picked.contains(j.key)
+            v.rect("l${j.key}", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+            let id: ui.Id = v.scope_id().child(j.key)
+            let over: bool = v.hover_within(id)
+            v.stack(j.key, ui.Box { h: fixed(46.0), style: v.style(ui.Style { bg: if on { .Some(p.card_hover) } else { .None }, hover_bg: if j.cleaning { .None } else { .Some(p.card_hover) }, opacity: if j.cleaning { 0.6 } else { 1.0 } }) }) { mut v =>
+                if !j.cleaning { v.on_click(.Disk(.Pick(j.key.clone()))) }
+                v.describe_label(j.label)
+                v.row("r", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    tick_box(m, p, mut v, on)
+                    v.col("t", ui.Box { gap: 4.0 }) { mut v =>
+                        v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("t", j.label, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                            if j.needed { v.row("need", ui.Box { w: .Hug, h: fixed(16.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.with_alpha(p.warning, 0.14)) }) }) { mut v => v.text("t", "needed to run", ink(mut v, p.warning, 10.5, ui.FACE_REGULAR)) } }
+                            v.text_box("w", j.note, .Fill, .Hug, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR))
+                        }
+                        v.text_box("d", if j.error.is_empty() { j.detail } else { j.error }, .Fill, .Hug, ink(mut v, if j.error.is_empty() { p.faint } else { p.warning }, 11.5, ui.FACE_REGULAR))
+                    }
+                    v.row("at", ui.Box { w: fixed(90.0), align: .Center }) { mut v => v.text("t", if j.cleaning { "Cleaning…" } else { age_text(j.at, m.clock) }, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+                    v.row("z", ui.Box { w: fixed(76.0), align: .Center, justify: .End }) { mut v =>
+                        if j.cleaning || !j.measured() { ui.kit.spinner(mut v, "s", 12.0, p.icon) }
+                        else { v.text("t", if j.size < 0 { "—" } else { size_text(known(j)) }, ink(mut v, if j.size <= 0 { p.faint } else { p.text }, 13.0, ui.FACE_REGULAR)) }
+                    }
+                }
+                if over && !j.cleaning && j.measured() { over_end(mut v, p.card_hover, 0.0) { mut v => icon_button(m, mut v, p, "x", "trash", "Clean…", 20.0, .Disk(.Ask(j.key.clone()))) } }
+            }
+        }
+        if rows.len() > most { v.row("more", ui.Box { h: fixed(34.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => v.text("t", "${rows.len() - most} smaller ones aren't shown", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) } }
+    }
+}
+
+/// What the question lists: each thing that goes, how big it is, and how it comes back.
+priv fn draw_going(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let docker: bool = false
+    v.col("going", ui.Box { w: fixed(w), style: v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.border), clip_children: true }) }) { mut v =>
+        let first: bool = true
+        for key in m.disk.asking {
+            let .Some(i) = m.disk.at(key) else { continue }
+            let j = m.disk.items[i]
+            if j.wipe == "docker" { docker = true }
+            if !first { v.rect("l$key", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) }) }
+            first = false
+            v.col("g$key", ui.Box { gap: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                v.row("a", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("t", j.label, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                    v.text("z", if j.size < 0 { "—" } else { size_text(known(j)) }, ink(mut v, p.muted, 13.0, ui.FACE_REGULAR))
+                }
+                v.text_box("d", j.detail, .Fill, .Hug, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR))
+                let how: str = match j.wipe { "docker" => "Runs docker system prune -af. ", "simulators" => "Runs xcrun simctl delete unavailable. ", "go-mod" => "Runs go clean -modcache. ", "go-build" => "Runs go clean -cache. ", "empty" => "Emptied, the folder stays. ", _ => "" }
+                v.text_box("h", "$how${j.note}", fixed(w - 26.0), .Hug, prose(mut v, if j.needed { p.warning } else { p.muted }, 11.5, ui.FACE_REGULAR, 16.0))
+            }
+        }
+    }
+    if docker {
+        v.row("vol", ui.Box { gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            v.on_click(.Disk(.Volumes))
+            v.describe_label("Also remove unused volumes")
+            tick_box(m, p, mut v, m.disk.volumes)
+            v.col("t", ui.Box { gap: 6.0 }) { mut v =>
+                v.text("a", "Also remove unused volumes", ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                v.text("b", "Data in volumes no container uses is lost.", ink(mut v, p.warning, 11.5, ui.FACE_REGULAR))
+            }
+        }
+    }
+}

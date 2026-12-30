@@ -1,0 +1,18 @@
+namespace parcel
+
+test "a dropped path is typed so the shell reads it back whole" {
+    assert typed_path("/tmp/a-1_b.png") == "/tmp/a-1_b.png"
+    assert typed_path("/Users/me/Screen Shot (2).png") == "/Users/me/Screen\\ Shot\\ \\(2\\).png"
+    assert typed_path("/a/$$HOME;rm 'x'") == "/a/\\$$HOME\\;rm\\ \\'x\\'" && typed_path("/a/ş ü") == "/a/ş\\ ü"
+    assert typed_path("/a/b\nc") == "'/a/b\nc'"
+}
+
+test "what the window says of a drag" {
+    let (phase, d) = read_drop("2\x1f10.5\x1f20\x1e/a/b c\x1e/d")
+    assert phase == 2 && d.x == 10.5 && d.y == 20.0 && d.paths.len() == 2 && d.paths[0] == "/a/b c"
+    assert read_drop("").0 == 0 && read_drop("junk").0 == 0
+}
+
+test "nothing that is there is ever replaced" {
+    assert free_name("a.txt", ["b"]) == "a.txt" && free_name("a.txt", ["a.txt"]) == "a copy.txt" && free_name("a.txt", ["a.txt", "a copy.txt"]) == "a copy 2.txt"
+}

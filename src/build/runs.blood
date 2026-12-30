@@ -1,0 +1,320 @@
+/// A project's tests, after the Rust Parcel's `testrun`: which command runs them, and what its output says. Cargo's is
+/// read test by test; the other tools give their summary and the lines that name what failed. No drawing here.
+namespace parcel
+
+@derive(std.Eq) pub enum Runner { Cargo, Node, Go, Pytest }
+
+/// What runs a project's tests; an empty line when there is nothing to run.
+pub struct TestPlan { runner: Runner = .Cargo, line: str = "" }
+
+/// Only Cargo can be told which tests to run by name.
+pub fn TestPlan.narrows(p: TestPlan) -> bool { p.runner == .Cargo }
+
+@derive(std.Eq) pub enum Ended { Passed, Failed, Ignored }
+
+pub struct TestCase {
+    name: str
+    /// The test program it ran in, or the file for other tools.
+    suite: str = ""
+    ended: Ended
+    /// What a failed one printed, and where it panicked as the tool wrote it (line 0: unknown).
+    output: str = ""
+    file: str = ""
+    line: u64 = 0
+}
+
+pub struct TestReport {
+    cases: Vec<TestCase> = []
+    /// Passed, failed and ignored, when the tool only gives these.
+    totals: Option<(u64, u64, u64)> = Option.None
+    /// How many Cargo said it would run.
+    expected: u64 = 0
+    /// Nothing ran, or a program died: the lines that say why.
+    problem: str = ""
+}
+
+pub fn TestReport.counts(r: TestReport) -> (u64, u64, u64) {
+    if r.totals is .Some(t) { return (t.0, t.1, t.2) }
+    let (a, b, c) = (0u64, 0u64, 0u64)
+    for k in r.cases { match k.ended { .Passed => a += 1, .Failed => b += 1, .Ignored => c += 1 } }
+    (a, b, c)
+}
+
+/// "2 failed · 248 passed · 3 ignored", only what there is.
+pub fn counts_text(r: TestReport) -> str {
+    let (passed, failed, ignored) = r.counts()
+    let parts: Vec<str> = []
+    if failed > 0 { parts.push("$failed failed") }
+    if passed > 0 || failed == 0 { parts.push("$passed passed") }
+    if ignored > 0 { parts.push("$ignored ignored") }
+    std.text.join(parts, " · ")
+}
+
+/// The project's test command, from what is in its folder: Cargo, a `test` script, Go, pytest.
+pub fn find_tests(dir: str) -> TestPlan needs { std.sys.Fs } {
+    if holds(dir, "Cargo.toml") { return TestPlan { runner: .Cargo, line: "cargo test" } }
+    if holds(dir, "package.json") && has_script(text_in(dir, "package.json")) {
+        return TestPlan { runner: .Node, line: if holds(dir, "pnpm-lock.yaml") { "pnpm test" } else if holds(dir, "yarn.lock") { "yarn test" } else if holds(dir, "bun.lockb") || holds(dir, "bun.lock") { "bun run test" } else { "npm test" } }
+    }
+    if holds(dir, "go.mod") { return TestPlan { runner: .Go, line: "go test ./..." } }
+    if holds(dir, "pytest.ini") || holds(dir, "conftest.py") || text_in(dir, "pyproject.toml").contains("[tool.pytest") || text_in(dir, "tox.ini").contains("[pytest]") || text_in(dir, "setup.cfg").contains("[tool:pytest]") {
+        return TestPlan { runner: .Pytest, line: "python3 -m pytest -q -rfE" }
+    }
+    TestPlan {}
+}
+
+priv fn holds(dir: str, f: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("$dir/$f")).ok() ?? false }
+priv fn text_in(dir: str, f: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text("$dir/$f")).ok() ?? "" }
+
+/// `npm init` leaves a script that only says there are no tests.
+pub fn has_script(json: str) -> bool {
+    let .Some(root) = (try std.json.Value.parse(json)).ok() else { return false }
+    let .Some(scripts) = (try root.get("scripts")).ok() else { return false }
+    let run: str = text_at(scripts, "test").trim()
+    !run.is_empty() && !run.contains("no test specified")
+}
+
+/// One argument for the shell, whatever is in it.
+pub fn quoted(arg: str) -> str { "'${std.text.replace(arg, "'", "'\\''")}'" }
+
+/// The plan's line; with `only`, narrowed to those tests where the tool can.
+pub fn tests_line(plan: TestPlan, only: Vec<str>) -> str {
+    if only.is_empty() || !plan.narrows() { return plan.line.clone() }
+    let out: str = "${plan.line} -- --exact"
+    for n in only { out = "$out ${quoted(n)}" }
+    out
+}
+
+/// What the login shell runs: gently on the machine, with nothing to read from, and through a pipe so the tool doesn't
+/// draw for a terminal. How it ended comes last, after \x1e.
+pub fn tests_script(line: str) -> str {
+    "export PATH=\"$$PATH:$$HOME/.cargo/bin:$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin\"; { nice -n 10 $line; printf '\\036%d\\n' $$?; } 2>&1 </dev/null | cat"
+}
+
+/// Without a terminal's colours; of a line drawn over itself, the last drawing.
+pub fn plain_line(raw: str) -> str {
+    let s: str = std.text.trim_end(raw)
+    if s.contains("\r") { let parts = s.split("\r"); s = parts[parts.len() - 1].clone() }
+    if !s.contains("\x1b") { return s }
+    let out: str = ""
+    let parts = s.split("\x1b")
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        if i == 0 || !part.starts_with("[") { out = "$out$part"; continue }
+        let end: u64 = std.text.find_byte_from(part, 1, { b => b >= 64u8 && b <= 126u8 }) ?? part.len()
+        if end + 1 < part.len() { out = "$out${part[(end + 1u64)..part.len()]}" }
+    }
+    out
+}
+
+priv fn past(s: str, prefix: str) -> Option<str> { if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()].clone()) } else { .None } }
+
+/// The number written just before `word` ("2 failed" is 2), 0 when there is none.
+pub fn count_before(line: str, word: str) -> u64 {
+    let parts = line.split(word)
+    for i in 0..parts.len() {
+        if i + 1 == parts.len() { break }
+        let words = std.text.trim_end(parts[i]).split(" ")
+        if (try std.num.parse_u64(words[words.len() - 1])).ok() is .Some(n) { return n }
+    }
+    0
+}
+
+/// The file and line after "panicked at": `src/x.rs:12:5:`, or in older Rust `'message', src/x.rs:12:5`.
+pub fn panic_place(rest: str) -> (str, u64) {
+    let place: str = rest.trim()
+    if place.starts_with("'") || place.starts_with("\"") { let parts = place.split(", "); if parts.len() < 2 { return ("", 0) }; place = parts[parts.len() - 1].clone() }
+    if place.ends_with(":") { place = place[0u64..(place.len() - 1u64)].clone() }
+    let parts = place.split(":")
+    if parts.len() < 3 { return ("", 0) }
+    let line: u64 = std.num.parse_u64(parts[parts.len() - 2]) ?? 0
+    if line == 0 { return ("", 0) }
+    let file: str = parts[0].clone()
+    for i in 1..(parts.len() - 2) { file = "$file:${parts[i]}" }
+    (file, line)
+}
+
+/// Reads a run's lines one at a time, so results show as they come.
+pub struct TestReader {
+    runner: Runner
+    report: TestReport = TestReport {}
+    suite: str = ""
+    /// The failed test whose text is being read, and that text.
+    about: str = ""
+    block: Vec<str> = []
+    /// From the first error on, before any test ran: what the compiler said.
+    errors: Vec<str> = []
+    tail: Vec<str> = []
+}
+
+pub fn TestReader.feed(mut r: TestReader, raw: str) {
+    let line: str = plain_line(raw)
+    r.tail.push(line.clone())
+    if r.tail.len() > 200 { r.tail = last_lines(r.tail, 40) }
+    if !r.about.is_empty() {
+        // A failure's text runs to the next header.
+        if line == "failures:" || line.starts_with("---- ") || line.starts_with("test result:") { r.close_block() } else { r.block.push(line); return }
+    }
+    if r.runner == .Cargo { r.feed_cargo(line) } else { r.feed_other(line) }
+}
+
+priv fn TestReader.feed_cargo(mut r: TestReader, line: str) {
+    let t: str = std.text.trim_start(line)
+    if t.starts_with("---- ") && (t.ends_with(" stdout ----") || t.ends_with(" stderr ----")) {
+        r.about = t[5u64..(t.len() - 12u64)].clone()
+        r.block = []
+        return
+    }
+    if past(t, "Running ") is .Some(rest) { r.suite = rest.split(" (")[0].trim(); return }
+    if past(t, "Doc-tests ") is .Some(rest) { r.suite = "doc-tests ${rest.trim()}"; return }
+    if t.ends_with(" tests") || t.ends_with(" test") {
+        if past(t, "running ") is .Some(rest) { if (try std.num.parse_u64(rest.split(" ")[0])).ok() is .Some(n) { r.report.expected += n; return } }
+    }
+    if t.starts_with("test result:") { return }
+    if past(line, "test ") is .Some(body) {
+        if (try std.text.rfind(body, " ... ")).ok() is .Some(at) {
+            let how: str = body[(at + 5u64)..body.len()].clone()
+            let ended: Option<Ended> = if how.starts_with("ok") { .Some(.Passed) } else if how.starts_with("FAILED") { .Some(.Failed) } else if how.starts_with("ignored") { .Some(.Ignored) } else { .None }
+            if ended is .Some(e) { r.report.cases.push(TestCase { name: body[0u64..at].trim(), suite: r.suite.clone(), ended: e }) }
+            return
+        }
+    }
+    if r.report.cases.is_empty() && r.report.expected == 0 && r.errors.len() < 60 && (!r.errors.is_empty() || line.starts_with("error")) { r.errors.push(line.clone()) }
+}
+
+priv fn TestReader.fail(mut r: TestReader, name: str, suite: str, output: str) {
+    let n: str = name.trim()
+    if n.is_empty() { return }
+    for c in r.report.cases { if c.name == n { return } }
+    r.report.cases.push(TestCase { name: n, suite: suite.clone(), ended: .Failed, output: output.clone() })
+}
+
+/// pytest, jest, vitest and go: the lines that name a failure, and the summary.
+priv fn TestReader.feed_other(mut r: TestReader, line: str) {
+    let t: str = std.text.trim_start(line)
+    if (line.starts_with("FAILED ") || line.starts_with("ERROR ")) && line.contains("::") {
+        let rest: str = line[(if line.starts_with("FAILED ") { 7u64 } else { 6u64 })..line.len()].clone()
+        let parts = rest.split(" - ")
+        let name: str = parts[0].clone()
+        r.fail(name, name.split("::")[0].clone(), if parts.len() > 1 { rest[(name.len() + 3u64)..rest.len()].clone() } else { "" })
+        return
+    }
+    if past(t, "● ") is .Some(name) { if name.contains(" › ") { r.fail(name, "", ""); return } }
+    if past(t, "FAIL ") is .Some(name) { if name.contains(" > ") { r.fail(name, name.split(" > ")[0].trim(), ""); return } }
+    if past(t, "--- FAIL: ") is .Some(name) { r.fail(name.split(" (")[0].clone(), "", ""); return }
+    let sums: bool = t.starts_with("Tests:") || t.starts_with("Tests ") && (t.contains(" total") || t.contains("(")) || (t.starts_with("=") || r.runner == .Pytest) && t.contains(" in ") && (t.contains(" passed") || t.contains(" failed") || t.contains(" error"))
+    if sums {
+        let (p, f) = (count_before(t, "passed"), count_before(t, "failed") + count_before(t, "error"))
+        if p + f > 0 { r.report.totals = .Some((p, f, count_before(t, "skipped") + count_before(t, "todo"))) }
+    }
+}
+
+priv fn TestReader.close_block(mut r: TestReader) {
+    if r.about.is_empty() { return }
+    let name: str = r.about.clone()
+    r.about = ""
+    let (file, line) = ("", 0u64)
+    for l in r.block {
+        if !file.is_empty() { break }
+        if (try std.text.find(l, "panicked at ")).ok() is .Some(at) { let place = panic_place(l[(at + 12u64)..l.len()].clone()); file = place.0.clone(); line = place.1 }
+    }
+    let output: str = std.text.join(r.block, "\n").trim()
+    r.block = []
+    let i: u64 = r.report.cases.len()
+    while i > 0 {
+        i -= 1
+        if r.report.cases[i].name == name { r.report.cases[i].output = output; r.report.cases[i].file = file; r.report.cases[i].line = line; return }
+    }
+    r.report.cases.push(TestCase { name, suite: r.suite.clone(), ended: .Failed, output, file, line })
+}
+
+priv fn last_lines(list: Vec<str>, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in list.len().saturating_sub(n)..list.len() { out.push(list[i].clone()) }
+    out
+}
+
+/// The run ended with `code`. One that didn't build or died leaves the lines that say why.
+pub fn TestReader.finish(mut r: TestReader, code: u64) {
+    r.close_block()
+    if code == 0 || r.report.counts().1 > 0 { return }
+    r.report.problem = (if code == 127 { "The command wasn't found. Parcel runs it in a login shell, so what ~/.zprofile sets up is there; tools started from ~/.zshrc (nvm and the like) are not.\n${std.text.join(last_lines(r.tail, 3), "\n")}" }
+        else { std.text.join(if r.errors.is_empty() { last_lines(r.tail, 25) } else { r.errors.clone() }, "\n") }).trim()
+    if r.report.problem.is_empty() { r.report.problem = "It ended with code $code and said nothing." }
+}
+
+/// A run of only some tests, laid over the report it came from: each one it ran takes the place of its older result.
+pub fn laid_over(base: TestReport, fresh: TestReport) -> TestReport {
+    let out: TestReport = base.clone()
+    out.totals = .None
+    out.problem = fresh.problem.clone()
+    for c in fresh.cases {
+        let found: bool = false
+        for i in 0..out.cases.len() { if out.cases[i].name == c.name { out.cases[i] = c.clone(); found = true; break } }
+        if !found { out.cases.push(c.clone()) }
+    }
+    out
+}
+
+/// A project's tests as they are or were run last.
+pub struct TestRun {
+    plan: TestPlan
+    reader: TestReader
+    base: Option<TestReport> = Option.None
+    report: TestReport = TestReport {}
+    running: bool = true
+    stopped: bool = false
+    started_ns: u64 = 0
+    secs: u64 = 0
+    /// The last lines, for a tool that names no tests.
+    output: Vec<str> = []
+}
+
+/// Takes in whole lines. True when the run said it ended.
+pub fn TestRun.read(mut t: TestRun, text: str) -> bool {
+    let ended: bool = false
+    let lines = text.split("\n")
+    for l in lines {
+        if (try std.text.find(l, "\x1e")).ok() is .Some(at) {
+            // A last line without its end stands before the mark.
+            if at > 0 { t.reader.feed(l[0u64..at].clone()) }
+            t.reader.finish(std.num.parse_u64(l[(at + 1u64)..l.len()].trim()) ?? 1)
+            ended = true
+            break
+        }
+        t.reader.feed(l)
+        let shown: str = plain_line(l)
+        if !shown.trim().is_empty() || !t.output.is_empty() { t.output.push(shown) }
+    }
+    if t.output.len() > 600 { t.output = last_lines(t.output, 200) }
+    t.report = if t.base is .Some(b) { laid_over(b, t.reader.report) } else { t.reader.report.clone() }
+    ended
+}
+
+pub fn TestRun.failed_names(t: TestRun) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in t.report.cases { if c.ended == .Failed { out.push(c.name.clone()) } }
+    out
+}
+
+/// How the last run went, at a glance, for the tab.
+pub fn tests_label(run: Option<TestRun>) -> str {
+    let .Some(t) = run else { return "Tests" }
+    if t.running { return "Tests …" }
+    let failed: u64 = t.report.counts().1
+    if !t.report.problem.is_empty() || failed > 0 { "Tests ✕${std.num.max(failed, 1)}" } else if t.stopped { "Tests" } else { "Tests ✓" }
+}
+
+/// The start of a text, never cut inside a letter.
+pub fn first_bytes(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let end: u64 = most
+    let bytes = std.bytes.of_str(s)
+    while end > 0 && bytes.view_of()[end] >= 128u8 && bytes.view_of()[end] < 192u8 { end -= 1 }
+    s[0u64..end].clone()
+}
+
+/// What an agent is asked about a test that fails, or about a command that didn't run.
+pub fn fix_prompt(line: str, name: str, output: str) -> str {
+    "These tests fail in this project (`$line`):\n- $name\n\nWhat they printed:\n\n--- $name\n${first_bytes(output, 1500)}\n\nFind the cause and fix the code. Don't skip, ignore or delete the tests, and don't loosen what they check. Run `$line` again to confirm."
+}

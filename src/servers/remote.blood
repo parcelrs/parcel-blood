@@ -1,0 +1,709 @@
+/// The work with servers: two hidden commands beside the window, one for looking around and one for moving files, so
+/// an upload never keeps a folder waiting; and what the messages of `Srv` do.
+namespace parcel
+
+priv const OWN_SERVERS: str = "connections.json"
+
+/// The other Parcel's connections, read only, and those added here.
+priv fn load_servers(mut m: Model, side: Side) needs { std.sys.Fs } {
+    let file: str = "${m.home}/Library/Application Support/Parcel/connections.json"
+    m.shared = if (try std.sys.Fs.read_text(file)).ok() is .Some(text) { parse_servers(text, file, "") } else { [] }
+    let dir: str = side_dir(side)
+    if dir.is_empty() { return }
+    if (try std.sys.Fs.read_text("$dir/$OWN_SERVERS")).ok() is .Some(text) { if (try std.json.decode<OwnServers>(text)).ok() is .Some(o) { m.own_servers = o.connections.clone(); m.kept = o.kept.clone() } }
+}
+
+/// Where this app keeps what is its own; empty in a check that must not touch it.
+priv fn side_dir(side: Side) -> str { if side.file.is_empty() { "" } else { parent_of(side.file) } }
+
+priv fn keep_servers(m: Model, side: Side) -> str needs { std.sys.Fs } {
+    let dir: str = side_dir(side)
+    if dir.is_empty() { return "There is no folder to keep it in" }
+    if side.second { return "Connections are kept by the first window; add it there" }
+    let text: str = std.json.encode(OwnServers { connections: m.own_servers.clone(), kept: m.kept.clone() })
+    match try std.sys.Fs.write_atomic("$dir/$OWN_SERVERS", std.bytes.of_str(text).view_of()) { .Ok(_) => "", .Err(e) => "Couldn't save: $e" }
+}
+
+/// A password that was typed: used from now on, and in the keychain when that was asked for; else what is there goes.
+priv fn know_secret(mut m: Model, id: str, secret: str, keep: bool) {
+    m.secrets.insert(id.clone(), secret.clone())
+    if keep { m.vault.push((id.clone(), secret.clone())) } else if m.kept.contains(id) { m.vault.push((id.clone(), "")) }
+}
+
+/// The keychain's side of it: writes what was asked for, and reads the password of a server about to be connected to.
+priv fn look_at_vault(mut m: Model, side: Side, now: u64) needs { Vault, std.sys.Fs } {
+    if !m.vault.is_empty() {
+        let list: Vec<(str, str)> = std.mem.replace(mut m.vault, [])
+        for x in list {
+            let who = std.bytes.of_str(x.0)
+            m.kept.retain { k => k != x.0 }
+            if x.1.is_empty() { let _ = Vault.gone(who.view_of()); continue }
+            let what = std.bytes.of_str(x.1)
+            if Vault.keep(who.view_of(), what.view_of()) == 1 { m.kept.push(x.0.clone()) } else { say(mut m, "The keychain didn't take the password; it is used until Parcel Blood quits", true, now) }
+        }
+        let e: str = keep_servers(m, side)
+        if !e.is_empty() { say(mut m, e, true, now) }
+    }
+    if m.kept.is_empty() { return }
+    let ids: Vec<str> = []
+    for j in side.far_jobs { ids.push(j.server.id.clone()) }
+    for j in side.haul_jobs { ids.push(j.server.id.clone()) }
+    for j in side.cart_jobs { ids.push(j.server.id.clone()) }
+    let want: Vec<str> = []
+    for id in ids { if m.kept.contains(id) && !m.secrets.contains(id) && !m.kept_asked.contains(id) && !want.contains(id) { want.push(id.clone()) } }
+    for id in want {
+        m.kept_asked.push(id.clone())
+        let room: Vec<u8> = Vec.filled(600, 0u8)
+        let n: u64 = Vault.read(std.bytes.of_str(id).view_of(), mut room)
+        if n > 0 && n <= 600 { m.secrets.insert(id.clone(), std.text.from_utf8_lossy(room.view_of()[0u64..n])) }
+    }
+}
+
+/// Looks for the servers of the project in front and of those unfolded, once.
+priv fn look_for_servers(mut m: Model, mut side: Side) {
+    let want: Vec<str> = m.unfolded.clone()
+    want.push(m.path.clone())
+    if !m.pick.key.is_empty() { want.push(m.pick.key.clone()) }
+    for path in want {
+        if m.project_servers.contains(path) { continue }
+        m.project_servers.insert(path.clone(), [])
+        side.tasks.push(("servers", path.clone()))
+    }
+}
+
+priv fn far_args(job: Job) -> Vec<str> {
+    let ssh: bool = job.server.ssh()
+    let out: Vec<str> = []
+    match job.what {
+        "list" | "look" | "trust" | "walk" => { out.push(if job.what == "trust" { "trust" } else { "list" }); out.push(if ssh { if job.dir.is_empty() { "" } else { sftp_word(job.dir) } } else { url_path(if job.dir.is_empty() { "/" } else { job.dir }) }) }
+        _ => if ssh { out.push("batch"); out.push(job.lines.clone()) } else {
+            out.push(match job.what { "put" => "put", "get" => "get", "there" => "there", _ => "ftp" })
+            for w in job.words { out.push(w.clone()) }
+        }
+    }
+    out
+}
+
+/// Starts the next job of a lane, or takes in what the one under way said when it ended.
+priv fn run_lane(m: Model, dir: str, mut s: Vec<Session>, mut out: std.bytes.Bytes, mut jobs: Vec<Job>, sh: ui.Window, mut rx: std.bytes.Bytes) -> Option<(Job, str, str, u64)> needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if s.is_empty() {
+        if jobs.is_empty() { return .None }
+        let x: Server = jobs[0].server.clone()
+        let typed: str = m.secrets.lookup(x.id) ?? x.secret.clone()
+        let env: Vec<(str, str)> = [("P_KIND", x.kind.clone()), ("P_HOST", x.host.clone()), ("P_PORT", "${x.port}"), ("P_USER", x.user.clone()), ("P_KEY", x.key.clone()), ("P_SECRET", typed), ("P_ITEM", x.secret_id.clone()), ("P_DIR", dir.clone())]
+        let args: Vec<str> = ["-c", REMOTE_SCRIPT, "sh"]
+        for a in far_args(jobs[0]) { args.push(a.clone()) }
+        let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(1600.0, 600.0)
+        let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try { ui.terminal.LocalSession.spawn_with_env("/bin/sh", args.view_of(), m.home, size, env.view_of(), .None, [])? }
+        out.clear()
+        match move res {
+            .Ok(local) => {
+                let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() { .Some(fd) => sh.watch_fd(fd, EV_PTY), .None => .None }
+                s.push(Session { id: 0, local: move local, wake: move wake })
+            }
+            .Err(e) => { let .Some(job) = jobs.try_remove(0) else { return .None }; return .Some((move job, "failed", "Couldn't start: $e", 0)) }
+        }
+        return .None
+    }
+    if !drain(mut s, mut out, mut rx) { return .None }
+    end_session(mut s, 0, false)
+    let .Some(job) = jobs.try_remove(0) else { return .None }
+    let text: str = std.text.from_utf8_lossy(out.view_of())
+    let (kind, said) = parse_remote(text)
+    .Some((move job, kind, said, remote_count(text)))
+}
+
+priv fn look_at_servers(mut m: Model, mut side: Side, sh: ui.Window, fonts: Fonts, mut next: u64, mut rx: std.bytes.Bytes, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process }
+{
+    if now > side.servers_ns { side.servers_ns = now + 1_000_000_000; look_for_servers(mut m, mut side) }
+    let dir: str = side_dir(side)
+    if run_lane(m, dir, mut side.far, mut side.far_out, mut side.far_jobs, sh, mut rx) is .Some(r) { far_came(mut m, mut side, sh, fonts, mut next, r.0, r.1, r.2, r.3, now) }
+    if run_lane(m, dir, mut side.haul, mut side.haul_out, mut side.haul_jobs, sh, mut rx) is .Some(r) { far_came(mut m, mut side, sh, fonts, mut next, r.0, r.1, r.2, r.3, now) }
+    look_at_cart(mut m, mut side, now)
+    if cart_free(m, side) { if run_lane(m, dir, mut side.cart, mut side.cart_out, mut side.cart_jobs, sh, mut rx) is .Some(r) { far_came(mut m, mut side, sh, fonts, mut next, r.0, r.1, r.2, r.3, now) } }
+    // What was cut off is swept away before the window goes, within a moment.
+    if side.leave_ns > 0 && (side.haul.is_empty() && side.haul_jobs.is_empty() || now > side.leave_ns) { m.queue.push(.QuitNow) }
+    if m.toast is .Some(t) { if t.until_ns > 0 && now >= t.until_ns { m.toast = .None; m.dirty = true } }
+}
+
+priv fn say(mut m: Model, text: str, bad: bool, now: u64) { m.toast = .Some(Toast { text: text.clone(), bad, until_ns: now + if bad { 7_000_000_000 } else { 3_500_000_000 } }); m.dirty = true }
+
+/// Reads the folder a server's tab shows, or `path`.
+priv fn far_go(mut m: Model, mut side: Side, i: u64, path: str, now: u64) {
+    let .Some(f) = std.mem.take(mut m.tabs[i].far) else { return }
+    if m.server(f.id) is .Some(s) {
+        f.busy = true
+        f.error = ""
+        if f.state != 2 { f.state = 1 }
+        side.far_jobs.push(Job { what: "list", server: s, tab: m.tabs[i].id, dir: path.clone() })
+    } else { f.state = 3; f.said = "This connection isn't there any more"; f.busy = false }
+    m.tabs[i].far = .Some(move f)
+    m.dirty = true
+    let _ = now
+}
+
+priv fn ask_sheet(mut m: Model, what: u64, title: str, text: str, yes: str, danger: bool, id: str, move jobs: Vec<Job>) {
+    let s = new_sheet(m, what, title)
+    s.text = text.clone()
+    s.yes = yes.clone()
+    s.danger = danger
+    s.id = id.clone()
+    s.secrets = what == 2 && m.kept.contains(id)
+    s.jobs = move jobs
+    m.sheet = .Some(move s)
+    m.sheet_given = false
+    m.dirty = true
+}
+
+/// One line of an editor that belongs to a file on a server.
+priv fn note_edit(mut m: Model, i: u64, text: str, clash: bool, now: u64) {
+    if std.mem.take(mut m.tabs[i].edit) is .Some(e) { e.note = text.clone(); let _ = clash; m.tabs[i].edit = .Some(move e); draw_edit(mut m, i, false, now) }
+}
+
+priv fn far_came(mut m: Model, mut side: Side, sh: ui.Window, fonts: Fonts, mut next: u64, job: Job, kind: str, said: str, went: u64, now: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    m.dirty = true
+    let name: str = job.server.name.clone()
+    let id: str = job.server.id.clone()
+    if kind == "auth" || kind == "unknown" {
+        // Nothing was done yet: the same job goes again once it is answered.
+        if job.haul > 0 { haul_waits(mut m, job, said) }
+        let again: Vec<Job> = []
+        if kind == "unknown" { again.push(Job { what: "trust", server: job.server.clone() }) }
+        again.push(job.clone())
+        if m.index_of(job.tab) is .Some(i) { if std.mem.take(mut m.tabs[i].far) is .Some(f) { if f.state == 1 { f.state = 0 }; f.busy = false; m.tabs[i].far = .Some(move f) } }
+        if m.toast is .Some(t) { if t.until_ns == 0 { m.toast = .None } }
+        if std.mem.take(mut m.sheet) is .Some(s) {
+            if s.id == id && (s.what == 2 || s.what == 3) { s.jobs.push(job.clone()); m.sheet = .Some(move s); return }
+            m.sheet = .Some(move s)
+            say(mut m, "$name: $said", true, now)
+            return
+        }
+        if kind == "auth" { let _ = m.secrets.remove(id); ask_sheet(mut m, 2, "Password for $name", if said.contains("didn't take") { "$said. Check it and try again." } else { "${job.server.line()} asks for a password." }, "Connect", false, id, move again) }
+        else { ask_sheet(mut m, 3, "Trust ${job.server.host}?", "This server hasn't been seen before. These are the fingerprints of its keys; compare them with what its owner gave you.\n\n$said\n\nOnce trusted, Parcel Blood warns you if the key ever changes.", "Trust and connect", false, id, move again) }
+        return
+    }
+    if kind != "ok" {
+        if job.what == "trust" { return }
+        if job.haul > 0 { cart_came(mut m, mut side, job, kind, said, went, now); return }
+        if m.index_of(job.tab) is .Some(i) {
+            if std.mem.take(mut m.tabs[i].far) is .Some(f) {
+                f.busy = false
+                if f.state != 2 { f.state = 3; f.said = said.clone() } else if job.what == "list" { f.error = said.clone() }
+                m.tabs[i].far = .Some(move f)
+                if job.what == "list" { return }
+            }
+            if m.tabs[i].edit is .Some(_) { m.tabs[i].far_dirty = true; m.tabs[i].far_close = false; note_edit(mut m, i, "Not on the server yet: $said", false, now) }
+        }
+        // What was cut off half way isn't left there, nor here.
+        sweep(mut side, job, went)
+        if job.what == "get" { for x in job.sends { let _ = try std.sys.Fs.remove("${x.local}.parcel-${job.dir}") } }
+        if job.what != "sweep" && job.what != "look" { say(mut m, "$name: $said", true, now) }
+        return
+    }
+    if job.haul > 0 { cart_came(mut m, mut side, job, kind, said, went, now); return }
+    match job.what {
+        "list" => {
+            let .Some(i) = m.index_of(job.tab) else { return }
+            let .Some(f) = std.mem.take(mut m.tabs[i].far) else { return }
+            let (dir, list) = parse_listing(said, if job.dir.is_empty() { "/" } else { job.dir }, m.clock)
+            sort_remote(mut list, f.by, f.up, m.prefs.on("browser_folders_first"))
+            if dir != f.dir { f.picked = []; f.words = ui.TextField {}; f.finding = false } else { f.picked.retain { p => list.any({ e => e.path == p }) } }
+            f.dir = dir
+            f.list = move list
+            f.state = 2
+            f.busy = false
+            f.error = ""
+            m.tabs[i].far = .Some(move f)
+        }
+        "do" => far_again(mut m, mut side, id, now)
+        "walk" => walked(mut m, mut side, job, said, now)
+        "there" => {
+            // Files that are replaced keep the rights they have.
+            let sends: Vec<Send> = []
+            let n: u64 = 0
+            for x in job.sends { sends.push(x.clone()) }
+            if job.server.ssh() { let modes = modes_of(said); for x in mut sends { if modes.lookup(x.remote) is .Some(mode) { x.mode = mode; x.there = true } } }
+            else if said.trim() == "all" { for x in mut sends { x.there = true } }
+            else { for w in said.trim().split(" ") { if (try std.num.parse_u64(w)).ok() is .Some(k) { if k < sends.len() { sends[k].there = true } } } }
+            for x in sends { if x.there { n += 1 } }
+            let hidden: bool = sends.any({ x => is_secret(x.rel) })
+            let mode: str = m.prefs.text("confirm_transfers")
+            let put = put_job(job.server, sends, job.dir)
+            m.toast = .None
+            if !(hidden || mode == "always" || mode != "never" && sends.len() > MANY_SENDS) { haul(mut m, mut side, move put); return }
+            ask_sheet(mut m, 10, "Upload to $name", "${plural(sends.len(), "file")} · ${size_text(sends_size(sends.view_of()))}${if n > 0 { " · $n overwritten" } else { "" }}", "Upload", false, id, [move put])
+        }
+        "put" => {
+            if job.then == "save" {
+                let .Some(i) = m.index_of(job.tab) else { say(mut m, "Saved to $name", false, now); return }
+                m.tabs[i].far_dirty = false
+                note_edit(mut m, i, "", false, now)
+                if m.tabs[i].far_close { m.queue.push(.CloseNow(job.tab)) }
+                else { side.haul_jobs.push(Job { what: "look", server: job.server.clone(), tab: job.tab, dir: parent_of(job.sends[0].remote), then: "keep" }) }
+                say(mut m, "Saved to $name", false, now)
+            } else { say(mut m, "Uploaded ${plural(job.sends.len(), "file")} to $name", false, now) }
+            far_again(mut m, mut side, id, now)
+        }
+        "look" => {
+            let .Some(i) = m.index_of(job.tab) else { return }
+            let (_, list) = parse_listing(said, job.dir, m.clock)
+            let (size, at): (u64, i64) = (0, 0)
+            let mode: str = ""
+            for e in list { if e.path == m.tabs[i].far_path { size = e.size; at = e.at; mode = e.mode.clone() } }
+            let same: bool = size == m.tabs[i].far_size && at == m.tabs[i].far_at
+            m.tabs[i].far_size = size
+            m.tabs[i].far_at = at
+            if job.then == "keep" { return }
+            if !same && at != 0 { m.tabs[i].far_close = false; note_edit(mut m, i, "It changed on the server too. ⌘S again puts yours in its place", true, now); return }
+            let local: str = match m.tabs[i].edit { .Some(e) => e.path.clone(), .None => return }
+            let put = put_job(job.server, [Send { local, remote: m.tabs[i].far_path.clone(), rel: base_name(m.tabs[i].far_path), mode }], "${now % 1_000_000_007}")
+            put.tab = job.tab
+            put.then = "save"
+            put.label = "Saving to $name"
+            fetch(mut m, mut side, move put)
+        }
+        "get" => {
+            let done: u64 = 0
+            for x in job.sends { if (try std.sys.Fs.rename("${x.local}.parcel-${job.dir}", x.local)).ok() is .Some(_) { done += 1 } }
+            if job.then == "open" {
+                let x = job.sends[0]
+                m.toast = .None
+                let before: u64 = next
+                edit_tab(mut m, sh, fonts, mut next, x.local, 0, now)
+                if next == before { return }
+                let i: u64 = m.tabs.len() - 1
+                m.tabs[i].far_id = id
+                m.tabs[i].far_path = x.remote.clone()
+                let f = job.lines.split("\x1f")
+                m.tabs[i].far_size = std.num.parse_u64(job.label.split(" ")[0]) ?? 0
+                m.tabs[i].far_at = (std.num.parse_u64(job.label.split(" ")[1]) ?? 0).to_i64()
+                let _ = f
+                return
+            }
+            if done < job.sends.len() { say(mut m, "Couldn't write ${plural(job.sends.len() - done, "file")}", true, now) } else { say(mut m, "Downloaded ${plural(done, "file")} to ${short_path(parent_of(job.sends[0].local), m.home)}", false, now) }
+            side.stale = true
+            refresh_files(mut m, mut side)
+        }
+        _ => {}
+    }
+}
+
+/// Reads again what the tabs of a server show.
+priv fn far_again(mut m: Model, mut side: Side, id: str, now: u64) {
+    for i in 0..m.tabs.len() {
+        let dir: str = match m.tabs[i].far { .Some(f) => if f.id == id && f.state == 2 { f.dir.clone() } else { "" }, .None => "" }
+        if !dir.is_empty() { far_go(mut m, mut side, i, dir, now) }
+    }
+}
+
+priv fn put_job(s: Server, sends: Vec<Send>, mark: str) -> Job {
+    let list: Vec<Send> = []
+    for x in sends { list.push(x.clone()) }
+    let j = Job { what: "put", server: s.clone(), dir: mark.clone(), label: "Uploading to ${s.name}", lines: if s.ssh() { put_lines(s, list, mark) } else { "" }, words: if s.ssh() { [] } else { put_words(list, mark) } }
+    j.sends = move list
+    j
+}
+
+/// Asks the server which of these it has; what is replaced is confirmed first.
+priv fn ask_upload(mut m: Model, mut side: Side, s: Server, move sends: Vec<Send>, now: u64) {
+    let words: Vec<str> = []
+    for x in sends { words.push(url_path(x.remote)) }
+    m.toast = .Some(Toast { text: "Looking at ${s.name}…" })
+    side.haul_jobs.push(Job { what: "there", server: s.clone(), dir: "${now % 1_000_000_007}", lines: there_lines(sends), words: move words, sends: move sends })
+}
+
+/// A file of a server that is edited here goes to and fro on its own, past the transfers.
+priv fn fetch(mut m: Model, mut side: Side, move job: Job) {
+    m.toast = .Some(Toast { text: job.label.clone() })
+    side.haul_jobs.push(move job)
+    m.dirty = true
+}
+
+/// A path in a command: as it is for FTP, as in an address for WebDAV.
+priv fn far_name(s: Server, path: str) -> str { if s.dav() { url_path(path) } else { path.clone() } }
+
+/// One small change on a server, in the words its kind takes.
+priv fn far_do(s: Server, ops: Vec<(str, str, str)>) -> Job {
+    let lines: str = ""
+    let words: Vec<str> = []
+    for o in ops {
+        let (a, b): (str, str) = (sftp_word(o.1), sftp_word(o.2))
+        match o.0 {
+            "mkdir" => { lines = "${lines}mkdir $a\n"; words.push("MKD ${far_name(s, o.1)}") }
+            "rename" => { lines = "${lines}rename $a $b\n"; words.push("RNFR ${far_name(s, o.1)}"); words.push("RNTO ${far_name(s, o.2)}") }
+            "rmdir" => { lines = "${lines}rmdir $a\n"; words.push("RMD ${far_name(s, o.1)}") }
+            _ => { lines = "${lines}rm $a\n"; words.push("DELE ${far_name(s, o.1)}") }
+        }
+    }
+    Job { what: "do", server: s.clone(), lines, words: move words }
+}
+
+/// What is picked in a server's tab comes here; folders are looked through first.
+priv fn far_get(mut m: Model, mut side: Side, i: u64, now: u64) needs { std.sys.Fs } {
+    let .Some(f) = m.tabs[i].far else { return }
+    let .Some(s) = m.server(f.id) else { return }
+    let sends: Vec<Send> = []
+    for e in f.list { if !e.link && f.picked.contains(e.path) { sends.push(Send { local: "", remote: e.path.clone(), rel: e.name.clone(), size: e.size, mode: if e.dir { "dir" } else { "" } }) } }
+    walk_on(mut m, mut side, s, sends, 0, now)
+}
+
+/// The next folder from `at` on is read; when there is none left the files come.
+priv fn walk_on(mut m: Model, mut side: Side, s: Server, sends: Vec<Send>, at: u64, now: u64) needs { std.sys.Fs } {
+    for k in at..sends.len() {
+        if sends[k].mode != "dir" { continue }
+        m.toast = .Some(Toast { text: "Looking through ${sends[k].rel}…" })
+        side.haul_jobs.push(Job { what: "walk", server: s.clone(), dir: sends[k].remote.clone(), lines: "$k", sends: sends.clone() })
+        return
+    }
+    if !sends.is_empty() { far_bring(mut m, mut side, s, sends, now) }
+}
+
+/// A folder's files join those that were found.
+priv fn walked(mut m: Model, mut side: Side, job: Job, said: str, now: u64) needs { std.sys.Fs } {
+    let k: u64 = std.num.parse_u64(job.lines) ?? 0
+    let (_, list) = parse_listing(said, job.dir, m.clock)
+    let sends: Vec<Send> = job.sends.clone()
+    for e in list {
+        // A name that leads somewhere else is none.
+        if e.link || e.name.is_empty() || e.name == "." || e.name == ".." || e.name.contains("/") || e.name.contains("\n") { continue }
+        sends.push(Send { local: "", remote: joined(job.dir, e.name), rel: "${job.sends[k].rel}/${e.name}", size: e.size, mode: if e.dir { "dir" } else { "" } })
+    }
+    if sends.len() > UPLOADS || job.sends[k].rel.split("/").len() > 64 { say(mut m, "This folder is too large or too deep. Download smaller folders", true, now); return }
+    walk_on(mut m, mut side, job.server, sends, k + 1, now)
+}
+
+/// Files come to the project when the server's folder is its own, else to Downloads under a free name.
+priv fn far_bring(mut m: Model, mut side: Side, s: Server, list: Vec<Send>, now: u64) needs { std.sys.Fs } {
+    let base: str = if s.root.is_empty() { "" } else { s.local(m.path) }
+    let mark: str = "${now % 1_000_000_007}"
+    let top: str = if s.path.ends_with("/") { s.path.clone() } else { "${s.path}/" }
+    let home: str = (try std.sys.Fs.resolve(m.path)).ok() ?? "\x00"
+    let sends: Vec<Send> = []
+    let there: u64 = 0
+    // Names in Downloads for what was picked.
+    let names: Map<str, str> = Map.new()
+    let kept: Map<str, bool> = Map.new()
+    for e in list {
+        if !base.is_empty() && e.remote.starts_with(top) {
+            let rel: str = e.remote[top.len()..e.remote.len()].clone()
+            if s.ignores(rel) { continue }
+            let local: str = "$base/$rel"
+            let within: str = if e.mode == "dir" { local.clone() } else { parent_of(local) }
+            if rel.contains("/../") || rel.starts_with("../") || rel.ends_with("/..") || rel == ".." { say(mut m, "${e.rel} would land outside the project, so it wasn't downloaded", true, now); return }
+            if !kept.contains(within) {
+                kept.insert(within.clone(), true)
+                // A link on the way could lead out of the project.
+                let sure: str = within.clone()
+                while !((try std.sys.Fs.exists(sure)).ok() ?? false) && sure.len() > 1 { sure = parent_of(sure) }
+                let real: str = (try std.sys.Fs.resolve(sure)).ok() ?? ""
+                if !(real == home || real.starts_with("$home/")) { say(mut m, "${e.rel} would land outside the project, so it wasn't downloaded", true, now); return }
+                if (try std.sys.Fs.make_dir_all(within)).ok() is .None { say(mut m, "A file here is in the way of the folder ${base_name(within)}", true, now); return }
+            }
+            if e.mode == "dir" { continue }
+            if (try std.sys.Fs.read_link(local)).ok() is .Some(_) { say(mut m, "${e.rel} is a link here, so it wasn't replaced", true, now); return }
+            let here: bool = (try std.sys.Fs.exists(local)).ok() ?? false
+            if here { there += 1 }
+            sends.push(Send { local, remote: e.remote.clone(), rel, size: e.size, there: here })
+        } else {
+            let first: str = e.rel.split("/")[0]
+            if !names.contains(first) {
+                let k: u64 = 0
+                let free: str = first.clone()
+                while (try std.sys.Fs.exists("${m.home}/Downloads/$free")).ok() ?? false { k += 1; free = copy_name(first, k) }
+                names.insert(first.clone(), move free)
+            }
+            let local: str = "${m.home}/Downloads/${names.lookup(first) ?? first}${e.rel[first.len()..e.rel.len()]}"
+            let _ = try std.sys.Fs.make_dir_all(if e.mode == "dir" { local.clone() } else { parent_of(local) })
+            if e.mode == "dir" { continue }
+            sends.push(Send { local, remote: e.remote.clone(), rel: e.rel.clone(), size: e.size })
+        }
+    }
+    if sends.is_empty() { say(mut m, "No files to download there", false, now); refresh_files(mut m, mut side); return }
+    let n: u64 = sends.len()
+    let job = get_job(s, move sends, mark)
+    let mode: str = m.prefs.text("confirm_transfers")
+    m.toast = .None
+    if !(mode == "always" || mode != "never" && (there > 0 || n > MANY_SENDS) || job.sends.any({ x => is_secret(x.rel) })) { haul(mut m, mut side, move job); return }
+    ask_sheet(mut m, 10, "Download from ${s.name}", "${plural(n, "file")} · ${size_text(sends_size(job.sends.view_of()))}${if there > 0 { " · $there overwritten" } else { "" }}", "Download", there > 0, s.id, [move job])
+}
+
+priv fn get_job(s: Server, move sends: Vec<Send>, mark: str) -> Job {
+    let lines: str = ""
+    let words: Vec<str> = []
+    for x in sends { lines = "${lines}get ${sftp_word(x.remote)} ${sftp_word("${x.local}.parcel-$mark")}\n!printf '\\006'\n"; words.push(url_path(x.remote)); words.push("${x.local}.parcel-$mark") }
+    Job { what: "get", server: s.clone(), dir: mark.clone(), label: "Downloading from ${s.name}", lines, words: move words, sends: move sends }
+}
+
+/// A file of a server in the editor: a copy of it here, which goes back when it is saved.
+priv fn far_edit(mut m: Model, mut side: Side, s: Server, e: Remote, now: u64) needs { std.sys.Fs } {
+    for t in m.tabs { if t.path == m.path && t.far_id == s.id && t.far_path == e.path { m.queue.push(.Select(t.id)); return } }
+    if e.size > 5_000_000 { say(mut m, "${e.name} is too large to edit here. Download it instead", true, now); return }
+    let dir: str = side_dir(side)
+    if dir.is_empty() { return }
+    let mark: str = "${now % 1_000_000_007}"
+    let at: str = "$dir/remote/$mark"
+    if (try std.sys.Fs.make_dir_all("$dir/remote")).ok() is .None || (try std.sys.Fs.create_dir_mode(at, 0o700)).ok() is .None { say(mut m, "Couldn't make a folder for the copy", true, now); return }
+    let job = get_job(s, [Send { local: "$at/${e.name}", remote: e.path.clone(), rel: e.name.clone() }], mark)
+    job.then = "open"
+    fetch(mut m, mut side, move job)
+    let last: u64 = side.haul_jobs.len() - 1
+    side.haul_jobs[last].label = "${e.size} ${e.at}"
+}
+
+/// The file in tab `i` was saved here; it goes to its server when nobody changed it there.
+priv fn far_save(mut m: Model, mut side: Side, i: u64) {
+    if m.tabs[i].far_id.is_empty() { return }
+    m.tabs[i].far_dirty = true
+    let .Some(s) = m.server(m.tabs[i].far_id) else { return }
+    side.haul_jobs.push(Job { what: "look", server: s, tab: m.tabs[i].id, dir: parent_of(m.tabs[i].far_path), then: "save" })
+    m.toast = .Some(Toast { text: "Saving…" })
+}
+
+priv fn open_far(mut m: Model, mut next: u64, s: Server) -> u64 {
+    m.front.insert(m.path.clone(), next)
+    m.tabs.push(Tab { id: next, path: m.path.clone(), title: s.name.clone(), agent: .Viewer, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)), far: .Some(Far { id: s.id.clone(), name: s.name.clone() }) })
+    next += 1
+    m.tabs.len() - 1
+}
+
+/// The form for a server, filled from one that is there.
+priv fn open_form(mut m: Model, from: Option<Server>, id: str, project: str) {
+    let s = new_sheet(m, 1, if id.is_empty() { "New connection" } else { "Edit connection" })
+    s.id = id.clone()
+    s.project = project.clone()
+    s.text = if project.is_empty() { "Global connection — available in every project" } else { "For ${name_of(m, project)} only, kept by Parcel Blood" }
+    s.fields[6].set("/")
+    s.secrets = m.kept.contains(id)
+    if from is .Some(x) {
+        for k in 0..KINDS.len() { if KINDS[k].0 == x.kind { s.kind = k } }
+        let values: Vec<str> = [x.name.clone(), x.group.clone(), x.host.clone(), "${x.port}", x.user.clone(), "", x.path.clone(), x.key.clone(), x.context.clone(), joined_list(x.ignore)]
+        for k in 0..10u64 { s.fields[k].set(values[k]) }
+        s.adv = !x.key.is_empty() || !x.context.is_empty() || !x.ignore.is_empty()
+    }
+    m.sheet = .Some(move s)
+    m.sheet_given = false
+}
+
+priv fn joined_list(list: Vec<str>) -> str { let out: str = ""; for x in list { out = if out.is_empty() { x.clone() } else { "$out, $x" } }; out }
+
+/// The form's button: why it can't be saved, or empty when it was.
+priv fn save_form(mut m: Model, side: Side, s: Sheet) -> str needs { std.sys.Fs } {
+    let v: Vec<str> = []
+    for f in s.fields { v.push(f.value.trim()) }
+    let bad: str = bad_server(v[2], v[3], v[4])
+    if !bad.is_empty() { return bad }
+    let kind: str = KINDS[s.kind].0.clone()
+    let ignore: Vec<str> = []
+    for x in v[9].split(",") { if !x.trim().is_empty() { ignore.push(x.trim()) } }
+    let k: u64 = 0
+    for o in m.own_servers { if (try std.num.parse_u64(o.id)).ok() is .Some(n) { if n >= k { k = n + 1 } } }
+    let id: str = if s.id.starts_with("own:") { s.id[4u64..s.id.len()].clone() } else { "$k" }
+    let one = OwnServer { id: id.clone(), name: if v[0].is_empty() { v[2].clone() } else { v[0].clone() }, protocol: kind.clone(), host: v[2].clone(), port: std.num.parse_u64(v[3]) ?? protocol_port(kind), username: v[4].clone(), privateKeyPath: v[7].clone(), remotePath: if v[6].starts_with("/") { v[6].clone() } else { "/${v[6]}" }, group: if s.project.is_empty() { v[1].clone() } else { "" }, project: s.project.clone(), context: v[8].clone(), ignore: move ignore }
+    let found: bool = false
+    for o in mut m.own_servers { if o.id == id { o = one.clone(); found = true } }
+    if !found { m.own_servers.push(one.clone()) }
+    if !s.fields[5].value.is_empty() { know_secret(mut m, "own:$id", s.fields[5].value, s.secrets) }
+    else if !s.secrets && m.kept.contains("own:$id") { m.vault.push(("own:$id", "")) }
+    keep_servers(m, side)
+}
+
+priv fn import_servers(mut m: Model, mut side: Side) needs { std.sys.Fs } {
+    let leads: Vec<Lead> = find_leads(m.home)
+    let have: Map<str, bool> = Map.new()
+    for s in m.globals() { have.insert("${s.user}@${s.host.lower()}:${s.port}", true) }
+    for w in m.workspaces { for pr in w.projects { for s in m.near(pr.path) { have.insert("${s.user}@${s.host.lower()}:${s.port}", true) } } }
+    let from: Vec<u64> = []
+    for l in mut leads {
+        l.have = have.contains("${l.server.username}@${l.server.host.lower()}:${l.server.port}")
+        if !from.contains(l.from) { from.push(l.from) }
+    }
+    if m.client_icons.is_empty() && !side_dir(side).is_empty() { side.tasks.push(("clients", "${side_dir(side)}/app-icons")) }
+    let s = new_sheet(m, 5, "Import connections")
+    s.yes = "Import selected"
+    // Straight to the program when only one has any.
+    if from.len() == 1 { s.kind = from[0] + 1 }
+    for _ in leads { s.ticks.push(false) }
+    s.leads = move leads
+    m.sheet = .Some(move s)
+    m.sheet_given = true
+}
+
+priv fn do_srv(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, msg: Srv, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Process }
+{
+    match msg {
+        .Open(id) => {
+            let .Some(s) = m.server(id) else { return }
+            m.grid = false
+            m.goals = false
+            m.in_dock = false
+            if s.kind == "ssh" { m.queue.push(.Srv(.Shell { id: id.clone(), dir: "" })); return }
+            let i: u64 = match m.far_tab(id) { .Some(i) => i, .None => open_far(mut m, mut next, s) }
+            m.front.insert(m.path.clone(), m.tabs[i].id)
+            let state: u64 = match m.tabs[i].far { .Some(f) => f.state, .None => 0 }
+            if state == 0 || state == 3 { far_go(mut m, mut side, i, s.path, now) }
+        }
+        .Connect(tab) => if m.index_of(tab) is .Some(i) {
+            let dir: str = match m.tabs[i].far { .Some(f) => if !f.dir.is_empty() { f.dir.clone() } else { match m.server(f.id) { .Some(s) => s.path.clone(), .None => "" } }, .None => "" }
+            far_go(mut m, mut side, i, dir, now)
+        }
+        .Goto { tab, path } => if m.index_of(tab) is .Some(i) { far_go(mut m, mut side, i, path, now) }
+        .Sort { tab, by } => if m.index_of(tab) is .Some(i) { if std.mem.take(mut m.tabs[i].far) is .Some(f) {
+            f.up = if f.by == by { !f.up } else { true }
+            f.by = by
+            sort_remote(mut f.list, by, f.up, m.prefs.on("browser_folders_first"))
+            m.tabs[i].far = .Some(move f)
+        } }
+        .Row { tab, i } => if m.index_of(tab) is .Some(k) { if std.mem.take(mut m.tabs[k].far) is .Some(f) {
+            if i < f.list.len() {
+                let path: str = f.list[i].path.clone()
+                if f.pressed == path && now.saturating_sub(f.pressed_ns) < 400_000_000 { m.queue.push(.Srv(.Enter { tab, i })); f.pressed = "" }
+                else {
+                    if m.with_shift && !f.pressed.is_empty() {
+                        // From the row pressed last to this one.
+                        let rows = f.rows(m.prefs.on("browser_show_hidden"))
+                        let (a, b): (u64, u64) = (0, 0)
+                        for r in 0..rows.len() { if f.list[rows[r]].path == f.pressed { a = r }; if rows[r] == i { b = r } }
+                        f.picked = []
+                        for r in std.num.min(a, b)..=std.num.max(a, b) { f.picked.push(f.list[rows[r]].path.clone()) }
+                    } else if m.with_cmd { if f.picked.contains(path) { f.picked.retain { x => x != path } } else { f.picked.push(path.clone()) }; f.pressed = path }
+                    else { f.picked = [path.clone()]; f.pressed = path }
+                    f.pressed_ns = now
+                }
+            }
+            m.tabs[k].far = .Some(move f)
+        } }
+        .RowMenu { tab, i } => {
+            if m.index_of(tab) is .Some(k) { if std.mem.take(mut m.tabs[k].far) is .Some(f) {
+                if i < f.list.len() && !f.picked.contains(f.list[i].path) { f.picked = [f.list[i].path.clone()] }
+                m.tabs[k].far = .Some(move f)
+            } }
+            open_srv_menu(mut m, msg)
+        }
+        .More(_) | .Drop(_) | .Display => open_srv_menu(mut m, msg)
+        .Enter { tab, i } => if m.index_of(tab) is .Some(k) {
+            let .Some(f) = m.tabs[k].far else { return }
+            if i >= f.list.len() { return }
+            let e: Remote = f.list[i].clone()
+            if e.dir || e.link { far_go(mut m, mut side, k, e.path, now) } else if m.server(f.id) is .Some(s) { far_edit(mut m, mut side, s, e, now) }
+        }
+        .Find(tab) => if m.index_of(tab) is .Some(i) { if std.mem.take(mut m.tabs[i].far) is .Some(f) { f.finding = !f.finding; f.words = ui.TextField {}; m.far_given = !f.finding; m.tabs[i].far = .Some(move f) } }
+        .Ask { tab, what } => if m.index_of(tab) is .Some(i) { if std.mem.take(mut m.tabs[i].far) is .Some(f) {
+            f.ask = what
+            f.answer = ui.TextField {}
+            f.at = if what == 2 && !f.picked.is_empty() { f.picked[0].clone() } else { "" }
+            if what == 2 { f.answer.set(base_name(f.at)); f.answer.select_all() }
+            if what == 3 { f.answer.set(f.dir); f.answer.select_all() }
+            m.far_given = what == 0
+            m.tabs[i].far = .Some(move f)
+        } }
+        .Answer(tab) => if m.index_of(tab) is .Some(i) {
+            let .Some(f) = m.tabs[i].far else { return }
+            let .Some(s) = m.server(f.id) else { return }
+            let (what, dir, was, text): (u64, str, str, str) = (f.ask, f.dir.clone(), f.at.clone(), f.answer.value.trim())
+            if what == 3 { if text.starts_with("/") { far_go(mut m, mut side, i, text, now) } else { say(mut m, "A folder on the server starts with /", true, now); return } }
+            else {
+                let bad: str = bad_name(text)
+                if !bad.is_empty() || text.contains("\n") { say(mut m, bad, true, now); return }
+                if f.list.any({ e => e.name == text }) && was != joined(dir, text) { say(mut m, "“$text” is already there", true, now); return }
+                if was != joined(dir, text) { side.far_jobs.push(far_do(s, [if what == 1 { ("mkdir", joined(dir, text), "") } else { ("rename", was, joined(dir, text)) }])) }
+            }
+            m.queue.push(.Srv(.Ask { tab, what: 0 }))
+        }
+        .Get(tab) => if m.index_of(tab) is .Some(i) { far_get(mut m, mut side, i, now) }
+        .PathOf(tab) => if m.index_of(tab) is .Some(i) { if m.tabs[i].far is .Some(f) { let text: str = ""; for x in f.picked { text = if text.is_empty() { x.clone() } else { "$text\n$x" } }; let _ = sh.clipboard_write(text) } }
+        .Remove(tab) => if m.index_of(tab) is .Some(i) {
+            let .Some(f) = m.tabs[i].far else { return }
+            let .Some(s) = m.server(f.id) else { return }
+            let ops: Vec<(str, str, str)> = []
+            let names: str = ""
+            let folders: bool = false
+            for e in f.list { if f.picked.contains(e.path) { if e.dir { folders = true }; ops.push((if e.dir { "rmdir" } else { "rm" }, e.path.clone(), "")); if ops.len() <= 6 { names = "$names\n${e.name}" } } }
+            if ops.is_empty() { return }
+            let n: u64 = ops.len()
+            if n > 6 { names = "$names\nand ${n - 6} more" }
+            ask_sheet(mut m, 4, "Delete from ${s.name}?", "${if n == 1 { "This is" } else { "These $n are" }} deleted from the server for good:\n$names${if folders { "\n\nA folder goes only when it is empty." } else { "" }}", "Delete${if n > 1 { " $n" } else { "" }}", true, s.id, [far_do(s, ops)])
+        }
+        .Shell { id, dir } => {
+            let .Some(s) = m.server(id) else { return }
+            if !bad_server(s.host, "${s.port}", s.user).is_empty() { say(mut m, "This connection has no usable host name", true, now); return }
+            open_tab(mut m, mut ss, sh, fonts, mut next, .Viewer, "SSH · ${s.name}", m.home, ["/bin/sh", "-c", SHELL_SCRIPT, "sh", s.host.clone(), s.user.clone(), "${s.port}", s.key.clone(), if dir.is_empty() { if s.path == "/" { "" } else { s.path.clone() } } else { dir.clone() }, side_dir(side)], now)
+        }
+        .Put { id, paths } => {
+            let .Some(s) = m.server(id) else { return }
+            match plan_upload(s, m.path, paths) {
+                .Err(e) => say(mut m, e, true, now)
+                .Ok(sends) => ask_upload(mut m, mut side, s, move sends, now)
+            }
+        }
+        .New(project) => open_form(mut m, .None, "", project)
+        .Edit(id) => if m.server(id) is .Some(s) { let project: str = ""; for o in m.own_servers { if "own:${o.id}" == id { project = o.project.clone() } }; open_form(mut m, .Some(s), id, project) }
+        .Copy(id) => if m.server(id) is .Some(s) { let c: Server = s.clone(); c.name = "${s.name} copy"; open_form(mut m, .Some(c), "", "") }
+        .Sure(id) => { m.own_servers.retain { o => "own:${o.id}" != id }; let _ = m.secrets.remove(id); if m.kept.contains(id) { m.vault.push((id.clone(), "")) }; let e: str = keep_servers(m, side); if !e.is_empty() { say(mut m, e, true, now) } }
+        .Import => import_servers(mut m, mut side)
+        .Fold(g) => if g.is_empty() { m.servers_folded = !m.servers_folded } else if m.groups_folded.contains(g) { m.groups_folded.retain { x => x != g } } else { m.groups_folded.push(g.clone()) }
+        .Kind(k) => if std.mem.take(mut m.sheet) is .Some(s) {
+            // A port nobody chose follows the kind.
+            if s.fields[3].value == "${protocol_port(KINDS[s.kind].0)}" { s.fields[3].set("") }
+            s.kind = k
+            m.sheet = .Some(move s)
+        }
+        .Adv => if std.mem.take(mut m.sheet) is .Some(s) { s.adv = !s.adv; m.sheet = .Some(move s) }
+        .Tick(i) => if std.mem.take(mut m.sheet) is .Some(s) { s.ticks[i] = !s.ticks[i]; m.sheet = .Some(move s) }
+        .Ticks { ids, on } => if std.mem.take(mut m.sheet) is .Some(s) { for i in ids { s.ticks[i] = on }; m.sheet = .Some(move s) }
+        .From(n) => if std.mem.take(mut m.sheet) is .Some(s) { s.kind = n; s.adv = false; m.sheet = .Some(move s) }
+        .Into(path) => if std.mem.take(mut m.sheet) is .Some(s) { if path == "?" { s.adv = !s.adv } else { s.adv = false; s.project = path.clone() }; m.sheet = .Some(move s) }
+        .Secrets => if std.mem.take(mut m.sheet) is .Some(s) { s.secrets = !s.secrets; m.sheet = .Some(move s) }
+        .Shut => { keep_message(mut m); m.sheet = .None }
+        .Done => {
+            let .Some(s) = std.mem.take(mut m.sheet) else { return }
+            match s.what {
+                1 => { s.error = save_form(mut m, side, s); if !s.error.is_empty() { m.sheet = .Some(move s); return }; m.servers_folded = false }
+                7 => m.queue.push(.Disk(.Sure))
+                8 | 13 => { m.sheet = .Some(move s); return }
+                9 => m.queue.push(.Gh(.Sure))
+                11 => stop_hauls(mut m, mut side, now)
+                12 => { s.error = name_given(mut m, mut side, sh, s, now); if !s.error.is_empty() { m.sheet = .Some(move s); return } }
+                6 => m.queue.push(.Act(.Go { id: s.id.clone(), line: s.project.clone() }))
+                2 => { if s.fields[5].value.is_empty() { m.sheet = .Some(move s); return }; know_secret(mut m, s.id, s.fields[5].value, s.secrets) }
+                5 => {
+                    let k: u64 = 0
+                    for o in m.own_servers { if (try std.num.parse_u64(o.id)).ok() is .Some(n) { if n >= k { k = n + 1 } } }
+                    let added: u64 = 0
+                    for i in 0..s.leads.len() {
+                        if !s.ticks[i] { continue }
+                        let o: OwnServer = s.leads[i].server.clone()
+                        o.id = "$k"
+                        k += 1
+                        added += 1
+                        o.project = s.project.clone()
+                        if !s.project.is_empty() { o.group = "" }
+                        if s.secrets && !s.leads[i].secret.is_empty() { know_secret(mut m, "own:${o.id}", s.leads[i].secret, true) }
+                        m.own_servers.push(o)
+                    }
+                    let e: str = keep_servers(m, side)
+                    if e.is_empty() { m.servers_folded = false; say(mut m, "Imported $added connection${if added == 1 { "" } else { "s" }}", false, now) } else { say(mut m, e, true, now) }
+                }
+                _ => {}
+            }
+            for j in s.jobs {
+                if m.index_of(j.tab) is .Some(i) { if std.mem.take(mut m.tabs[i].far) is .Some(f) { if f.state != 2 { f.state = 1 }; f.busy = true; m.tabs[i].far = .Some(move f) } }
+                if (j.what == "put" || j.what == "get") && j.then.is_empty() { haul(mut m, mut side, j.clone()) } else if j.what == "put" || j.what == "get" { side.haul_jobs.push(j.clone()) } else if j.what == "trust" && s.jobs.any({ x => x.haul > 0 }) { side.cart_jobs.push(j.clone()) } else if j.what == "there" || j.what == "look" { side.haul_jobs.push(j.clone()) } else if j.what == "trust" && s.jobs.any({ x => x.what == "put" || x.what == "get" || x.what == "there" || x.what == "look" }) { side.haul_jobs.push(j.clone()) } else { side.far_jobs.push(j.clone()) }
+            }
+        }
+        .Hush => m.toast = .None
+        .Words(_) | .Said(_) | .Field { .. } => {}
+    }
+    m.dirty = true
+}
+
+priv fn open_srv_menu(mut m: Model, msg: Srv) {
+    let items = srv_menu(m, msg)
+    if items.is_empty() { return }
+    // One of the sidebar's hangs from its row.
+    let side: bool = msg is .More(_) && m.mouse_x < m.left_w + 10.0
+    let menu = Menu { x: if side { menu_side(m) } else { m.mouse_x + 1.0 }, y: m.mouse_y + 1.0, items: move items }
+    if side { menu.y = menu_below(m, menu_high(menu)) }
+    m.menu = .Some(move menu)
+}

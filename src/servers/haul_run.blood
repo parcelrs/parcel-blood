@@ -1,0 +1,184 @@
+/// Transfers at work: the hidden command that moves files, held, stopped and gone on with; see `hauls_view.blood`.
+namespace parcel
+
+priv const LEAVE_NS: u64 = 4_000_000_000
+
+/// A signal for a hidden command and everything it started.
+priv fn signal_all(pid: u64, name: str) needs { std.sys.Process } {
+    if pid < 2 { return }
+    let c = std.sys.command("/bin/kill")
+    std.sys.arg(mut c, "-$name")
+    std.sys.arg(mut c, "--")
+    std.sys.arg(mut c, "-$pid")
+    c.stderr = .Null
+    let _done: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+/// Puts a transfer in the list and in line. One that waited for a password goes on where it was.
+priv fn haul(mut m: Model, mut side: Side, move job: Job) {
+    m.dirty = true
+    m.toast = .None
+    if job.haul == 0 {
+        let id: u64 = m.hauls.next
+        m.hauls.next += 1
+        job.haul = id
+        let _ = try m.hauls.list.insert(0, Haul { id, up: job.what == "put", name: job.server.name.clone(), total: job.sends.len(), size: sends_size(job.sends.view_of()), job: job.clone() })
+    } else {
+        for h in mut m.hauls.list { if h.id == job.haul { h.running = true; h.failed.retain { f => f.0 != "Connection" }; h.lost.retain { l => !job.sends.any({ x => x.remote == l.remote }) }; h.job = job.clone() } }
+    }
+    side.cart_jobs.push(move job)
+}
+
+/// Files that came whole take their names; what was cut off goes.
+priv fn bring_in(job: Job, went: u64) -> u64 needs { std.sys.Fs } {
+    if job.what != "get" { return went }
+    let good: u64 = 0
+    for i in 0..job.sends.len() {
+        let from: str = "${job.sends[i].local}.parcel-${job.dir}"
+        if i < went && (try std.sys.Fs.rename(from, job.sends[i].local)).ok() is .Some(_) { good += 1 } else { let _ = try std.sys.Fs.remove(from) }
+    }
+    good
+}
+
+/// Takes the half of a file that was cut off away from the server.
+priv fn sweep(mut side: Side, job: Job, went: u64) {
+    if job.what != "put" || went >= job.sends.len() { return }
+    let left: str = "${job.sends[went].remote}.parcel-${job.dir}"
+    side.haul_jobs.push(if job.server.ssh() { Job { what: "sweep", server: job.server.clone(), lines: "-rm ${sftp_word(left)}" } } else { Job { what: "sweep", server: job.server.clone(), words: ["DELE ${far_name(job.server, left)}"] } })
+}
+
+priv fn haul_over(mut m: Model, mut side: Side, h: Haul, now: u64) needs { std.sys.Fs } {
+    if h.stopped { say(mut m, "Transfer cancelled", false, now) }
+    else if h.failed.is_empty() { say(mut m, if h.up { "Upload complete" } else { "Download complete" }, false, now) }
+    else { say(mut m, "${plural(h.failed.len(), "file")} failed — see Transfers", true, now) }
+    if !h.stopped {
+        let what: str = if h.up { "uploaded" } else { "downloaded" }
+        tell_of(m, mut side, "notify_uploads", 2, h.job.server.name, if h.failed.is_empty() { "${plural(h.total, "file")} $what" } else { "${plural(h.failed.len(), "file")} failed — see Transfers" }, now)
+    }
+    if h.up { far_again(mut m, mut side, h.job.server.id, now) } else { side.stale = true; refresh_files(mut m, mut side) }
+}
+
+/// The command that moved files ended.
+priv fn cart_came(mut m: Model, mut side: Side, job: Job, kind: str, said: str, went: u64, now: u64) needs { std.sys.Fs } {
+    m.dirty = true
+    let all: u64 = job.sends.len()
+    let good: u64 = bring_in(job, if kind == "ok" { all } else { went })
+    if kind != "ok" { sweep(mut side, job, went) }
+    let ended: Option<Haul> = .None
+    let again: Vec<Job> = []
+    for h in mut m.hauls.list {
+        if h.id != job.haul { continue }
+        let rest = h.ended(good, if kind == "ok" || good < went { "Couldn't be written here" } else { said })
+        if rest.is_empty() { ended = .Some(h.clone()); continue }
+        let next = if h.up { put_job(job.server, rest, job.dir) } else { get_job(job.server, move rest, job.dir) }
+        next.haul = h.id
+        h.job = next.clone()
+        again.push(move next)
+    }
+    for j in again { let _ = try side.cart_jobs.insert(0, j.clone()) }
+    if ended is .Some(h) { haul_over(mut m, mut side, h, now) }
+}
+
+/// A transfer whose server wants something first: it waits, and can be tried again from the panel.
+priv fn haul_waits(mut m: Model, job: Job, said: str) {
+    for h in mut m.hauls.list { if h.id == job.haul { h.running = false; h.speed = 0.0; h.failed.push(("Connection", said.clone())); for x in job.sends { h.lost.push(x.clone()) } } }
+}
+
+/// How far the files under way are, and the next one's turn.
+priv fn look_at_cart(mut m: Model, mut side: Side, now: u64) {
+    if side.cart.is_empty() {
+        // One that is held lets the others pass.
+        for i in 0..side.cart_jobs.len() {
+            let id: u64 = side.cart_jobs[i].haul
+            if m.hauls.list.any({ h => h.id == id && h.held }) { continue }
+            if i > 0 { if side.cart_jobs.try_remove(i) is .Some(j) { let _ = try side.cart_jobs.insert(0, move j) } }
+            break
+        }
+        side.cart_len = 0
+        side.cart_pid = 0
+        return
+    }
+    if side.cart_jobs.is_empty() || side.cart_out.len() == side.cart_len { return }
+    side.cart_len = side.cart_out.len()
+    let text: str = std.text.from_utf8_lossy(side.cart_out.view_of())
+    let (pid, offset) = remote_signs(text)
+    side.cart_pid = pid
+    let went: u64 = remote_count(text)
+    for h in mut m.hauls.list { if h.id == side.cart_jobs[0].haul { h.went(went, offset, now) } }
+    m.dirty = true
+}
+
+/// Whether the front of the line may start.
+priv fn cart_free(m: Model, side: Side) -> bool {
+    if !side.cart.is_empty() { return true }
+    if side.cart_jobs.is_empty() { return false }
+    let id: u64 = side.cart_jobs[0].haul
+    !m.hauls.list.any({ h => h.id == id && h.held })
+}
+
+priv fn stop_haul(mut m: Model, mut side: Side, id: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let at: Option<u64> = .None
+    for i in 0..side.cart_jobs.len() { if side.cart_jobs[i].haul == id { at = .Some(i) } }
+    let went: u64 = 0
+    if at is .Some(i) {
+        let going: bool = i == 0 && !side.cart.is_empty()
+        if going {
+            let text: str = std.text.from_utf8_lossy(side.cart_out.view_of())
+            went = remote_count(text)
+            let pid: u64 = remote_signs(text).0
+            signal_all(pid, "TERM")
+            signal_all(pid, "CONT")
+            end_session(mut side.cart, 0, true)
+        }
+        if side.cart_jobs.try_remove(i) is .Some(job) { if going { went = bring_in(job, went); sweep(mut side, job, went) } }
+    }
+    for h in mut m.hauls.list {
+        if h.id != id || !h.running { continue }
+        let n: u64 = std.num.min(went, h.job.sends.len())
+        h.done = h.was_done + n
+        h.sent = h.was_sent + sends_size(h.job.sends[0u64..n])
+        for i in n..h.job.sends.len() { h.lost.push(h.job.sends[i].clone()) }
+        h.running = false; h.stopped = true; h.held = false; h.speed = 0.0; h.file = ""
+    }
+}
+
+priv fn do_haul(mut m: Model, mut side: Side, what: HaulMsg, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    m.dirty = true
+    match what {
+        .Open => { m.hauls.open = !m.hauls.open; m.menu = .None; m.spend.open = false; m.acts.open = false; m.updates_open = false }
+        .Shut => m.hauls.open = false
+        .Filter(k) => m.hauls.filter = k
+        .Clear => { m.hauls.list.retain { h => h.running }; if m.hauls.list.is_empty() { m.hauls.open = false; m.hauls.filter = 0 } }
+        .Hold(id) => {
+            let held: bool = false
+            for h in mut m.hauls.list { if h.id == id && h.running { h.held = !h.held; held = h.held; h.speed = 0.0; h.seen_ns = 0 } }
+            if !side.cart.is_empty() && !side.cart_jobs.is_empty() && side.cart_jobs[0].haul == id {
+                signal_all(remote_signs(std.text.from_utf8_lossy(side.cart_out.view_of())).0, if held { "STOP" } else { "CONT" })
+            }
+        }
+        .Stop(id) => {
+            stop_haul(mut m, mut side, id)
+            let over: Option<Haul> = .None
+            for h in m.hauls.list { if h.id == id { over = .Some(h.clone()) } }
+            if over is .Some(h) { haul_over(mut m, mut side, h, now) }
+        }
+        .Again(id) => {
+            let next: Option<Job> = .None
+            for h in m.hauls.list { if h.id == id && !h.running && !h.lost.is_empty() {
+                let mark: str = "${now % 1_000_000_007}"
+                let l: Vec<Send> = h.lost.clone()
+                let s: Server = m.server(h.job.server.id) ?? h.job.server.clone()
+                next = .Some(if h.up { put_job(s, l, mark) } else { get_job(s, move l, mark) })
+            } }
+            if move next is .Some(j) { haul(mut m, mut side, move j) }
+        }
+    }
+}
+
+/// Stops every transfer, before the window goes.
+priv fn stop_hauls(mut m: Model, mut side: Side, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let ids: Vec<u64> = []
+    for h in m.hauls.list { if h.running { ids.push(h.id) } }
+    for id in ids { stop_haul(mut m, mut side, id) }
+    side.leave_ns = now + LEAVE_NS
+}

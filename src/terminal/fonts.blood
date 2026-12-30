@@ -1,0 +1,87 @@
+/// The terminals' letters, colours and cells.
+namespace parcel
+
+@derive(Copy) priv struct Fonts { metrics: ui.terminal.CellMetrics, pt: f32, code: ui.terminal.CellMetrics, code_pt: f32, regular: u8, bold: u8, italic: u8, both: u8 }
+
+/// The first of `names` this computer has, in font slot `slot`.
+priv fn bind(mut sh: ui.Window, slot: u8, names: Vec<(str, u8)>, fallback: u8) -> u8 needs { ui.WindowHost } {
+    for n in names { if sh.font(slot, n.0, n.1) { return slot } }
+    fallback
+}
+
+/// Puts `family` in the terminal's slot. False when it isn't here or isn't monospaced.
+priv fn has_font(mut sh: ui.Window, family: str) -> bool needs { ui.WindowHost } {
+    if family.is_empty() || !sh.font(ui.FACE_USER, family, 0) { return false }
+    let gap: f32 = sh.measure_text("iiiiiiiiii", 20.0, ui.FACE_USER, "") - sh.measure_text("MMMMMMMMMM", 20.0, ui.FACE_USER, "")
+    gap < 0.5 && gap > -0.5
+}
+
+/// Menlo as MesloLGS when it is there: the same letters with the icons prompts and agents draw.
+/// A family chosen in the settings goes first when this computer has it and all its letters are equally wide.
+/// The terminals' letters and the editor's, each in its own size.
+priv fn measure(m: Model, mut sh: ui.Window, headless: bool, family: str) -> Fonts needs { ui.WindowHost } {
+    let all: Fonts = measure_at(mut sh, headless, m.font_pt / m.ui_size(), family)
+    let code: Fonts = measure_at(mut sh, headless, m.code_pt() / m.ui_size(), family)
+    Fonts { code: code.metrics, code_pt: code.pt, ..all }
+}
+
+priv fn measure_at(mut sh: ui.Window, headless: bool, pt: f32, family: str) -> Fonts needs { ui.WindowHost } {
+    let base = ui.terminal.CellMetrics.default_mono()
+    let scale: f32 = if headless { 2.0 } else {
+        match sh.window_display() { .Some(d) if d.scale > 0.0 => d.scale, _ => 2.0 }
+    }
+    let one: u8 = ui.FACE_USER
+    let own: bool = has_font(mut sh, family)
+    let regular: u8 = if own { one } else { bind(mut sh, one, [("MesloLGS-NF-Regular", 0), ("MesloLGS NF", 0), ("Menlo-Regular", 0)], ui.FACE_MONO) }
+    let bold: u8 = if own { bind(mut sh, one + 1, [("$family-Bold", 3), ("$family Bold", 3), (family.clone(), 3)], regular) } else { bind(mut sh, one + 1, [("MesloLGS-NF-Bold", 3), ("Menlo-Bold", 3), ("SF Mono", 3)], regular) }
+    let italic: u8 = if own { bind(mut sh, one + 2, [("$family-Italic", 0), ("$family Italic", 0)], regular) } else { bind(mut sh, one + 2, [("MesloLGS-NF-Italic", 0), ("Menlo-Italic", 0)], regular) }
+    let both: u8 = if own { bold } else { bind(mut sh, one + 3, [("MesloLGS-NF-Bold-Italic", 3), ("Menlo-BoldItalic", 3)], bold) }
+    let ten: f32 = sh.measure_text("MMMMMMMMMM", pt, regular, "")
+    let cell_w: f32 = if std.f32.is_finite(ten) && ten >= 20.0 { ten / 10.0 } else { base.cell_w }
+    let metrics = ui.terminal.CellMetrics { cell_w, scale_factor: scale, pad_x: 8.0, pad_y: 4.0, ..base }
+    if sh.font_metrics(pt, regular) is .Some(fm) {
+        if fm.valid() && fm.line_h() >= 8.0 {
+            // Parcel's rows: 1.2 of the size in whole points, the letters in their middle.
+            metrics.cell_h = (pt * 1.2 + 0.5).to_u64().to_f32()
+            metrics.ascent = fm.ascent + (metrics.cell_h - fm.ascent - fm.descent) / 2.0
+            metrics.descent = fm.descent
+        }
+    }
+    Fonts { metrics, pt, code: metrics, code_pt: pt, regular, bold, italic, both }
+}
+
+priv fn rgb_of(n: u64) -> vt.Rgb { vt.Rgb { r: (n / 65536).to_u8(), g: (n / 256 % 256).to_u8(), b: (n % 256).to_u8() } }
+
+/// The terminal's colours, on the card's ground or on the window's for the bottom one.
+priv fn theme(dark: bool, dock: bool) -> ui.terminal.Theme {
+    let t = if dark { ui.terminal.Theme.dark() } else { ui.terminal.Theme.light() }
+    // GitHub's colours, as in the Rust Parcel.
+    let sixteen: [u64; 16] = if dark { [0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4, 0x6e7681, 0xffa198, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xffffff] }
+        else { [0x24292f, 0xcf222e, 0x116329, 0x4d2d00, 0x0969da, 0x8250df, 0x1b7c83, 0x6e7781, 0x57606a, 0xa40e26, 0x1a7f37, 0x633c01, 0x218bff, 0xa475f9, 0x3192aa, 0x8c959f] }
+    for i in 0..16u64 { t.ansi[i] = rgb_of(sixteen[i]) }
+    t.fg = rgb_of(if dark { 0xe6edf3 } else { 0x1f2328 })
+    t.cursor = t.fg
+    t.cursor_text = rgb_of(if dark { 0x1c1c1e } else { 0xffffff })
+    t.selection_bg = rgb_of(if dark { 0x344b69 } else { 0xbed7f5 })
+    t.selection_alpha = 1.0
+    t.bg = if dark { if dock { vt.Rgb { r: 36, g: 36, b: 38 } } else { vt.Rgb { r: 28, g: 28, b: 30 } } } else if dock { vt.Rgb { r: 246, g: 246, b: 247 } } else { vt.Rgb { r: 255, g: 255, b: 255 } }
+    t
+}
+
+priv fn kind_of(dark: bool) -> ui.terminal.ThemeKind { if dark { .Dark } else { .Light } }
+
+priv fn cells_of(m: Model, fonts: Fonts, i: u64) -> ui.terminal.CellMetrics { if m.tabs[i].agent == .Viewer { fonts.code } else { fonts.metrics } }
+
+priv fn new_pane(m: Model, sh: ui.Window, fonts: Fonts, i: u64) -> ui.terminal.PaneState needs { ui.WindowHost } {
+    let (w, h) = m.pane_size(i)
+    let size: vt.GridSize = cells_of(m, fonts, i).grid_for(w, h)
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, kind_of(m.dark))
+    pane.set_metrics(cells_of(m, fonts, i), if m.tabs[i].agent == .Viewer { fonts.code_pt } else { fonts.pt })
+    pane.set_custom_theme(theme(m.dark, m.tabs[i].path.starts_with("dock:")), kind_of(m.dark))
+    pane.mono_face = fonts.regular
+    pane.bold_face = fonts.bold
+    pane.italic_face = fonts.italic
+    pane.bold_italic_face = fonts.both
+    pane.color_emoji_icons = sh.has_cap(ui.CAP_ICONS)
+    pane
+}

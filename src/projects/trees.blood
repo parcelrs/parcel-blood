@@ -1,0 +1,139 @@
+/// New worktrees, after the Rust Parcel: a folder with a branch of its own, named without asking, made from the
+/// default branch as it is on the remote.
+namespace parcel
+
+/// `$$1` is the folder worktrees go to, `$$2` the new name, `$$3` a branch that is there (or #123, a pull request) instead of a new one. Prints the new folder after a group separator, or why not.
+pub const TREE_SCRIPT: str = r##"export GIT_TERMINAL_PROMPT=0 GIT_EDITOR=true
+export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -oBatchMode=yes"
+main=$(git worktree list --porcelain | sed -n '1s/^worktree //p'); cd "$main" || exit 1
+has() { git rev-parse -q --verify "$1" >/dev/null 2>&1; }
+fetch() { git fetch -q origin "$1" >/dev/null 2>&1 & p=$!; n=0; while kill -0 $p 2>/dev/null && [ $n -lt $2 ]; do sleep 0.1; n=$((n+1)); done; kill $p 2>/dev/null; }
+f=$3
+if [ -n "$f" ]; then
+  case $f in "#"*) n=${f#"#"}; case $n in ''|*[!0-9]*) echo "$f isn't a pull request number"; exit 1 ;; esac
+    PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; command -v gh >/dev/null || { echo "The gh CLI isn't installed (brew install gh)."; exit 1; }
+    f=$(gh pr view "$n" --json headRefName,isCrossRepository --jq '"\(.isCrossRepository) \(.headRefName)"' 2>&1) || { echo "$f"; exit 1; }
+    case $f in "false "*) f=${f#* } ;; *) echo "#$n comes from a fork, which isn't supported"; exit 1 ;; esac ;;
+  esac
+  f=${f#origin/}
+  { case $f in -*) false ;; esac; } && git check-ref-format --branch "$f" >/dev/null 2>&1 || { echo "$f isn't a valid branch name"; exit 1; }
+  # Git allows a branch in one folder only: that one is opened.
+  at=$(git worktree list --porcelain | awk -v b="branch refs/heads/$f" '/^worktree /{w=substr($0,10)} $0==b{print w; exit}')
+  [ -z "$at" ] || { printf '\035%s\035%s' "$at" "$f"; exit 0; }
+  has "refs/heads/$f" || fetch "$f" 600
+  slug=$(printf %s "$f" | tr -c '[:alnum:]._-' -); to=$1/$slug; n=2; while [ -e "$to" ]; do to=$1/$slug-$n; n=$((n+1)); done
+  mkdir -p "$1" || exit 1
+  if has "refs/heads/$f"; then git worktree add "$to" "$f" 2>&1 || exit 1
+  elif has "refs/remotes/origin/$f"; then git worktree add --track -b "$f" "$to" "origin/$f" 2>&1 || exit 1
+  else echo "No branch named $f here or on origin"; exit 1; fi
+else
+b=$(git symbolic-ref -q --short refs/remotes/origin/HEAD); b=${b#origin/}
+if [ -z "$b" ]; then for x in main master; do if has "refs/heads/$x"; then b=$x; break; fi; done; fi
+# A bad connection holds it up for ten seconds at most; then the copy that is here is good enough.
+if [ -n "$b" ] && git remote | grep -qx origin; then
+  fetch "$b" 100
+fi
+base=HEAD
+if [ -n "$b" ]; then if has "refs/remotes/origin/$b"; then base="origin/$b"; elif has "refs/heads/$b"; then base=$b; fi; fi
+to="$1/$2"
+mkdir -p "$1" && git worktree add --no-track -b "$2" "$to" "$base" 2>&1 || exit 1
+fi
+# Files Git leaves out that the repository wants in every worktree.
+if [ -f .worktreeinclude ]; then
+  git ls-files -z --others --ignored --exclude-from=.worktreeinclude | head -c 200000 | while IFS= read -r -d '' f; do
+    git check-ignore -q -- "$f" && [ ! -e "$to/$f" ] && mkdir -p "$(dirname "$to/$f")" && cp -p "$f" "$to/$f"
+  done
+fi
+printf '\035%s' "$to""##
+
+priv const ADJECTIVES: [str; 24] = ["amber", "brisk", "calm", "clever", "crisp", "daring", "eager", "gentle", "golden", "hidden", "humble", "lively", "lucky", "mellow", "nimble", "quiet", "rapid", "silver", "steady", "sunny", "swift", "tidy", "vivid", "wild"]
+priv const NOUNS: [str; 24] = ["anchor", "beacon", "canyon", "comet", "courier", "crate", "delta", "ember", "falcon", "harbor", "lantern", "meadow", "orbit", "parcel", "pebble", "pilot", "river", "rocket", "signal", "summit", "tide", "voyage", "willow", "zephyr"]
+
+/// "brisk-harbor-3f2a" out of a UUID.
+pub fn tree_name(id: str) -> str {
+    let a: u64 = hex_at(id, 0) * 16 + hex_at(id, 1)
+    let b: u64 = hex_at(id, 2) * 16 + hex_at(id, 3)
+    "${ADJECTIVES[a % 24]}-${NOUNS[b % 24]}-${id[4u64..8u64]}"
+}
+priv fn hex_at(id: str, i: u64) -> u64 { let c: u64 = std.bytes.of_str(id).byte(i).to_u64(); if c >= 97 { c - 87 } else { c - 48 } }
+
+/// Where a project's worktrees go, out of its own folder.
+pub fn trees_home(home: str, name: str) -> str {
+    let out: str = ""
+    for part in name.split("/") { out = if out.is_empty() { part.clone() } else { "$out-$part" } }
+    out = std.text.replace(out, " ", "-")
+    while out.starts_with(".") { out = out[1u64..out.len()].clone() }
+    "$home/.parcel/worktrees/${if out.is_empty() { "project" } else { out }}"
+}
+
+/// The commands a repository runs in each new worktree, from its `.parcel/config.json`.
+pub fn setup_lines(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = (try std.json.Value.parse(json)).ok() else { return out }
+    let s = below(v, "setup")
+    if s is .Null { s = below(below(v, "scripts"), "setup") }
+    if s.as_str() is .Some(one) { out.push(one) }
+    if s.is_array() {
+        for i in 0..s.len() {
+            if s.at_view(i) is .Some(e) {
+                if e.as_str() is .Some(l) { out.push(l) } else { for k in ["command", "script", "run"] { let l: str = word_at(e, k); if !l.is_empty() { out.push(l); break } } }
+            }
+        }
+    }
+    out.retain { l => !l.trim().is_empty() }
+    out
+}
+
+/// Starts one, for the project at `path`.
+priv fn make_tree(mut m: Model, mut side: Side, sh: ui.Window, path: str, from: str, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Random } {
+    if !m.treeing.is_empty() { return }
+    let .Some(id) = (try std.Uuid.v4()).ok() else { return }
+    let args: Vec<str> = ["-c", TREE_SCRIPT, "sh", trees_home(m.home, name_of(m, path)), tree_name("$id"), from.clone()]
+    let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(1600.0, 600.0)
+    let env: Vec<(str, str)> = []
+    let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try { ui.terminal.LocalSession.spawn_with_env("/bin/sh", args.view_of(), path, size, env.view_of(), .None, [])? }
+    match move res {
+        .Ok(local) => {
+            let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() { .Some(fd) => sh.watch_fd(fd, EV_PTY), .None => .None }
+            side.tree_out.clear()
+            side.tree.push(Session { id: 0, local: move local, wake: move wake })
+            m.treeing = path.clone()
+        }
+        .Err(e) => say(mut m, "Couldn't create a worktree: $e", true, now)
+    }
+}
+
+/// The new folder is listed, and work in it begins.
+priv fn read_tree(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, mut rx: std.bytes.Bytes, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    if !drain(mut side.tree, mut side.tree_out, mut rx) { return }
+    end_session(mut side.tree, 0, false)
+    let path: str = std.mem.take(mut m.treeing)
+    let parts = std.text.replace(std.text.from_utf8_lossy(side.tree_out.view_of()), "\r", "").split("\x1d")
+    m.dirty = true
+    if parts.len() < 2 {
+        let why: str = "Git said nothing"
+        for l in parts[0].split("\n") { if !l.trim().is_empty() { why = l.trim() } }
+        say(mut m, "Couldn't create a worktree: $why", true, now)
+        return
+    }
+    let to: str = parts[1].trim()
+    reload(mut m)
+    unfold(mut m, path)
+    if parts.len() > 2 {
+        say(mut m, "${parts[2].trim()} is already open in its own folder", false, now)
+        let main: bool = to == path || m.workspaces[0].projects.any({ pr => pr.path == path && pr.trees.any({ t => t.main && t.path == to }) })
+        for t in m.tabs { if t.path == path && (t.cwd == to || main && t.cwd.is_empty() && !t.home) { m.queue.push(.Go { path, tab: t.id }); return } }
+        m.queue.push(if main { .Go { path, tab: 0 } } else { .NewAt { path, cwd: to, agent: m.last_new } })
+        return
+    }
+    say(mut m, "Worktree ${base_name(to)} ready", false, now)
+    let lines = setup_lines((try std.sys.Fs.read_text("$to/.parcel/config.json")).ok() ?? "")
+    if !lines.is_empty() {
+        let all: str = "export PARCEL_ROOT_PATH=${quoted(path)} PARCEL_WORKTREE_PATH=${quoted(to)} PARCEL_WORKTREE_NAME=${quoted(base_name(to))}"
+        for l in lines { all = "$all && $l" }
+        start_run(mut m, mut ss, sh, fonts, mut next, path, Target { id: "", kind: "", name: base_name(to), dir: to.clone(), file: "" }, Cmd { label: "Setup", line: all }, now)
+    }
+    m.queue.push(.NewAt { path, cwd: to, agent: m.last_new })
+}

@@ -1,0 +1,268 @@
+/// GitHub where one looks for it: the branch's checks and pull requests over the history, a line over the ship button,
+/// the issues under the notes, and the panel that opens a pull request.
+namespace parcel
+
+pub enum Gh {
+    /// Does what comes next for the branch (see `next_of`).
+    Go
+    /// The panel for a pull request: opened, written by the agent, its description edited, and created (as a draft).
+    Form, Write, Pad(ui.FieldChange), Break, Climb { step: i64, keep: bool }, Create(bool)
+    /// How to merge, from the menu; the deploy after it left out; the branch deleted once it was asked.
+    Way(str), Skip, Sure, FixCi, FixComments(u64), Ready(u64), Resolve
+    /// An issue becomes a step of the goal, or an agent's work.
+    Pull(u64), Ask(u64)
+    /// The tests, where the jobs of the checks are.
+    Tests
+}
+
+pub fn Model.hub(m: Model) -> Option<Hub> { if m.hubs.get_view(m.path) is .Some(h) { if h.error.is_empty() { return .Some(h.to_owned()) } }; .None }
+pub fn Model.checks(m: Model, git: Git) -> Option<Checks> { match m.hub() { .Some(h) => h.checks_of(git.branch), .None => .None } }
+pub fn Model.failing(m: Model, git: Git) -> bool { match m.checks(git) { .Some(c) => c.state == .Failing, .None => false } }
+pub fn Model.merge_way(m: Model) -> str { match m.hub() { .Some(h) => h.how(m.ships.lookup("way:${m.path}") ?? ""), .None => "squash" } }
+
+/// The first place merged work can be deployed to, unless that was done or left out for this branch. What the button ships to comes first.
+pub fn Model.merge_deploy(m: Model, git: Git) -> Option<(str, str)> {
+    if m.ships.contains("merged:${m.path}:${git.branch}") { return .None }
+    let to = m.ship_choice(git)
+    if to.kind == 2 { return .Some((to.key[7u64..to.key.len()].clone(), to.name.clone())) }
+    for t in m.tools(m.path) { if t.cmds.any({ c => c.main }) { return .Some((t.id.clone(), t.name.clone())) } }
+    .None
+}
+
+/// Whether the project in front is a worktree of another folder.
+pub fn Model.in_tree(m: Model) -> bool {
+    for w in m.workspaces { for pr in w.projects { for t in pr.trees { if t.path == m.path && !t.main { return true } } } }
+    false
+}
+
+/// A server or a deploy as the target keeps its own flow; only resolving, merging and cleaning up take its button.
+pub fn Model.next_step(m: Model, git: Git) -> Next {
+    let next = next_of(git, m.hub(), m.merge_deploy(git), m.in_tree())
+    if m.ship_choice(git).kind == 0 { return next }
+    match next { .Resolve | .Merge(_) | .Deploy { .. } | .Drop(_) | .DropTree(_) => next, _ => .None }
+}
+
+/// What the button says for a step, its picture, and how it looks: 0 amber, 1 light, 2 red, 3 green, 4 violet, 5 dark.
+pub fn Model.step_face(m: Model, n: Next) -> Option<(str, str, u64)> {
+    match n {
+        .None => .None
+        .Resolve => .Some(("Resolve", "sparkles", 2))
+        .CreatePr => .Some(("Create pull request", "git-pull-request-create", 1))
+        .FixCi(k) => .Some(("Fix CI ($k failing)", "sparkles", 2))
+        .FixComments(_) => .Some(("Fix comments", "sparkles", 0))
+        .Update(_) => .Some(("Update branch", "arrow-down", 1))
+        .Ready(_) => .Some(("Ready for review", "git-pull-request", 1))
+        .Investigate(_) => .Some(("Investigate merge blocker", "sparkles", 0))
+        .Merge(_) => .Some((way_label(m.merge_way()), "git-merge", 3))
+        .Deploy { name, .. } => .Some(("Deploy $name", "rocket", 5))
+        .Drop(_) => .Some(("Delete branch", "trash", 4))
+        .DropTree(_) => .Some(("Delete worktree", "trash", 4))
+    }
+}
+
+/// Where things stand, for the bottom bar; empty when nothing waits.
+pub fn Model.standing(m: Model, git: Git) -> str {
+    let b: str = git.branch.clone()
+    let conflicts: u64 = 0
+    for c in git.changes { if c.conflict { conflicts += 1 } }
+    match m.next_step(git) {
+        .Resolve => return plural(conflicts, "conflicted file")
+        .CreatePr => return "${plural(std.num.max(git.own, 1), "commit")} on $b, no pull request"
+        .FixCi(k) => return "${plural(k, "check")} failing"
+        .FixComments(n) => return "#$n · changes requested"
+        .Update(base) => return if git.late > 0 { "Behind $base: ${git.late}" } else { "Behind $base" }
+        .Ready(n) => return "#$n is a draft"
+        .Investigate(n) => return "#$n · merging is blocked"
+        .Merge(n) => return "#$n ready to merge"
+        .Deploy { .. } => return "$b was merged · not deployed yet"
+        .Drop(_) => return "$b was merged into ${git.base}"
+        .DropTree(_) => return "$b was merged"
+        .None => {}
+    }
+    let n: u64 = git.changes.len()
+    let to = m.ship_choice(git)
+    if to.kind == 2 { return if n == 0 { "Ready to deploy ${to.name}" } else { "${plural(n, "change")} · ready for ${to.name}" } }
+    if n > 0 { return if to.kind == 0 { "${plural(n, "change")} to commit" } else { "${plural(n, "change")} for ${to.name}" } }
+    if git.remote && git.ahead > 0 && git.behind > 0 { "${git.ahead} unpushed · ${git.behind} behind" }
+    else if git.remote && git.ahead > 0 { plural(git.ahead, "unpushed commit") }
+    else if git.remote && git.behind > 0 { plural(git.behind, "incoming commit") } else { "" }
+}
+
+priv fn check_mark(m: Model, p: Palette, mut v: ui.View<Msg>, key: str, s: CheckState, pt: f32) {
+    if s == .Pending { ui.kit.spinner(mut v, key, pt, p.warning); return }
+    lucide(m, mut v, key, match s { .Passing => "circle-check", .Failing => "circle-x", _ => "circle-minus" }, pt, pt, match s { .Passing => "g", .Failing => "r", _ => "i" })
+}
+
+/// "✓ Checks passing on main"; a click shows the jobs.
+priv fn draw_checks(m: Model, p: Palette, key: str, c: Checks, branch: str, mut v: ui.View<Msg>) {
+    let jobs: bool = m.has_tests()
+    v.row(key, ui.Box { h: fixed(24.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: if jobs || !c.url.is_empty() { .Some(p.row_hover) } else { .None } }) }) { mut v =>
+        if jobs { v.on_click(.Gh(.Tests)) } else if !c.url.is_empty() { v.on_click(.Act(.Web(c.url.clone()))) }
+        v.describe_label(c.label())
+        check_mark(m, p, mut v, "i", c.state, 12.0)
+        let more: str = if c.name.is_empty() || c.state == .Passing { "" } else { " · ${c.name}" }
+        v.text_box("t", "${c.label()} on $branch$more", .Fill, .Hug, ink(mut v, if c.state == .Failing { p.danger } else { p.muted }, 10.5, ui.FACE_REGULAR))
+    }
+    if jobs { hint(mut v, "Show the tests and what failed", 0) } else if !c.url.is_empty() { hint(mut v, "Open on GitHub", 0) }
+}
+
+priv fn pull_tone(x: Pull) -> str { if x.draft { "f" } else if x.review == "APPROVED" { "g" } else if x.review == "CHANGES_REQUESTED" { "r" } else { "a" } }
+
+/// Over the history: the branch's checks and the pull requests that concern the person, the branch's own first.
+priv fn draw_hub(m: Model, p: Palette, git: Git, mut v: ui.View<Msg>) {
+    let .Some(h) = m.hubs.get_view(m.path) else { return }
+    if !h.error.is_empty() {
+        v.row("gh-error", ui.Box { h: fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text_box("t", "GitHub isn't reachable with gh", .Fill, .Hug, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR)) }
+        hint(mut v, h.error, 0)
+        return
+    }
+    if h.checks_of(git.branch) is .Some(c) { draw_checks(m, p, "gh-checks", c, git.branch, mut v) }
+    let list: Vec<Pull> = []
+    for rank in 0..3u64 {
+        for x in h.pulls {
+            let here: bool = x.branch == git.branch && !x.fork
+            let k: u64 = if here { 0 } else if x.asks_me { 1 } else if x.mine { 2 } else { 3 }
+            if k == rank { list.push(x.clone()) }
+        }
+    }
+    if list.is_empty() { return }
+    v.row("gh-head", ui.Box { h: fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0 } }) { mut v =>
+        lucide(m, mut v, "i", "git-pull-request", 12.0, 12.0, "i")
+        v.text("t", "Pull requests", ink(mut v, p.muted, 10.0, ui.FACE_REGULAR))
+    }
+    for i in 0..std.num.min(list.len(), 5) {
+        let x = list[i]
+        v.col("gh-pr$i", ui.Box { h: fixed(42.0), gap: 8.0, justify: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+            v.on_click(.Act(.Web(x.url.clone())))
+            v.describe_label("#${x.number} ${x.title}")
+            v.row("a", ui.Box { h: fixed(12.0), gap: 6.0, align: .Center }) { mut v =>
+                lucide(m, mut v, "i", if x.draft { "git-pull-request-draft" } else { "git-pull-request" }, 12.0, 12.0, pull_tone(x))
+                v.text_box("t", x.title, .Fill, .Hug, ink(mut v, p.text, 12.0, ui.FACE_REGULAR))
+            }
+            v.row("b", ui.Box { h: fixed(10.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text("n", "#${x.number}", ink(mut v, p.faint, 10.0, ui.FACE_REGULAR))
+                let who: str = if x.asks_me { "review requested from you" } else if x.branch == git.branch { "this branch" } else { x.branch.clone() }
+                let state: str = x.status()
+                let room: f32 = std.num.max(m.right_w - 90.0, 60.0)
+                let w: f32 = std.num.min(v.measure_text(who, ui.Font.sized(10.0, ui.FACE_REGULAR)) + 1.0, if state.is_empty() { room } else { room * 0.5 })
+                v.text_box("w", who, fixed(w), .Hug, ink(mut v, if x.asks_me { p.accent } else { p.faint }, 10.0, ui.FACE_REGULAR))
+                v.text_box("s", state, .Fill, .Hug, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR))
+                if x.checks is .Some(c) { check_mark(m, p, mut v, "c", c.state, 10.0) }
+            }
+        }
+        hint(mut v, "Open on GitHub", 0)
+    }
+    if list.len() > 5 && list[0].url.contains("/pull/") { draw_more(mut v, p, "gh-more", "${list.len() - 5} more on GitHub", .Act(.Web("${list[0].url.split("/pull/")[0]}/pulls"))) }
+    v.spacer("gh-end", .Fill, fixed(4.0))
+}
+
+/// Over the ship button: the branch's pull request, else its checks, else a way to open one.
+priv fn draw_pull_line(m: Model, p: Palette, git: Git, mut v: ui.View<Msg>) {
+    let .Some(h) = m.hub() else { return }
+    let st = v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) })
+    if h.pull_of(git.branch) is .Some(x) {
+        v.row("pull", ui.Box { h: fixed(22.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: st }) { mut v =>
+            v.on_click(.Act(.Web(x.url.clone())))
+            v.describe_label("#${x.number} ${x.title}")
+            lucide(m, mut v, "i", if x.draft { "git-pull-request-draft" } else { "git-pull-request" }, 12.0, 12.0, pull_tone(x))
+            v.text("n", "#${x.number}", ink(mut v, p.text, 10.5, ui.FACE_REGULAR))
+            v.text_box("s", x.status(), .Fill, .Hug, ink(mut v, p.muted, 10.5, ui.FACE_REGULAR))
+            if x.checks is .Some(c) { check_mark(m, p, mut v, "c", c.state, 11.0) }
+        }
+        hint(mut v, "#${x.number} ${x.title} · open on GitHub", 0)
+        return
+    }
+    if h.checks_of(git.branch) is .Some(c) { draw_checks(m, p, "pull", c, git.branch, mut v); return }
+    // The button itself offers it when nothing else waits.
+    if git.base.is_empty() || git.branch == git.base || !git.upstream || m.next_step(git) == .CreatePr { return }
+    v.row("pull", ui.Box { h: fixed(22.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Gh(.Form))
+        v.describe_label("Create pull request")
+        lucide(m, mut v, "i", "git-pull-request-create", 12.0, 12.0, "i")
+        v.text("t", "Create pull request…", ink(mut v, p.muted, 10.5, ui.FACE_REGULAR))
+    }
+    hint(mut v, "Write and open a pull request for this branch", 0)
+}
+
+/// The bottom bar's way to the ship button: what waits, and an arrow.
+priv fn draw_standing(m: Model, p: Palette, git: Git, mut v: ui.View<Msg>) {
+    let busy: bool = !m.doing.is_empty() && m.doing_path == m.path
+    let text: str = if busy { m.doing.clone() } else { m.standing(git) }
+    if text.is_empty() { return }
+    let bad: bool = m.failing(git)
+    let color: ui.Color = if bad { p.danger } else { p.ship }
+    v.row("standing", ui.Box { w: .Hug, h: fixed(24.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(.ShipShow)
+        v.describe_label(text)
+        if busy { ui.kit.spinner(mut v, "s", 11.0, color) }
+        v.text("t", text, ink(mut v, color, 12.0, ui.FACE_REGULAR))
+        lucide(m, mut v, "i", "arrow-right", 12.0, 12.0, if bad { "r" } else { "s" })
+    }
+    hint(mut v, if m.page == 1 && !m.right_hidden { "Ship from the row under Changes" } else { "Open Changes to ship" }, 0)
+}
+
+/// Under the notes: the project's open issues, those of the person first.
+priv fn draw_issues(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(h) = m.hub() else { return }
+    if h.issues.is_empty() { return }
+    v.col("issues", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("h", ui.Box { h: fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
+            v.text("t", "Issues on GitHub", ink(mut v, p.muted, 12.0, ui.FACE_BOLD))
+            v.text("n", "${h.issues.len()} open", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+        }
+        for i in 0..std.num.min(h.issues.len(), 15) {
+            let x = h.issues[i]
+            v.stack("i$i", ui.Box { h: fixed(30.0) }) { mut v =>
+                v.on_click(.Act(.Web(x.url.clone())))
+                v.describe_label("#${x.number} ${x.title}")
+                let over: bool = v.hover_within(v.scope_id())
+                v.row("r", ui.Box { h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    lucide(m, mut v, "i", "circle-dot", 13.0, 13.0, if x.mine { "a" } else { "g" })
+                    v.text("n", "#${x.number}", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+                    v.text_box("t", x.title, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                    if x.mine { v.text("m", "assigned to you", ink(mut v, p.accent, 11.0, ui.FACE_REGULAR)) }
+                    if !x.label.is_empty() { v.row("l", ui.Box { w: .Hug, h: fixed(18.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(p.strong) }) }) { mut v => v.text("t", x.label, ink(mut v, p.muted, 11.0, ui.FACE_REGULAR)) } }
+                }
+                if over { over_end(mut v, p.card, 0.0) { mut v =>
+                    if m.goal_open(m.path) { ghost(mut v, p, "pull", "Pull in", .Gh(.Pull(i))); hint(mut v, "Add it to the goal's steps", 0) }
+                    ghost(mut v, p, "ask", "Ask", .Gh(.Ask(i)))
+                    hint(mut v, "Start an agent on this issue", 0)
+                } }
+            }
+        }
+    }
+}
+
+pub fn pad_root() -> ui.Id { ui.Id.root().child("root").child("sheet").child("at").child("box").child("in").child("body").child("pad").child("in") }
+
+/// The panel's title and description, the description in rows as a message is written.
+pub fn Sheet.has_pad(s: Sheet) -> bool { s.what == 8 || s.what == 13 }
+
+/// The title of a pull request and what it is about, or a commit's message.
+priv fn draw_pull_form(m: Model, p: Palette, s: Sheet, wide: f32, mut v: ui.View<Msg>) {
+    if s.what == 8 { sheet_entry(mut v, p, s, 0, .Fill, "", "Title") }
+    let empty: str = if s.what == 8 { "What changed and why" } else { "Describe these changes · ⌘↩ to commit" }
+    let c = s.pad
+    let place = ui.Rect.new(0.0, 0.0, wide - 22.0, WORDS_ROW * c.writing.shown().to_f32())
+    let tall: f32 = std.num.max(place.h, WORDS_ROW * (if s.what == 8 { 6.0f32 } else { 2.0f32 }))
+    v.col("pad", ui.Box { h: fixed(tall + 16.0), pad: ui.Insets.xy(10.0, 7.0), style: v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.border), bg: .Some(p.card), clip_children: true }) }) { mut v =>
+        v.stack("in", ui.Box { w: fixed(place.w), h: fixed(tall) }) { mut v =>
+            let clear: ui.Color = ui.Color.with_alpha(p.card, 0.0)
+            v.text_field(CHAT_KEY, empty, c.field, ui.FieldSpec { w: fixed(1.0), h: fixed(1.0), style: v.style(ui.Style { color: .Some(clear), caret_ink: .Some(clear), bg: .Some(p.card), font: ui.Font.sized(WORDS_PT, ui.FACE_REGULAR) }) }, { move x => .Gh(.Pad(move x)) })
+            v.on_key(.Enter, ui.Mods {}, .Gh(.Break))
+            v.on_key(.Enter, ui.Mods { shift: true }, .Gh(.Break))
+            if s.what == 13 { v.on_key(.Enter, ui.Mods { cmd: true }, .Save(!s.id.is_empty())) }
+            v.on_key(.Up, ui.Mods {}, .Gh(.Climb { step: -1, keep: false }))
+            v.on_key(.Down, ui.Mods {}, .Gh(.Climb { step: 1, keep: false }))
+            v.on_key(.Up, ui.Mods { shift: true }, .Gh(.Climb { step: -1, keep: true }))
+            v.on_key(.Down, ui.Mods { shift: true }, .Gh(.Climb { step: 1, keep: true }))
+            draw_words(m, p, c, place, empty, "", m.pad_on, mut v)
+        }
+    }
+    if !s.say.is_empty() {
+        v.row("say-row", ui.Box { h: fixed(16.0), gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "s", 12.0, p.muted)
+            v.text_box("t", s.say, .Fill, .Hug, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+        }
+    }
+}

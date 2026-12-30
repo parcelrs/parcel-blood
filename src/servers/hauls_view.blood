@@ -1,0 +1,246 @@
+/// Files on their way to and from servers: the pill in the title bar and the panel under it, after the Rust Parcel's
+/// `render_transfers`.
+namespace parcel
+
+pub enum HaulMsg {
+    Open, Shut
+    /// 0 all, 1 those under way, 2 those with files that failed.
+    Filter(u64)
+    /// Held or let go on, stopped, and what is left of it sent again.
+    Hold(u64), Stop(u64), Again(u64)
+    Clear
+}
+
+/// One transfer. `sent` and `done` count what went through; `job` holds the files still under way.
+pub struct Haul {
+    id: u64, up: bool, name: str, total: u64, size: u64 = 0, job: Job
+    running: bool = true, held: bool = false, stopped: bool = false
+    done: u64 = 0, sent: u64 = 0, file: str = "", speed: f64 = 0.0
+    /// What was through before the run under way, and how it stood when the speed was last taken.
+    was_done: u64 = 0, was_sent: u64 = 0, seen: u64 = 0, seen_ns: u64 = 0
+    /// Files that didn't go, why, and how many in a row; `lost` are those to send again.
+    failed: Vec<(str, str)> = [], lost: Vec<Send> = [], bad_run: u64 = 0
+}
+
+pub struct Hauls { open: bool = false, filter: u64 = 0, list: Vec<Haul> = [], next: u64 = 1 }
+
+priv const HAULS_W: f32 = 300.0
+/// More files than this are looked over before they go.
+pub const MANY_SENDS: u64 = 25
+/// After this many that failed one after another the rest isn't tried.
+priv const BAD_RUN: u64 = 3
+
+pub fn sends_size(l: [Send]) -> u64 { let n: u64 = 0; for x in l { n += x.size }; n }
+
+/// `went` files of the run under way are through and `offset` bytes of the next one are read.
+pub fn Haul.went(mut h: Haul, went: u64, offset: u64, now: u64) {
+    let n: u64 = std.num.min(went, h.job.sends.len())
+    h.done = h.was_done + n
+    let sent: u64 = h.was_sent + sends_size(h.job.sends[0u64..n])
+    if n < h.job.sends.len() { h.file = h.job.sends[n].rel.clone(); sent += std.num.min(offset, h.job.sends[n].size) }
+    h.sent = std.num.max(sent, h.sent)
+    if h.seen_ns == 0 { h.seen_ns = now; h.seen = h.sent; return }
+    let past: u64 = now.saturating_sub(h.seen_ns)
+    if past < 350_000_000 { return }
+    let rate: f64 = (h.sent - std.num.min(h.seen, h.sent)).to_f64() / (past.to_f64() / 1_000_000_000.0)
+    h.speed = if h.speed == 0.0 { rate } else { h.speed * 0.6 + rate * 0.4 }
+    h.seen = h.sent
+    h.seen_ns = now
+}
+
+/// The run ended with `went` files through: all of them, or up to one that failed because of `why`. What is to be tried
+/// next, if anything; without it the transfer is over.
+pub fn Haul.ended(mut h: Haul, went: u64, why: str) -> Vec<Send> {
+    let n: u64 = std.num.min(went, h.job.sends.len())
+    h.done = h.was_done + n
+    h.sent = h.was_sent + sends_size(h.job.sends[0u64..n])
+    h.was_done = h.done
+    h.was_sent = h.sent
+    h.speed = 0.0
+    h.seen_ns = 0
+    let rest: Vec<Send> = []
+    if n < h.job.sends.len() {
+        h.bad_run = if n > 0 { 1 } else { h.bad_run + 1 }
+        h.failed.push((h.job.sends[n].rel.clone(), plain_why(why)))
+        h.lost.push(h.job.sends[n].clone())
+        for i in (n + 1)..h.job.sends.len() { rest.push(h.job.sends[i].clone()) }
+    }
+    if h.bad_run >= BAD_RUN { for x in rest { h.lost.push(x.clone()) }; rest = [] }
+    if rest.is_empty() { h.running = false; h.file = "" }
+    rest
+}
+
+/// sftp repeats both paths before it says what went wrong: "remote rename "/a" to "/b": Failure".
+pub fn plain_why(why: str) -> str {
+    if !why.contains("\": ") { return why.clone() }
+    let parts = why.split("\": ")
+    let last: str = parts[parts.len() - 1].clone()
+    if last == "Failure" { "The server refused it" } else { last }
+}
+
+/// How full its bar is; never whole before it is over.
+pub fn Haul.part(h: Haul) -> f64 {
+    let f: f64 = if h.size > 0 { h.sent.to_f64() / h.size.to_f64() } else if h.total > 0 { h.done.to_f64() / h.total.to_f64() } else if h.running { 0.0 } else { 1.0 }
+    if h.running { std.num.min(f, 0.99) } else { std.num.min(f, 1.0) }
+}
+
+pub fn Haul.says(h: Haul) -> str {
+    if h.stopped { "Cancelled" } else if h.held { "Paused" } else if h.running { "${(h.part() * 100.0 + 0.5).to_u64()}%" } else if h.failed.is_empty() { "${h.done} done" } else { "${h.failed.len()} failed" }
+}
+
+/// The two lines at the head of the panel.
+pub fn hauls_head(l: [Haul]) -> (str, str) {
+    let (done, total, failed): (u64, u64, u64) = (0, 0, 0)
+    let first: str = ""
+    for h in l {
+        failed += h.failed.len()
+        if h.running { done += h.done; total += h.total; if first.is_empty() { first = "files · ${if h.up { "Uploading" } else { "Downloading" }} to ${h.name}"; if !h.up { first = "files · Downloading from ${h.name}" } } }
+    }
+    if !first.is_empty() { return ("$done / $total", first) }
+    if failed > 0 { return ("$failed failed", "Some files did not transfer") }
+    ("All done", "${plural(l.len(), "transfer")} this session")
+}
+
+priv fn pill_says(m: Model) -> str { for h in m.hauls.list { if h.running { return "${h.done}/${h.total}" } }; "Transfers" }
+
+/// How wide the pill is, with the gap before it; 0 while there is none.
+priv fn hauls_pill_w(m: Model, mut v: ui.View<Msg>) -> f32 { if m.hauls.list.is_empty() { 0.0 } else { v.measure_text(pill_says(m), ui.Font.sized(12.0, ui.FACE_REGULAR)) + 33.0 } }
+
+priv fn draw_hauls_pill(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    if m.hauls.list.is_empty() { return }
+    let (going, bad): (bool, bool) = (m.hauls.list.any({ h => h.running }), m.hauls.list.any({ h => !h.running && !h.failed.is_empty() }))
+    v.row("hauls", ui.Box { w: fixed(hauls_pill_w(m, mut v)), h: fixed(22.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(p.card), hover_bg: .Some(p.window), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(.Haul(.Open))
+        v.describe_label("Transfers")
+        if going { ui.kit.spinner(mut v, "s", 13.0, p.icon) } else { lucide(m, mut v, "i", if bad { "circle-alert" } else { "check" }, 13.0, 13.0, if bad { "r" } else { "i" }) }
+        v.text("t", pill_says(m), ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+    }
+    hint(mut v, "Transfers", 0)
+}
+
+priv fn mini_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(20.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 5.0, bg: .Some(p.card), hover_bg: .Some(p.strong), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        v.text("t", label, ink(mut v, p.text, 11.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn draw_haul(m: Model, p: Palette, mut v: ui.View<Msg>, h: Haul, wide: f32) {
+    let inner: f32 = wide - 16.0
+    let color: ui.Color = if !h.failed.is_empty() { p.danger } else if h.held || h.stopped { p.muted } else if h.running { p.accent } else { p.success }
+    v.col("h${h.id}", ui.Box { w: fixed(wide), gap: 4.0, pad: ui.Insets.all(8.0), style: v.style(ui.Style { radius: 9.0, bg: .Some(peek_soft(p)) }) }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            lucide(m, mut v, "i", if h.up { "upload" } else { "download" }, 13.0, 13.0, "i")
+            fill_line(mut v, "n", h.name, p.text, 12.5, ui.FACE_REGULAR)
+            say_line(mut v, "s", h.says(), p.faint, 11.5, ui.FACE_REGULAR)
+        }
+        // Each file comes in as its turn does.
+        if !h.file.is_empty() {
+            v.row("f${h.file}", ui.Box { w: fixed(inner), style: v.style(ui.Style { fade_enter: true, enter_dy: 4.0 }) }) { mut v => fill_line(mut v, "t", h.file, p.muted, 11.5, ui.FACE_REGULAR) }
+        }
+        let part: f32 = v.spring("part", h.part().to_f32(), motion.MORPH)
+        meter(mut v, p, "bar", inner, 4.0, part.to_f64(), color, -1.0)
+        v.row("sum", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            fill_line(mut v, "t", "${size_text(h.sent)} / ${size_text(h.size)} · ${h.done}/${h.total} files", p.faint, 11.0, ui.FACE_REGULAR)
+            if h.running && !h.held { say_line(mut v, "r", "${size_text(h.speed.to_u64())}/s", p.faint, 11.0, ui.FACE_REGULAR) }
+        }
+        if h.running {
+            v.row("do", ui.Box { gap: 4.0, justify: .End }) { mut v =>
+                mini_button(mut v, p, "hold", if h.held { "Resume" } else { "Pause" }, .Haul(.Hold(h.id)))
+                mini_button(mut v, p, "stop", "Cancel", .Haul(.Stop(h.id)))
+            }
+        } else if !h.lost.is_empty() {
+            v.row("do", ui.Box { justify: .End }) { mut v => mini_button(mut v, p, "again", "Retry remaining", .Haul(.Again(h.id))) }
+        }
+        for i in 0..std.num.min(h.failed.len(), 3) { fill_line(mut v, "e$i", "${h.failed[i].0}: ${h.failed[i].1}", p.danger, 11.0, ui.FACE_REGULAR) }
+    }
+}
+
+/// One pill that slides under the chosen label, in a round track.
+priv fn round_track(mut v: ui.View<Msg>, p: Palette, wide: f32, labels: Vec<str>, chosen: u64, send: |u64| -> Msg) {
+    let each: f32 = (wide - 4.0 - 2.0 * (labels.len() - 1).to_f32()) / labels.len().to_f32()
+    v.stack("seg", ui.Box { w: fixed(wide), h: fixed(26.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(peek_soft(p)) }) }) { mut v =>
+        let at: f32 = v.spring("x", 2.0 + chosen.to_f32() * (each + 2.0), motion.MORPH)
+        v.row("under", ui.Box { h: fixed(26.0), pad: ui.Insets { left: std.num.max(at, 0.0), top: 2.0 } }) { mut v =>
+            v.rect("pill", ui.Box { w: fixed(each), h: fixed(22.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.card), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: if p.dark { 0.3 } else { 0.08 } }) })
+        }
+        v.decorative()
+        v.row("items", ui.Box { h: fixed(26.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            for i in 0..labels.len() {
+                v.row_ix(i, ui.Box { w: fixed(each), h: fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(send(i))
+                    v.describe_label(labels[i])
+                    v.text("t", labels[i], v.style(ui.Style { color: .Some(if i == chosen { p.text } else { p.muted }), hover_color: .Some(p.text), inherit_hover: true, font: ui.Font.sized(11.5, ui.FACE_REGULAR), text_trim: .Cap }))
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_hauls(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let top: f32 = TITLE_H - 2.0
+    let inner: f32 = HAULS_W - 22.0
+    // Centred under the pill, kept inside the window.
+    let mid: f32 = title_end(m) - hauls_pill_w(m, mut v) / 2.0
+    let left: f32 = std.num.max(std.num.min(mid - HAULS_W / 2.0, m.win_w - HAULS_W - 8.0), 8.0)
+    let (head, sub) = hauls_head(m.hauls.list.view_of())
+    v.stack("hauls-over", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.on_click(.Haul(.Shut))
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left, top } }) { mut v =>
+            v.col("box", ui.Box { w: fixed(HAULS_W), max_h: std.num.max(m.win_h - TITLE_H - 16.0, 80.0), gap: 8.0, style: raised(mut v, p, 10.0, 10.0) }) { mut v =>
+                v.on_click(.Nothing)
+                v.col("head", ui.Box { gap: 2.0 }) { mut v =>
+                    say_line(mut v, "a", "Transfers", p.muted, 11.5, ui.FACE_REGULAR)
+                    fill_line(mut v, "b", head, p.text, 14.0, ui.FACE_BOLD)
+                    fill_line(mut v, "c", sub, p.muted, 11.5, ui.FACE_REGULAR)
+                }
+                round_track(mut v, p, inner, ["All", "Active", "Failed"], m.hauls.filter, { i => .Haul(.Filter(i)) })
+                v.scroll("list", ui.Box { w: fixed(inner), max_h: std.num.clamp(m.win_h - TITLE_H - 170.0, 60.0, 320.0), gap: 4.0 }) { mut v =>
+                    let shown: u64 = 0
+                    for h in m.hauls.list {
+                        if shown >= 30 || m.hauls.filter == 1 && !h.running || m.hauls.filter == 2 && h.failed.is_empty() { continue }
+                        shown += 1
+                        draw_haul(m, p, mut v, h, inner)
+                    }
+                    if shown == 0 { v.row("none", ui.Box { h: fixed(53.0), align: .Center, justify: .Center }) { mut v => v.text("t", "Nothing here", ink(mut v, p.faint, 13.0, ui.FACE_REGULAR)) } }
+                }
+                if m.hauls.list.any({ h => !h.running }) {
+                    v.row("clear", ui.Box { h: fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(peek_soft(p)), hover_bg: .Some(peek_strong(p)), pressed_bg: .Some(p.press) }) }) { mut v =>
+                        v.on_click(.Haul(.Clear))
+                        v.describe_label("Clear finished")
+                        fill_line(mut v, "t", "Clear finished", p.text, 12.0, ui.FACE_REGULAR)
+                        lucide(m, mut v, "i", "chevron-right", 13.0, 13.0, "f")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The files of a transfer that is asked about first.
+priv fn draw_sends(m: Model, p: Palette, s: Sheet, wide: f32, mut v: ui.View<Msg>) {
+    if s.jobs.is_empty() { return }
+    let up: bool = s.jobs[0].what == "put"
+    v.scroll("sends", ui.Box { w: fixed(wide), max_h: std.num.max(std.num.min(m.win_h - 260.0, 420.0), 90.0), style: v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(p.border), clip_children: true }) }) { mut v =>
+        for i in 0..s.jobs[0].sends.len() {
+            let x: Send = s.jobs[0].sends[i].clone()
+            if i > 0 { v.rect("l$i", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) }) }
+            v.row("s$i", ui.Box { h: fixed(48.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                lucide(m, mut v, "i", "file", 14.0, 14.0, "i")
+                v.col("n", ui.Box { w: .Fill }) { mut v =>
+                    fill_line(mut v, "a", x.rel, p.text, 13.0, ui.FACE_REGULAR)
+                    fill_line(mut v, "b", "→ ${if up { x.remote.clone() } else { short_path(x.local, m.home) }}", p.faint, 11.0, ui.FACE_REGULAR)
+                }
+                if is_secret(x.rel) { mark_badge(mut v, "secret", "Sensitive", p.danger) }
+                if x.there { mark_badge(mut v, "there", "Overwrite", p.warning) }
+                say_line(mut v, "z", size_text(x.size), p.faint, 11.0, ui.FACE_REGULAR)
+            }
+        }
+    }
+    if !up { v.text_box("note", "Downloads write to a temporary file first, so a failed transfer leaves the local file unchanged.", fixed(wide), .Hug, prose(mut v, p.faint, 11.5, ui.FACE_REGULAR, 17.0)) }
+}
+
+priv fn mark_badge(mut v: ui.View<Msg>, key: str, label: str, color: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(20.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.with_alpha(color, 0.12)) }) }) { mut v => v.text("t", label, ink(mut v, color, 10.5, ui.FACE_BOLD)) }
+}

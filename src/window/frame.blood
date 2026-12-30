@@ -1,0 +1,310 @@
+/// A frame drawn, and how long until the next.
+namespace parcel
+
+/// How long the loop may sleep: until the next frame, blink or state change.
+priv fn wait_ms(m: Model, side: Side, scene: ui.Scene<Msg>, sh: ui.Window, ss: Vec<Session>, last: u64, now: u64) -> u64 {
+    let until: u64 = now + 1_000_000_000
+    if m.dirty || sh.has_pending_submit() || scene.wants_frame() { until = std.num.min(until, last + FRAME_NS) }
+    for s in ss {
+        if s.fired || s.local.has_pending_tx() { until = std.num.min(until, if s.fired && side.flood { now } else { now + 4_000_000 }) }
+    }
+    for shown in [m.active(), m.dock_tab()] {
+        let .Some(i) = shown else { continue }
+        if m.tabs[i].pane.dirty || m.tabs[i].pane.has_pending_snapshot() || m.tabs[i].pane.has_pending_media_sync() { until = std.num.min(until, last + FRAME_NS) }
+        if m.tabs[i].pane.next_tick_deadline_ns(now) is .Some(t) { until = std.num.min(until, t) }
+        if m.tabs[i].pane.next_animation_deadline_ns() is .Some(t) { until = std.num.min(until, t) }
+    }
+    if !side.scan_root.is_empty() || !side.scanned.contains(m.path) && m.apps.contains(m.path) || !m.pick.key.is_empty() && !side.scanned.contains(m.pick.key) && m.apps.contains(m.pick.key) { until = std.num.min(until, now + 2_000_000) }
+    if !side.wanted.is_empty() { until = std.num.min(until, now + 2_000_000) }
+    if side.task.is_empty() && !side.tasks.is_empty() { until = std.num.min(until, now + 2_000_000) }
+    if !side.task.is_empty() && side.task[0].fired { until = std.num.min(until, now + 4_000_000) }
+    if !side.op.is_empty() && side.op[0].fired { until = std.num.min(until, now + 4_000_000) }
+    if !side.trial.is_empty() && side.trial[0].fired { until = std.num.min(until, now + 4_000_000) }
+    if !side.hub.run.is_empty() && side.hub.run[0].fired || !side.pen.run.is_empty() && side.pen.run[0].fired { until = std.num.min(until, now + 4_000_000) }
+    if !side.tree.is_empty() && side.tree[0].fired { until = std.num.min(until, now + 4_000_000) }
+    if !side.tool.is_empty() && side.tool[0].fired { until = std.num.min(until, now + 4_000_000) }
+    if !side.disk.look.is_empty() || side.disk.caches || side.disk.run.is_empty() && !side.disk.jobs.is_empty() { until = std.num.min(until, now + 2_000_000) }
+    for s in side.disk.run { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    until = std.num.min(until, dev_due(m, side, now))
+    until = std.num.min(until, phone_due(m, side, now))
+    for s in side.renew.q.run { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    until = std.num.min(until, face_due(side, now))
+    for s in side.awake.ask.run { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    for s in side.awake.hold.run { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    if m.drop.place == .Tree { until = std.num.min(until, now + 16_000_000) }
+    if side.far.is_empty() && !side.far_jobs.is_empty() || side.haul.is_empty() && !side.haul_jobs.is_empty() { until = std.num.min(until, now + 2_000_000) }
+    for s in side.far { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    for s in side.haul { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    if side.cart.is_empty() && cart_free(m, side) || side.leave_ns > 0 { until = std.num.min(until, now + 2_000_000) }
+    for s in side.cart { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    if m.sheet_moves(now) || m.spend_moves(now) { until = std.num.min(until, last + FRAME_NS) }
+    if !side.logins.q.run.is_empty() && side.logins.q.run[0].fired { until = std.num.min(until, now + 4_000_000) }
+    for s in side.logins.turn.run { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    if side.logins.want > 0 && side.logins.q.run.is_empty() && m.spend.going.is_empty() || !m.spend.going.is_empty() && side.logins.turn.run.is_empty() { until = std.num.min(until, now + 2_000_000) }
+    if m.toast is .Some(t) { if t.until_ns > 0 { until = std.num.min(until, std.num.max(t.until_ns, now)) } }
+    if side.job.is_empty() {
+        if side.stale { until = std.num.min(until, std.num.max(side.looked_ns + LOOK_NS, now)) }
+    } else if side.job[0].fired { until = std.num.min(until, now + 4_000_000) }
+    if m.left.since_ns > 0 || m.right.since_ns > 0 || m.dock.since_ns > 0 || match m.drag { .Some(d) => d.dropped_ns > 0, .None => false } { until = std.num.min(until, last + FRAME_NS) }
+    if m.pick.left_ns > 0 { until = std.num.min(until, m.pick.left_ns + PICK_NS) }
+    until = std.num.min(until, std.num.max(m.drip.due(m.focused), now))
+    if !m.tip_shown() && m.tip is .Some(t) { if t.at_ns < std.u64.MAX - TIP_NS { until = std.num.min(until, t.at_ns + t.wait()) } }
+    for s in side.kinds.run { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    for s in side.book.run { if s.fired { until = std.num.min(until, now + 4_000_000) } }
+    if side.kinds.run.is_empty() && side.kinds_ns != std.u64.MAX { until = std.num.min(until, std.num.max(side.kinds_ns, now)) }
+    if side.book.run.is_empty() { for t in m.tabs { until = std.num.min(until, std.num.max(t.seek_at(), now + 100_000_000)) }; if m.chatting() is .Some(i) { if reads_book(m.tabs[i]) { until = std.num.min(until, now + 1_000_000_000) } } }
+    if !side.sight.run.is_empty() { if side.sight.run[0].fired { until = std.num.min(until, now + 4_000_000) } } else if m.carded() && match m.tip { .Some(t) => !m.sights.contains(t.label), .None => false } { until = std.num.min(until, now + 2_000_000) } else if m.active() is .Some(i) { if !m.tabs[i].sight.is_empty() || m.tabs[i].rich && m.tabs[i].leaf.any({ b => b.shape == .Pic }) { until = std.num.min(until, std.num.max(side.sight_ns, now) + 2_000_000) } }
+    if !side.typing.is_empty() { until = std.num.min(until, std.num.max(side.typing[0].0, now)) }
+    if m.chatting() is .Some(_) || m.reviews.any({ r => r.stage != .Over }) { until = std.num.min(until, now + 265_000_000) }
+    if !side.notes.queue.is_empty() { until = std.num.min(until, std.num.max(side.notes.since_ns + NOTES_NS, now)) }
+    for t in m.tabs {
+        if t.busy(now) { until = std.num.min(until, t.last_out_ns + if t.live == 0 { BUSY_NS } else { QUIET_NS }) }
+        if t.live > 0 && t.live < DONE { until = std.num.min(until, now + 300_000_000) }
+    }
+    (until.saturating_sub(now) + 999_999) / 1_000_000
+}
+
+/// Keeps how tall the parts of a conversation came out, so those out of sight need not be drawn.
+priv fn learn_parts(mut m: Model, i: u64, scene: ui.Scene<Msg>) {
+    let log: ui.Id = chat_log(m.tabs[i].id)
+    let w: f32 = std.num.min(m.pane().2 - 28.0, 860.0)
+    let c = std.mem.replace(mut m.tabs[i].chat, Chat {})
+    if c.tall_w != w { c.tall = Map.new(); c.tall_w = w }
+    for x in c.parts() {
+        if x.stamp == 0 { continue }
+        if c.tall.lookup(x.key) is .Some(t) { if t.stamp == x.stamp { continue } }
+        if scene.rect_of(chat_part(log, c.turns[x.from].who, x.key)) is .Some(r) { c.tall.insert(x.key, Tall { stamp: x.stamp, h: r.h }) }
+    }
+    m.tabs[i].chat = move c
+}
+
+/// Draws when something changed. Returns true when a frame was shown.
+priv fn frame(mut m: Model, mut scene: ui.Scene<Msg>, mut sh: ui.Window, offscreen: bool, now: u64) -> bool needs { ui.WindowHost } {
+    for shown in [m.active(), m.dock_tab()] {
+        let .Some(i) = shown else { continue }
+        if m.tabs[i].pane.has_pending_snapshot() { m.tabs[i].pane.flush_snapshot() }
+        if m.tabs[i].pane.has_pending_media_sync() { m.tabs[i].pane.sync_gpu_media(mut sh) }
+        // Behind its conversation it may draw as it likes.
+        if m.tabs[i].pane.dirty { if !m.tabs[i].flat() { m.dirty = true }; m.tabs[i].pane.dirty = false }
+    }
+    if !m.dirty && !scene.wants_frame() && !sh.has_pending_submit() { return false }
+    // What moves goes by this clock: without it a sliding line never arrives and frames never stop.
+    scene.input_with(mut m, ui.Input.Tick { now_ns: now }, draw, on)
+    if m.dirty { scene.invalidate() }
+    m.dirty = false
+    // Older turns come in above: how far the view is from the end is what stays.
+    if m.chatting() is .Some(i) { if m.tabs[i].chat.keep == -2.0 {
+        let log: ui.Id = chat_log(m.tabs[i].id)
+        m.tabs[i].chat.keep = match scene.scroll_range_of(log) { .Some(r) => std.num.max(r.most - scene.scroll_of(log), 0.0), .None => 0.0 }
+    } }
+    m.look += 1
+    let kind = scene.step_host_with(m, mut sh, draw)
+    // An icon seen for the first time is there before anyone notices it was missing.
+    if fill_icons(mut m, mut sh) {
+        scene.invalidate()
+        m.dirty = false
+        let again = scene.step_host_with(m, mut sh, draw)
+        if !(again is .Idle) { kind = again }
+    }
+    if m.active() is .Some(i) && m.tabs[i].far is .Some(f) {
+        let at: f32 = scene.scroll_of(far_log(m.tabs[i].id, f.dir))
+        if at - m.far_scroll > 0.1 || m.far_scroll - at > 0.1 { m.far_scroll = at; m.dirty = true }
+    }
+    if m.graph_front() is .Some(i) {
+        let log: ui.Id = graph_log(m.tabs[i].id)
+        let want: f32 = -1.0
+        if std.mem.take(mut m.tabs[i].graph) is .Some(g) { want = g.to; g.to = -1.0; m.tabs[i].graph = .Some(move g) }
+        if want >= 0.0 && scene.scroll_range_of(log) is .Some(r) {
+            let far: f32 = std.num.min(want, r.most) - scene.scroll_of(log)
+            let (px, py, _, _) = m.pane()
+            if far > 0.5 || far < -0.5 { scene.input_with(mut m, ui.Input.Wheel { x: px + 40.0, y: py + 110.0, dy: far, precise: true }, draw, on); m.dirty = true }
+        }
+        let at: f32 = scene.scroll_of(log)
+        if at - m.graph_scroll > 0.1 || m.graph_scroll - at > 0.1 { m.graph_scroll = at; m.dirty = true }
+    }
+    if front_diff(m) is .Some(i) {
+        let log: ui.Id = diff_log(m.tabs[i].id)
+        let want: f32 = -1.0
+        if std.mem.take(mut m.tabs[i].diff) is .Some(d) {
+            if d.to >= 0.0 {
+                let part: f32 = std.num.min(now.saturating_sub(d.since_ns).to_f32() / 280_000_000.0, 1.0)
+                let left: f32 = 1.0 - part
+                want = d.from + (d.to - d.from) * (1.0 - left * left * left)
+                if part >= 1.0 { d.to = -1.0 } else { m.dirty = true }
+            }
+            m.tabs[i].diff = .Some(move d)
+        }
+        if want >= 0.0 && scene.scroll_range_of(log) is .Some(r) {
+            let far: f32 = std.num.min(want, r.most) - scene.scroll_of(log)
+            if far > 0.5 || far < -0.5 {
+                let (px, py, pw, _) = m.pane()
+                scene.input_with(mut m, ui.Input.Wheel { x: px + pw / 2.0, y: py + 90.0, dy: far, precise: true }, draw, on)
+                let again = scene.step_host_with(m, mut sh, draw)
+                if !(again is .Idle) { kind = again }
+            }
+        }
+        // Only the rows in sight exist, so the list is drawn again as it moves.
+        let at: f32 = scene.scroll_of(log)
+        if at - m.diff_scroll > 0.1 || m.diff_scroll - at > 0.1 { m.diff_scroll = at; m.dirty = true }
+    }
+    if m.searching && m.show_row {
+        // The row the keys chose stays in sight.
+        m.show_row = false
+        let list = hits(m)
+        let area: ui.Rect = m.find_box(list)
+        let (at, high) = m.find_row(list, m.chosen)
+        let now_at: f32 = scene.scroll_of(search_list())
+        let want: f32 = if m.chosen == 0 { 0.0 } else if at < now_at { at } else if at + high + 6.0 > now_at + area.h { at + high + 6.0 - area.h } else { now_at }
+        if scene.scroll_range_of(search_list()) is .Some(r) {
+            let by: f32 = std.num.min(want, r.most) - now_at
+            if by > 0.5 || by < -0.5 {
+                let x: f32 = if m.picking { std.num.max(std.num.min(m.card().0 + 60.0 + base_name(m.path).len().to_f32() * 6.0, m.win_w - 60.0), 20.0) } else { area.x + area.w / 2.0 }
+                scene.input_with(mut m, ui.Input.Wheel { x, y: area.y + area.h / 2.0, dy: by, precise: true }, draw, on)
+                let again = scene.step_host_with(m, mut sh, draw)
+                if !(again is .Idle) { kind = again }
+            }
+        }
+    }
+    if m.chatting() is .Some(i) {
+        // The end stays in sight as the conversation grows, before the frame is shown.
+        let log: ui.Id = chat_log(m.tabs[i].id)
+        if scene.scroll_range_of(log) is .Some(r) {
+            let at: f32 = scene.scroll_of(log)
+            let hand: bool = m.scrolled_ns > 0 && now.saturating_sub(m.scrolled_ns) < 500_000_000
+            if hand { let near: bool = r.most - at <= 40.0; if near != m.tabs[i].chat.follow { m.tabs[i].chat.follow = near; m.dirty = true } }
+            let want: f32 = if hand { at } else if m.tabs[i].chat.follow { r.most } else if m.tabs[i].chat.keep >= 0.0 { std.num.max(r.most - m.tabs[i].chat.keep, 0.0) } else { at }
+            if want - at > 0.5 || at - want > 0.5 {
+                let (px, py, pw, _) = m.pane()
+                scene.input_with(mut m, ui.Input.Wheel { x: px + pw / 2.0, y: py + 60.0, dy: want - at, precise: true }, draw, on)
+                let again = scene.step_host_with(m, mut sh, draw)
+                if !(again is .Idle) { kind = again }
+            }
+            m.tabs[i].chat.keep = -1.0
+            learn_parts(mut m, i, scene)
+            // Far from where it was drawn: the parts now in sight come before the frame is shown.
+            let new_at: f32 = scene.scroll_of(log)
+            if std.f32.abs(new_at - m.tabs[i].chat.at) > PART_MOVE {
+                m.tabs[i].chat.at = new_at
+                scene.invalidate()
+                let again = scene.step_host_with(m, mut sh, draw)
+                if !(again is .Idle) { kind = again }
+                learn_parts(mut m, i, scene)
+            }
+        }
+    }
+    if kind is .Idle && !sh.has_pending_submit() { return false }
+    if offscreen { let _ = sh.present_offscreen(mut scene, kind, false) } else { let _ = sh.present(mut scene, kind, scene.wants_frame()) }
+    for shown in [m.active(), m.dock_tab()] { if shown is .Some(i) { if !sh.has_pending_submit() { m.tabs[i].pane.mark_presented() } } }
+    if m.keyed() is .Some(i) {
+        if m.tabs[i].pane.snap.cursor is .Visible { row, col, .. } {
+            let c = m.tabs[i].pane.metrics
+            let (px, py, _, _) = m.place(i)
+            let _ = sh.set_ime_cursor(ui.ImeCursor.at(ui.Rect.new(px + c.pad_x + col.to_f32() * c.cell_w, py + c.pad_y + row.to_f32() * c.cell_h, c.cell_w, c.cell_h), 0, 0))
+        }
+    }
+    true
+}
+
+priv fn same_deck(a: Vec<Card>, b: Vec<Card>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].path != b[i].path || a[i].rank != b[i].rank || a[i].count != b[i].count || a[i].tab != b[i].tab || a[i].title != b[i].title || a[i].name != b[i].name { return false } }
+    true
+}
+
+/// What moves by itself: the panels, a dropped tab, the hint that is due, and who has the keys.
+priv fn settle(mut m: Model, mut ss: Vec<Session>, mut scene: ui.Scene<Msg>, mut sh: ui.Window, was_ns: u64, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process }
+{
+    let moving: bool = m.left.since_ns > 0 || m.right.since_ns > 0 || m.dock.since_ns > 0
+    let a: bool = m.left.step(if m.left_hidden { 0.0 } else { 1.0 }, now)
+    let b: bool = m.right.step(if m.right_hidden { 0.0 } else { 1.0 }, now)
+    let c: bool = m.dock.step(if m.docked() { 1.0 } else { 0.0 }, now)
+    if a || b || c || moving { m.dirty = true }
+    if !m.left_hidden { m.peeks_l = false; m.peek_l = Slide { open: 0.0, from: 0.0 } }
+    if !m.right_hidden { m.peeks_r = false; m.peek_r = Slide { open: 0.0, from: 0.0 } }
+    let d: bool = m.peek_l.step(if m.peeks_l { 1.0 } else { 0.0 }, now)
+    let e: bool = m.peek_r.step(if m.peeks_r { 1.0 } else { 0.0 }, now)
+    if d || e || m.peek_l.open > 0.0 && !m.peeks_l || m.peek_r.open > 0.0 && !m.peeks_r { m.dirty = true }
+    if m.ws != m.ws_was { m.swipe_l.came(if m.ws > m.ws_was { 1.0 } else { -1.0 }, now); m.ws_was = m.ws }
+    let page: u64 = m.right_page()
+    if page != m.page_was { m.swipe_r.came(if page > m.page_was { 1.0 } else { -1.0 }, now); m.page_was = page }
+    if m.swipe_l.moves(now) || m.swipe_r.moves(now) || m.start > 0 && now.saturating_sub(m.start_ns) < START_NS + 20_000_000 { m.dirty = true }
+    if moving && !a && !b && !c { for shown in [m.active(), m.dock_tab()] { if shown is .Some(i) { resize_pane(mut m, mut ss, i, sh, now) } } }
+    if m.drag is .Some(d) {
+        if d.dropped_ns > 0 { m.dirty = true; if now.saturating_sub(d.dropped_ns) >= DROP_NS { m.drag = .None } }
+    }
+    if !m.pick.key.is_empty() && m.unfolded.contains(m.pick.key) { m.pick = Pick {}; m.dirty = true }
+    if m.pick.left_ns > 0 && now >= m.pick.left_ns + PICK_NS { m.pick = Pick {}; m.dirty = true }
+    if m.tip is .Some(t) { if t.at_ns.saturating_add(t.wait()) > was_ns && t.at_ns.saturating_add(t.wait()) <= now { m.dirty = true } }
+    if m.searching && scene.field_route(scene.focused()) is .None { scene.input_with(mut m, ui.Input.Focus { id: search_field() }, draw, on); m.dirty = true }
+    // Asked again until it took them: the field is only there once it was drawn.
+    if m.asking == 0 { m.asked = false }
+    else if !m.asked {
+        if scene.focused() == answer_field(m) { m.asked = true } else { scene.input_with(mut m, ui.Input.Focus { id: answer_field(m) }, draw, on); m.dirty = true }
+    }
+    if m.ws_edit != 1 && m.ws_edit != 4 { m.ws_asked = false }
+    else if !m.ws_asked {
+        if scene.focused() == space_field(m) { m.ws_asked = true } else { scene.input_with(mut m, ui.Input.Focus { id: space_field(m) }, draw, on); m.dirty = true }
+    }
+    if m.now_ns < m.reloaded_ns + 700_000_000 { m.dirty = true }
+    if m.sheet_moves(now) || m.spend_moves(now) || m.acts.open && now.saturating_sub(m.acts.slid_ns) < SLID_NS + 20_000_000 { m.dirty = true }
+    if !m.sheet_given && m.sheet is .Some(s) {
+        let id: ui.Id = if s.what == 13 { pad_root().child(CHAT_KEY) } else { sheet_field(if s.what == 1 { 2 } else if s.what == 8 || s.what == 12 { 0 } else { 5 }) }
+        if s.what > 2 && !s.has_pad() && s.what != 12 || scene.focused() == id { m.sheet_given = true } else { scene.input_with(mut m, ui.Input.Focus { id }, draw, on); m.dirty = true }
+    }
+    if !m.jot_given && m.active() is .Some(i) {
+        let id: ui.Id = jot_field(m, m.tabs[i].id)
+        if !m.tabs[i].home || m.home_part != 3 || scene.focused() == id { m.jot_given = true } else { scene.input_with(mut m, ui.Input.Focus { id }, draw, on); m.dirty = true }
+    }
+    if !m.far_given && m.active() is .Some(i) && m.tabs[i].far is .Some(f) {
+        let id: ui.Id = far_field(m.tabs[i].id, f.ask > 0)
+        if f.ask == 0 && !f.finding || scene.focused() == id { m.far_given = true } else { scene.input_with(mut m, ui.Input.Focus { id }, draw, on); m.dirty = true }
+    }
+    if !m.graph_given && m.active() is .Some(i) && m.tabs[i].graph is .Some(g) {
+        let id: ui.Id = graph_field(m.tabs[i].id)
+        if !g.finding || scene.focused() == id { m.graph_given = true } else { scene.input_with(mut m, ui.Input.Focus { id }, draw, on); m.dirty = true }
+    }
+    // A conversation in front has the keys, unless another field took them.
+    if m.chatting() is .Some(i) && !m.in_dock && !m.searching && m.sheet is .None && m.asking == 0 && m.menu is .None && !m.tabs[i].exited && scene.field_route(scene.focused()) is .None {
+        scene.input_with(mut m, ui.Input.Focus { id: chat_field(m.tabs[i].id) }, draw, on)
+        m.dirty = true
+    }
+    if m.chatting() is .Some(i) { lay_words(mut m, sh, i, now); if m.think(i) { m.dirty = true } }
+    if m.sheet is .Some(s) && s.has_pad() { lay_pad(mut m, sh, scene.focused() == pad_root().child(CHAT_KEY), now) }
+    let deck = deck_of(m)
+    if !same_deck(deck, m.deck) {
+        let strips: u64 = m.strips()
+        m.deck = move deck
+        m.dirty = true
+        // One more strip leaves the card less room.
+        if m.strips() != strips { for shown in [m.active(), m.dock_tab()] { if shown is .Some(i) { resize_pane(mut m, mut ss, i, sh, now) } } }
+    }
+    m.list_scroll = scene.scroll_of(projects_list(m))
+    let typing: bool = scene.field_route(scene.focused()) is .Some(_)
+    for shown in [m.active(), m.dock_tab()] {
+        let .Some(i) = shown else { continue }
+        let keys: bool = m.keyed() == .Some(i) && m.focused && !typing && m.menu is .None && m.sheet is .None && !m.searching
+        if m.tabs[i].pane.focused != keys {
+            let acts: Vec<ui.terminal.PaneAction> = []
+            m.tabs[i].pane.handle_input(.Focus(keys), now, mut acts)
+            run_actions(mut m, mut ss, i, sh, move acts, false, now)
+            m.dirty = true
+        }
+    }
+    let (x, y) = (m.mouse_x, m.mouse_y)
+    let sheet: bool = m.menu is .Some(_) || m.searching || m.sheet is .Some(_) || m.updates_open || m.spend.open || m.devs.open || m.hauls.open || m.acts.open || on_peek(m, x) || on_pick(m)
+    let edge: u64 = m.edge_at(x, y)
+    // A panel's edge keeps its cursor while it is dragged, even when it can't follow any further.
+    if !scene.is_dragging() { m.edge = edge }
+    let under: Option<u64> = .None
+    for shown in [m.active(), m.dock_tab()] {
+        let .Some(i) = shown else { continue }
+        let (px, py, pw, ph) = m.place(i)
+        if x >= px && y >= py && x < px + pw && y < py + ph && !m.tabs[i].flat() && !(m.active() == .Some(i) && m.on_switch(x, y)) { under = .Some(i) }
+    }
+    let want: ui.PointerCursor = if !sheet && m.edge != 0 { if m.edge == 3 { .ResizeNS } else { .ResizeEW } }
+        else if !sheet && !scene.is_dragging() && under is .Some(i) { if m.tabs[i].pane.hover is .Some(_) { .Pointer } else { .Text } }
+        else if !sheet && !scene.is_dragging() && m.chatting() is .Some(i) && !m.tabs[i].exited && m.words_place(i).contains(x, y) { .Text }
+        else if scene.hovered().is_none() { .Default } else if scene.field_route(scene.hovered()) is .Some(_) { .Text } else { .Pointer }
+    let _ = sh.set_cursor(want)
+}

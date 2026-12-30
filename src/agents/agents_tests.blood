@@ -1,0 +1,40 @@
+/// The agents besides Claude Code and Codex.
+namespace parcel
+
+test "agents by name and how they start" {
+    for a in SMART { assert kind_named(agent_name(a)) == a && a.smart() }
+    assert kind_named("vim") == .Shell && !Agent.Shell.quiet() && !Agent.Claude.quiet() && Agent.Agy.quiet()
+    assert quiet_command(.OpenCode, "ses_1") == "opencode --session ses_1" && quiet_command(.Copilot, "x") == "copilot --resume=x" && quiet_command(.Grok, "x") == "grok"
+    assert quiet_bypass("agy --conversation x") == "agy --dangerously-skip-permissions --conversation x"
+    assert quiet_bypass("kiro-cli") == "kiro-cli chat --trust-all-tools" && quiet_bypass("grok") == "grok"
+    assert is_session_id("ses_4fZa09") && !is_session_id("a b") && !is_session_id("x;y")
+}
+
+test "the agents found here" {
+    let l = parse_kinds("welcome claude\r\n\x1dagy\r\n\x1dcodex\r\n\x1drm\r\n")
+    assert l.len() == 2 && l[0] == .Codex && l[1] == .Agy
+}
+
+test "whose conversation it is" {
+    assert parse_found(.Copilot, "/p", "aaaa-0001\r\nbbbb;0002\naaaa-0001\ncccc_0003\n").len() == 2
+    let l = parse_found(.Agy, "/p", "{\"/p\":\"one-00001\",\"/q\":\"two-00002\"}\x1d{\"/q\":\"three-0003\"}\x1d")
+    assert l.len() == 1 && l[0] == "one-00001"
+    assert pick_found(["a", "b"], "", ["a"], true) == "b" && pick_found(["a", "b"], "b", [], false) == "b" && pick_found(["a", "b"], "b", [], true) == "a" && pick_found([], "b", [], true) == "b"
+}
+
+test "packed messages" {
+    let b: Vec<u8> = [0x08u8, 0x96u8, 0x01u8, 0x12u8, 0x02u8, 0x68u8, 0x69u8, 0x1au8, 0x7fu8]
+    let all = packed(b.view_of(), 0, b.len(), 2)
+    assert all.len() == 1 && all[0].0 == 5 && all[0].1 == 7
+    assert packed(b.view_of(), 0, b.len(), 3).is_empty()
+}
+
+test "Copilot's log as a chat" {
+    let c = Chat {}
+    c.feed_copilot("{\"type\":\"user.message\",\"data\":{\"content\":\"hello\"}}\n{\"type\":\"assistant.message\",\"data\":{\"content\":\"hi there\",\"toolRequests\":[{\"name\":\"bash\",\"arguments\":{\"command\":\"ls -l\\npwd\"}}]}}\n{\"type\":\"assistant.message\",\"data\":{\"content\":\"inner\",\"parentToolCallId\":\"t\"}}\nbroken assistant.\n")
+    assert c.turns.len() == 3 && c.turns[0].who == .User && c.turns[1].text == "hi there" && c.turns[2].text.contains("ls -l") && !c.turns[2].text.contains("pwd")
+}
+
+test "what a screen asks" {
+    assert asks_on_screen("Run this command?\n❯ 1. Yes") && !asks_on_screen("> type a message")
+}

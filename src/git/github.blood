@@ -1,0 +1,329 @@
+/// GitHub, read through the `gh` the person already signed in to: pull requests with their reviews and checks, the
+/// checks of the branch's last pushed commit, and open issues. Nothing here asks for a password.
+namespace parcel
+
+/// How checks stand. Stopped before a verdict is no failure of the code, so it is never offered to be fixed.
+@derive(Copy, Eq) pub enum CheckState { Pending, Passing, Failing, Stopped }
+
+/// The checks of one commit, summed up; `name` and `url` are of the first that fails, else runs, else any.
+pub struct Checks { state: CheckState, total: u64, failed: u64 = 0, pending: u64 = 0, stopped: u64 = 0, name: str = "", url: str = "" }
+
+pub fn Checks.label(c: Checks) -> str {
+    match c.state {
+        .Passing => "Checks passing"
+        .Pending => "${c.pending} of ${c.total} checks running"
+        .Failing => "${c.failed} of ${c.total} checks failing"
+        .Stopped => if c.stopped >= c.total { "Checks cancelled" } else { "${c.stopped} of ${c.total} checks cancelled" }
+    }
+}
+
+/// `review` is GitHub's own word: APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED or nothing. `merge`: CLEAN, BEHIND, DIRTY, BLOCKED, UNSTABLE…
+pub struct Pull {
+    number: u64, title: str, url: str, branch: str, draft: bool = false, review: str = "", checks: Option<Checks> = Option.None
+    mine: bool = false, asks_me: bool = false, fork: bool = false, merge: str = "UNKNOWN"
+}
+
+pub fn Pull.status(x: Pull) -> str {
+    let out: Vec<str> = []
+    if x.draft { out.push("draft") }
+    if x.review == "APPROVED" { out.push("approved") }
+    else if x.review == "CHANGES_REQUESTED" { out.push("changes requested") }
+    else if x.review == "REVIEW_REQUIRED" && !x.draft { out.push("review required") }
+    if x.checks is .Some(c) { out.push(c.label().lower()) }
+    let text: str = ""
+    for s in out { text = if text.is_empty() { s.clone() } else { "$text · $s" } }
+    text
+}
+
+pub struct Issue { number: u64, title: str, url: str, label: str = "", mine: bool = false }
+
+/// What GitHub said about a project last. `error` says why it couldn't be read.
+pub struct Hub {
+    branch: str = "", me: str = "", pulls: Vec<Pull> = [], runs: Option<Checks> = Option.None, issues: Vec<Issue> = []
+    /// Branches whose pull request was merged; one with an open one again isn't among them.
+    merged: Vec<str> = []
+    /// The ways this repository merges, and the one it proposes.
+    ways: Vec<str> = ["squash", "merge", "rebase"], way: str = "squash", error: str = ""
+}
+
+pub fn Hub.pull_of(h: Hub, branch: str) -> Option<Pull> {
+    for x in h.pulls { if x.branch == branch && !x.fork { return .Some(x.clone()) } }
+    .None
+}
+/// The branch's checks: its pull request's, else its own latest runs.
+pub fn Hub.checks_of(h: Hub, branch: str) -> Option<Checks> {
+    if h.pull_of(branch) is .Some(x) { if x.checks is .Some(c) { return .Some(c.clone()) } }
+    if h.branch == branch { h.runs.clone() } else { .None }
+}
+/// How it is merged: the way chosen here before when it is allowed, else the repository's own.
+pub fn Hub.how(h: Hub, chosen: str) -> str {
+    if h.ways.contains(chosen) { chosen.clone() } else if h.ways.contains(h.way) { h.way.clone() } else if h.ways.is_empty() { "squash" } else { h.ways[0].clone() }
+}
+pub fn way_label(way: str) -> str { match way { "squash" => "Squash and merge", "merge" => "Create a merge commit", _ => "Rebase and merge" } }
+
+/// Reads it all, each question on its own so the slowest sets the pace, and none longer than 25 seconds. `$$1` is the
+/// branch, `$$2` the login when it is known. Nothing at all when this isn't a GitHub project or `gh` isn't here.
+pub const HUB_SCRIPT: str = r#"PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+[ -n "$PARCEL_BLOOD_SECS" ] && [ -z "$PARCEL_BLOOD_GH" ] && exit 0
+command -v gh >/dev/null 2>&1 || exit 0
+r=$(git remote | grep -x origin || git remote | head -1)
+git remote get-url "$r" 2>/dev/null | tr A-Z a-z | grep -q 'github\.' || exit 0
+export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1 GIT_TERMINAL_PROMPT=0 CLICOLOR_FORCE=
+d=$(mktemp -d) || exit 0
+b=$1
+ask() { f=$1; shift; gh "$@" >"$d/$f" 2>"$d/$f.e" </dev/null || : >"$d/$f.bad"; }
+if [ -n "$2" ]; then printf %s "$2" >"$d/me"; else ask me api user --jq .login & fi
+ask prs pr list --state open --limit 40 --json number,title,url,headRefName,isDraft,reviewDecision,author,statusCheckRollup,reviewRequests,isCrossRepository,mergeStateStatus &
+[ -n "$b" ] && ask runs run list --branch "$b" --limit 20 --json status,conclusion,headSha,workflowName,url,name &
+ask issues issue list --state open --limit 30 --json number,title,url,assignees,labels &
+ask merged pr list --state merged --limit 40 --json number,headRefName,baseRefName,isCrossRepository &
+ask ways repo view --json squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed,viewerDefaultMergeMethod &
+n=0; while [ -n "$(jobs -r)" ] && [ $n -lt 125 ]; do sleep 0.2; n=$((n+1)); done
+for p in $(jobs -p); do pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null && : >"$d/late"; done
+cat "$d/me" 2>/dev/null; printf '\036'
+if [ -e "$d/prs.bad" ] || [ ! -s "$d/prs" ]; then if [ -s "$d/prs.e" ]; then grep -m1 . "$d/prs.e"; else echo "GitHub didn't answer in time"; fi; fi; printf '\036'
+for f in prs runs issues merged ways; do [ -e "$d/$f.bad" ] || cat "$d/$f" 2>/dev/null; printf '\036'; done
+git --no-pager -c color.ui=never log -1 --format='%H %ct' '@{u}' 2>/dev/null; printf '\036'; date +%s; printf '\036'
+rm -r "$d"
+"#
+
+/// GitHub starts a run a few seconds after a push: for this long an older commit's result doesn't stand for the new one.
+priv const RUN_STARTS: u64 = 180
+
+/// None when the project isn't on GitHub.
+pub fn parse_hub(out: str, branch: str) -> Option<Hub> {
+    let parts = std.text.replace(out, "\r", "").split("\x1e")
+    if parts.len() < 9 { return .None }
+    let h = Hub { branch: branch.clone(), me: parts[0].trim() }
+    if h.me.contains(" ") || h.me.contains("\n") { h.me = "" }
+    let error: str = parts[1].trim()
+    if !error.is_empty() { h.error = error; return .Some(move h) }
+    let prs = parsed(parts[2].trim())
+    for i in 0..prs.len() { if prs.at_view(i) is .Some(v) { h.pulls.push(read_pull(v, h.me)) } }
+    let tip = parts[7].trim().split(" ")
+    h.runs = read_runs(parsed(parts[3].trim()), tip[0], if tip.len() > 1 { std.num.parse_u64(tip[1]) ?? 0 } else { 0 }, std.num.parse_u64(parts[8].trim()) ?? 0)
+    let issues = parsed(parts[4].trim())
+    for mine in [true, false] {
+        for i in 0..issues.len() {
+            let .Some(v) = issues.at_view(i) else { continue }
+            if has_login(below(v, "assignees"), h.me) != mine { continue }
+            let labels = below(v, "labels")
+            h.issues.push(Issue { number: number_at(v, "number").to_u64(), title: text_at(v, "title"), url: text_at(v, "url"), label: match labels.at_view(0) { .Some(l) => text_at(l, "name"), .None => "" }, mine })
+        }
+    }
+    let merged = parsed(parts[5].trim())
+    for i in 0..merged.len() {
+        let .Some(v) = merged.at_view(i) else { continue }
+        let b: str = text_at(v, "headRefName")
+        if !yes_at(v, "isCrossRepository") && !b.is_empty() && h.pull_of(b) is .None { h.merged.push(b) }
+    }
+    let ways = parsed(parts[6].trim())
+    let may: Vec<str> = []
+    if yes_at(ways, "squashMergeAllowed") { may.push("squash") }
+    if yes_at(ways, "mergeCommitAllowed") { may.push("merge") }
+    if yes_at(ways, "rebaseMergeAllowed") { may.push("rebase") }
+    // One that allows none was read wrongly.
+    if !may.is_empty() { h.ways = move may; h.way = text_at(ways, "viewerDefaultMergeMethod").lower() }
+    .Some(move h)
+}
+
+priv fn has_login(list: std.json.Value, me: str) -> bool {
+    if me.is_empty() { return false }
+    for i in 0..list.len() { if list.at_view(i) is .Some(v) { if text_at(v, "login") == me { return true } } }
+    false
+}
+
+priv fn read_pull(v: std.json.Value, me: str) -> Pull {
+    let all: Vec<std.json.Value> = []
+    let checks = below(v, "statusCheckRollup")
+    for i in 0..checks.len() { if checks.at_view(i) is .Some(c) { all.push(c.to_owned()) } }
+    let merge: str = text_at(v, "mergeStateStatus")
+    Pull {
+        number: number_at(v, "number").to_u64(), title: text_at(v, "title"), url: text_at(v, "url"), branch: text_at(v, "headRefName")
+        draft: yes_at(v, "isDraft"), review: text_at(v, "reviewDecision"), checks: sum_checks(all)
+        mine: !me.is_empty() && text_at(below(v, "author"), "login") == me, asks_me: has_login(below(v, "reviewRequests"), me)
+        fork: yes_at(v, "isCrossRepository"), merge: if merge.is_empty() { "UNKNOWN" } else { merge }
+    }
+}
+
+/// The runs of the newest commit that has any, the newest of each workflow. `tip` is the pushed commit, made at `made`.
+priv fn read_runs(runs: std.json.Value, tip: str, made: u64, now: u64) -> Option<Checks> {
+    let .Some(first) = runs.at_view(0) else { return .None }
+    let sha: str = text_at(first, "headSha")
+    if !tip.is_empty() && tip != sha && now.saturating_sub(made) < RUN_STARTS { return .Some(Checks { state: .Pending, total: 1, pending: 1, name: "starting" }) }
+    let all: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for i in 0..runs.len() {
+        let .Some(r) = runs.at_view(i) else { continue }
+        let w: str = text_at(r, "workflowName")
+        if text_at(r, "headSha") != sha || seen.contains(w) { continue }
+        seen.push(w)
+        all.push(r.to_owned())
+    }
+    sum_checks(all)
+}
+
+/// Checks, statuses and runs in one count; skipped and neutral ones count neither way.
+priv fn sum_checks(list: Vec<std.json.Value>) -> Option<Checks> {
+    let c = Checks { state: .Passing, total: 0 }
+    let rank: u64 = 9
+    for v in list {
+        let (status, end, state): (str, str, str) = (text_at(v, "status").upper(), text_at(v, "conclusion").upper(), text_at(v, "state").upper())
+        if end == "SKIPPED" || end == "NEUTRAL" { continue }
+        c.total += 1
+        let bad: bool = (end == "FAILURE" || end == "TIMED_OUT" || end == "ACTION_REQUIRED" || end == "STARTUP_FAILURE" || end == "STALE") || state == "FAILURE" || state == "ERROR"
+        let halted: bool = !bad && end == "CANCELLED"
+        let runs: bool = !bad && !halted && (!status.is_empty() && status != "COMPLETED" || state == "PENDING" || state == "EXPECTED")
+        let r: u64 = if bad { c.failed += 1; 0 } else if runs { c.pending += 1; 1 } else if halted { c.stopped += 1; 2 } else { 3 }
+        if r < rank {
+            rank = r
+            let name: str = text_at(v, "name")
+            if name.is_empty() { name = text_at(v, "context") }
+            if name.is_empty() { name = text_at(v, "workflowName") }
+            let url: str = text_at(v, "detailsUrl")
+            if url.is_empty() { url = text_at(v, "targetUrl") }
+            if url.is_empty() { url = text_at(v, "url") }
+            c.name = if name.is_empty() { "Check" } else { name }
+            c.url = url
+        }
+    }
+    if c.total == 0 { return .None }
+    c.state = if c.failed > 0 { .Failing } else if c.pending > 0 { .Pending } else if c.stopped > 0 { .Stopped } else { .Passing }
+    .Some(move c)
+}
+
+/// What changed since the last look and is worth telling: the branch's checks ended, the person's pull request was
+/// reviewed, a review is asked of them.
+pub fn hub_news(old: Hub, new: Hub) -> Vec<str> {
+    let out: Vec<str> = []
+    if !old.error.is_empty() || !new.error.is_empty() { return out }
+    if old.branch == new.branch && old.checks_of(new.branch) is .Some(was) && new.checks_of(new.branch) is .Some(c) {
+        if was.state == .Pending { match c.state { .Passing => out.push("Checks passed on ${new.branch}"), .Failing => out.push("Checks failed on ${new.branch}: ${c.name}"), .Stopped => out.push("Checks were cancelled on ${new.branch}"), .Pending => {} } }
+    }
+    for x in new.pulls {
+        let before: Option<Pull> = .None
+        for o in old.pulls { if o.number == x.number { before = .Some(o.clone()) } }
+        if x.mine && before is .Some(o) { if o.review != x.review { if x.review == "APPROVED" { out.push("#${x.number} approved") } else if x.review == "CHANGES_REQUESTED" { out.push("Changes requested on #${x.number}") } } }
+        if x.asks_me && !(match before { .Some(o) => o.asks_me, .None => false }) { out.push("Review requested: #${x.number} ${x.title}") }
+    }
+    out
+}
+
+/// What comes next for a branch whose work is committed and pushed.
+@derive(Eq) pub enum Next { None, Resolve, CreatePr, FixCi(u64), FixComments(u64), Update(str), Ready(u64), Investigate(u64), Merge(u64), Deploy { id: str, name: str }, Drop(str), DropTree(str) }
+
+/// `git` is as it was read last; `deploy` is where merged work goes that wasn't sent there yet, `tree` whether this folder is a worktree.
+pub fn next_of(git: Git, hub: Option<Hub>, deploy: Option<(str, str)>, tree: bool) -> Next {
+    for c in git.changes { if c.conflict { return .Resolve } }
+    if git.branch.is_empty() || git.base.is_empty() || git.branch == git.base || !git.changes.is_empty() || git.ahead > 0 { return .None }
+    let b: str = git.branch.clone()
+    let gone: bool = git.branches.any({ x => x.name == b && !x.remote && x.note == "deleted on remote" })
+    if git.merged || gone || (match hub { .Some(h) => h.merged.contains(b) && h.pull_of(b) is .None, .None => false }) {
+        if deploy is .Some(d) { return .Deploy { id: d.0.clone(), name: d.1.clone() } }
+        return if tree { .DropTree(b) } else { .Drop(b) }
+    }
+    let .Some(h) = hub else { return .None }
+    if !h.error.is_empty() { return .None }
+    let .Some(x) = h.pull_of(b) else { return if git.remote && git.own > 0 { .CreatePr } else { .None } }
+    let state: Option<CheckState> = match x.checks { .Some(c) => .Some(c.state), .None => .None }
+    if state == .Some(CheckState.Failing) { return .FixCi(match x.checks { .Some(c) => c.failed, .None => 0 }) }
+    if x.review == "CHANGES_REQUESTED" { return .FixComments(x.number) }
+    if x.merge == "BEHIND" || x.merge == "DIRTY" { return .Update(git.base.clone()) }
+    if x.draft { return .Ready(x.number) }
+    if state == .Some(CheckState.Pending) { return .None }
+    // Waiting for a review is nothing to fix: the line above the button says so.
+    if x.merge == "BLOCKED" { return if x.review == "REVIEW_REQUIRED" { .None } else { .Investigate(x.number) } }
+    .Merge(x.number)
+}
+
+// ---- what an agent is asked ----
+
+pub fn ci_words(name: str, url: str) -> str {
+    "CI is failing on this branch ($name${if url.is_empty() { "" } else { ", $url" }}). Find out why: `gh pr checks` or `gh run list --branch \"$$(git branch --show-current)\"`, then `gh run view <id> --log-failed`. Fix the cause in the code (don't disable or skip the check), run what you can locally to confirm, then commit with a concise imperative message and push."
+}
+pub fn comments_words(n: u64) -> str {
+    "A reviewer asked for changes on pull request #$n. Read the review and its comments: `gh pr view $n --comments` and `gh api repos/{owner}/{repo}/pulls/$n/comments`. Address each point in the code (ask me when a comment is unclear or you disagree), run what you can locally to confirm, then commit with a concise imperative message and push."
+}
+pub fn blocked_words(n: u64) -> str {
+    "GitHub reports that merging pull request #$n is blocked. Find out why: `gh pr view $n --json mergeStateStatus,mergeable,reviewDecision,statusCheckRollup` and the base branch's protection rules (`gh api repos/{owner}/{repo}/branches/<base>/protection`). Fix what can be fixed from this branch (failing required checks, an outdated branch, unsigned commits), commit and push; tell me plainly what needs a person (an approval, an admin setting)."
+}
+pub fn pull_words(base: str) -> str {
+    "Open a pull request for this branch into $base. Push it first (`git push --set-upstream origin HEAD` when it has no upstream). Write the title (imperative mood, under 70 characters) and a short markdown description from its commits since $base and what they change; follow the repository's pull request template when it has one (.github/pull_request_template.md). Then run `gh pr create --base $base --title <title> --body-file <file>` and print the pull request's address."
+}
+pub const RESOLVE_WORDS: str = "This repository has merge conflicts. Run `git status` to find them, resolve each conflicted file keeping the intent of both sides (ask me if one side should win and it isn't clear), remove every conflict marker, build or test what you can, then stage the files and conclude the merge with `git commit --no-edit`. Don't push."
+
+/// Writes a pull request's title and description from the branch's commits: `$$1` its base, `$$2` the agent.
+pub const DRAFT_SCRIPT: str = r#"b=$1; f=
+for x in "$b" "origin/$b"; do if git rev-parse -q --verify "$x" >/dev/null 2>&1; then f=$x; break; fi; done
+[ -n "$f" ] || f=HEAD~1
+t=
+for x in .github/pull_request_template.md .github/PULL_REQUEST_TEMPLATE.md pull_request_template.md PULL_REQUEST_TEMPLATE.md docs/pull_request_template.md .github/PULL_REQUEST_TEMPLATE/*.md; do if [ -f "$x" ]; then t=$x; break; fi; done
+nl='
+'
+p="Write a pull request title and description for this branch. Its commits since $b and a summary of the files it changes are on stdin; base both only on them.${nl}Title: one line in the imperative mood, under 70 characters, no trailing period.${nl}"
+if [ -n "$t" ]; then p="${p}Description: markdown that follows this pull request template, keeping its headings and filling in its sections; leave out what doesn't apply:${nl}---${nl}$(head -c 20000 "$t")${nl}---${nl}"
+else p="${p}Description: short markdown with 2-4 bullets covering the scope and the key changes.${nl}"; fi
+PARCEL_PROMPT="${p}No preamble. Reply exactly in this form:${nl}TITLE: <title>${nl}BODY:${nl}<description>${nl}"; export PARCEL_PROMPT
+case $2 in codex) c='codex exec --skip-git-repo-check "$PARCEL_PROMPT"' ;; opencode) c='opencode run "$PARCEL_PROMPT"' ;; *) c='claude -p "$PARCEL_PROMPT"' ;; esac
+s=${SHELL:-/bin/zsh}; case $s in */zsh|*/bash) ;; *) s=/bin/zsh ;; esac
+e=$(mktemp); printf '\035'
+{ echo "Commits:"; git --no-pager -c color.ui=never log --no-merges -n 60 --format='- %s%n%b' "$f..HEAD"; echo "Files changed:"; git --no-pager -c color.ui=never diff --stat=120 "$f...HEAD"; } 2>/dev/null | "$s" -l -c "$c" 2>"$e"; rc=$?
+printf '\035%s\035' "$rc"; grep . "$e" | tail -1; rm -f "$e"; printf '\036'"#
+
+/// The title and the description in an agent's answer, or why there is none.
+pub fn parse_draft(out: str, who: str) -> Result<(str, str), str> {
+    let parts = std.text.replace(out, "\r", "").split("\x1d")
+    if parts.len() < 4 { return .Err("$who took too long.") }
+    if parts[2].trim() != "0" {
+        let why: str = std.text.replace(parts[3], "\x1e", "").trim()
+        return .Err(if parts[2].trim() == "127" { "$who is not installed." } else if why.is_empty() { "$who could not write it." } else { why })
+    }
+    let title: str = ""
+    let body: str = ""
+    let at: u64 = 0
+    for l in parts[1].split("\n") {
+        if l.trim().starts_with("```") { continue }
+        if at == 0 { if l.trim().starts_with("TITLE:") { title = l.trim()[6u64..l.trim().len()].trim(); at = 1 }; continue }
+        if at == 1 { if l.trim().starts_with("BODY:") { at = 2; body = l.trim()[5u64..l.trim().len()].trim() }; continue }
+        body = "$body\n$l"
+    }
+    while title.ends_with(".") { title = title[0u64..(title.len() - 1u64)].clone() }
+    if title.is_empty() { .Err("$who didn't return a title and description.") } else { .Ok((title, no_credits(body.trim()))) }
+}
+
+/// The text without the lines in which an agent credits itself.
+pub fn no_credits(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.split("\n") {
+        let low: str = l.trim().lower()
+        let named: bool = false
+        for a in ["claude", "anthropic", "openai", "codex", "chatgpt", "gemini", "copilot", "cursor", "opencode", "aider", "devin", "windsurf", "codeium", "antigravity", "kiro", "qwen", "grok"] { if low.contains(a) { named = true } }
+        let credit: bool = low.starts_with("co-authored-by:") || low.starts_with("generated-by:") || low.starts_with("assisted-by:")
+        let banner: bool = l.len() < 140 && (low.contains("generated with") || low.contains("generated by") || low.contains("created with"))
+        if named && (credit || banner) { continue }
+        if l.trim().is_empty() && !out.is_empty() && out[out.len() - 1].is_empty() { continue }
+        out.push(if l.trim().is_empty() { "" } else { l.clone() })
+    }
+    let all: str = ""
+    for i in 0..out.len() { all = if i == 0 { out[i].clone() } else { "$all\n${out[i]}" } }
+    all.trim()
+}
+
+/// A goal file with one more step, after the last one there is.
+pub fn add_step(text: str, step: str) -> str {
+    let lines: Vec<str> = text.split("\n")
+    let (at, inside): (u64, bool) = (0, false)
+    for i in 0..lines.len() {
+        let l: str = lines[i].trim()
+        if l.starts_with("## ") { inside = at == 0 && l.lower().contains("step"); if inside { at = i + 1 }; continue }
+        if inside && (l.starts_with("- ") || l.starts_with("* ")) { at = i + 1 }
+    }
+    let row: str = "- [ ] $step"
+    if at == 0 { return "${text.trim()}\n\n## Steps\n$row\n" }
+    let out: str = ""
+    for i in 0..=lines.len() {
+        if i == at { out = "$out$row\n" }
+        if i < lines.len() { out = "$out${lines[i]}${if i + 1 < lines.len() { "\n" } else { "" }}" }
+    }
+    out
+}

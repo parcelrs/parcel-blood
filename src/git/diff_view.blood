@@ -1,0 +1,224 @@
+/// The Changes view: every changed file's lines in one list, a header over each. Only the rows in sight are drawn.
+namespace parcel
+
+pub fn pane_root(id: u64) -> ui.Id { ui.Id.root().child("root").child("main").child("body").child("center").child("stack").child("top").child("card").child("pane$id") }
+pub fn diff_log(id: u64) -> ui.Id { pane_root(id).child("diff").child("page").child("log") }
+priv const DIFF_BAR: f32 = 40.0
+priv const DIFF_PT: f32 = 12.5
+
+priv fn status_ink(p: Palette, s: str) -> ui.Color { match s { "A" | "U" => p.success, "D" => p.danger, _ => p.warning } }
+
+priv fn number(mut v: ui.View<Msg>, p: Palette, key: str, n: u64) {
+    v.row(key, ui.Box { w: fixed(44.0), h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 8.0 } }) { mut v =>
+        if n > 0 { v.text("n", "$n", ink(mut v, p.faint, 11.5, ui.FACE_REGULAR)) }
+    }
+}
+
+priv fn code(mut v: ui.View<Msg>, p: Palette, l: DiffLine) {
+    let hue: ui.Color = if l.kind == 2 { p.success } else if l.kind == 3 { p.danger } else { p.faint }
+    v.row("m", ui.Box { w: fixed(16.0), h: .Fill, align: .Center }) { mut v => v.text("s", if l.kind == 2 { "+" } else if l.kind == 3 { "-" } else { " " }, ink(mut v, hue, 13.0, ui.FACE_REGULAR)) }
+    v.text_box("t", l.text, .Fill, .Hug, ink(mut v, p.text, DIFF_PT, ui.FACE_MONO))
+}
+
+priv fn line_ground(p: Palette, l: DiffLine) -> Option<ui.Color> {
+    if l.kind == 2 { .Some(ui.Color.over_srgb(p.card, p.success, if p.dark { 0.16 } else { 0.11 })) } else if l.kind == 3 { .Some(ui.Color.over_srgb(p.card, p.danger, if p.dark { 0.16 } else { 0.10 })) } else { .None }
+}
+
+/// The header of a file: folds it, says what happened to it; what can be done with it comes over its end.
+priv fn draw_diff_header(m: Model, p: Palette, t: Tab, d: Diff, i: u64, line_over: bool, mut v: ui.View<Msg>) {
+    let f = d.files[i]
+    let folded: bool = d.folded.contains(f.path)
+    let seen: bool = d.is_seen(f)
+    let hovered: bool = v.hover_within(v.scope_id().child("h"))
+    let ground: ui.Color = if hovered { p.row_hover } else { p.window }
+    v.stack("h", ui.Box { h: fixed(DIFF_ROW), style: v.style(ui.Style { bg: .Some(ground) }) }) { mut v =>
+        v.on_click(.DiffFold(i))
+        v.describe_label(f.path)
+        v.col("lines", ui.Box { h: .Fill, }) { mut v =>
+            v.rect("a", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: if line_over { .Some(p.border) } else { .None } }) })
+            v.spacer("s", .Fill, fixed(DIFF_ROW - 2.0))
+            v.rect("b", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+        }
+        v.row("r", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            lucide(m, mut v, "c", if folded { "chevron-right" } else { "chevron-down" }, 12.0, 12.0, "f")
+            let box_st = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(if seen { p.success } else { ui.Color.over_srgb(p.window, p.text, 0.20) }), bg: if seen { .Some(ui.Color.over_srgb(p.window, p.success, 0.18)) } else { .None }, hover_bg: .Some(p.hover) })
+            v.row("seen", ui.Box { w: fixed(14.0), h: fixed(14.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+                v.on_click(.DiffSeen(i))
+                v.describe_label("Seen")
+                if seen { lucide(m, mut v, "i", "check", 10.0, 10.0, "g") }
+            }
+            hint(mut v, if seen { "Seen: click to look at it again" } else { "Mark as seen" }, 0)
+            v.row("s", ui.Box { w: fixed(10.0), h: .Fill, align: .Center }) { mut v => v.text("t", f.status, ink(mut v, status_ink(p, f.status), 11.5, ui.FACE_BOLD)) }
+            picture(m, mut v, "i", "lu:${file_symbol(base_name(f.path), false, false)}", 14.0)
+            let name: str = base_name(f.path)
+            let deep: u64 = f.path.len() - name.len()
+            v.text("n", name, ink(mut v, if seen { p.faint } else { p.text }, 13.0, ui.FACE_BOLD))
+            v.text_box("d", f.path[0u64..deep], .Fill, .Hug, ink(mut v, p.faint, 13.0, ui.FACE_REGULAR))
+            if f.added > 0 { v.text("a", "+${f.added}", ink(mut v, p.success, 12.0, ui.FACE_REGULAR)) }
+            if f.removed > 0 { v.text("r", "-${f.removed}", ink(mut v, p.danger, 12.0, ui.FACE_REGULAR)) }
+        }
+        if hovered {
+            let paths: Vec<str> = [f.path.clone()]
+            over_end(mut v, ground, 0.0) { mut v =>
+                if !d.hash.is_empty() { icon_button(m, mut v, p, "u", "rotate-ccw", "Undo this commit's change to the file", 20.0, .AskHunk { what: "undo-file", path: f.path.clone(), heading: d.hash.clone() }) }
+                else if d.scope != 3 && m.doing.is_empty() {
+                    if d.scope == 1 { icon_button(m, mut v, p, "st", "minus", "Unstage", 20.0, .Unstage(paths.clone())) } else { icon_button(m, mut v, p, "st", "plus", "Stage", 20.0, .Stage(paths.clone())) }
+                    icon_button(m, mut v, p, "x", "rotate-ccw", "Discard changes", 20.0, .AskDiscard(paths.clone()))
+                }
+                if f.status != "D" && looked_at(f.path) { icon_button(m, mut v, p, "e", "eye", "Preview", 20.0, .Look("${m.path}/${f.path}")) }
+                if f.status != "D" { icon_button(m, mut v, p, "o", "file-pen", "Open file", 20.0, .ViewFile("${m.path}/${f.path}")) }
+            }
+        }
+    }
+}
+
+/// Where a change is in its file and what it sits in; one change alone can be staged or taken back.
+priv fn draw_hunk(m: Model, p: Palette, d: Diff, f: FileDiff, l: DiffLine, pad: f32, mut v: ui.View<Msg>) {
+    let (label, context) = hunk_label(l.text)
+    let bar: ui.Color = ui.Color.over_srgb(p.card, hsl(215.0, 0.45, 0.55), if p.dark { 0.16 } else { 0.10 })
+    let own: bool = d.hash.is_empty() && d.scope != 3 && f.status == "M" && m.doing.is_empty()
+    let hovered: bool = own && v.hover_within(v.scope_id().child("h"))
+    v.stack("h", ui.Box { h: fixed(DIFF_ROW), style: v.style(ui.Style { bg: .Some(bar) }) }) { mut v =>
+        if own { v.on_click(.Nothing) }
+        v.row("r", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: pad, right: 12.0 } }) { mut v =>
+            v.text("l", label, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+            v.text_box("c", context, .Fill, .Hug, ink(mut v, p.faint, 11.5, ui.FACE_MONO))
+        }
+        if hovered {
+            over_end(mut v, bar, 0.0) { mut v =>
+                if d.scope == 1 { icon_button(m, mut v, p, "u", "minus", "Unstage this change", 20.0, .Hunk { what: "hunk-unstage", path: f.path.clone(), heading: l.text.clone() }) }
+                if d.scope == 2 { icon_button(m, mut v, p, "s", "plus", "Stage this change", 20.0, .Hunk { what: "hunk-stage", path: f.path.clone(), heading: l.text.clone() }) }
+                if d.scope != 1 { icon_button(m, mut v, p, "x", "rotate-ccw", "Revert this change", 20.0, .AskHunk { what: if d.scope == 2 { "hunk-revert" } else { "hunk-revert-all" }, path: f.path.clone(), heading: l.text.clone() }) }
+            }
+        }
+    }
+}
+
+priv fn draw_half(p: Palette, f: FileDiff, l: u64, left: bool, w: f32, mut v: ui.View<Msg>) {
+    let key: str = if left { "l" } else { "r" }
+    if l == NONE { v.rect(key, ui.Box { w: fixed(w), h: .Fill, style: v.style(ui.Style { bg: .Some(p.card_hover) }) }); return }
+    let line = f.lines[l]
+    v.row(key, ui.Box { w: fixed(w), h: .Fill, align: .Center, style: v.style(ui.Style { bg: line_ground(p, line), clip_children: true }) }) { mut v =>
+        number(mut v, p, "n", if left { line.old } else { line.new })
+        code(mut v, p, line)
+    }
+}
+
+priv fn draw_diff_row(m: Model, p: Palette, t: Tab, d: Diff, k: u64, w: f32, mut v: ui.View<Msg>) {
+    let r = d.rows[k]
+    let f = d.files[r.file]
+    v.col_ix(k, ui.Box { w: fixed(w), h: fixed(DIFF_ROW) }) { mut v =>
+        if r.left == HEADER { draw_diff_header(m, p, t, d, r.file, k > 0, mut v); return }
+        if r.left == FOOTER { v.rect("end", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) }); return }
+        if r.left == BINARY { v.row("b", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 40.0 } }) { mut v =>
+            let f = d.files[r.file]
+            let can: bool = f.status != "D" && looked_at(f.path)
+            if can { v.on_click(.Look("${m.path}/${f.path}")); v.describe_label("Preview") }
+            v.text("t", "Binary file not shown", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+            if can { v.text("o", " · Preview", ink(mut v, p.accent, 12.0, ui.FACE_REGULAR)) }
+        }; return }
+        let one: bool = r.right == NONE && !m.prefs.on("diff_split")
+        if one || r.left == r.right {
+            let l = f.lines[r.left]
+            if l.kind == 0 { draw_hunk(m, p, d, f, l, if one { 104.0 } else { 60.0 }, mut v); return }
+            if l.kind == 4 { v.row("more", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: if one { 104.0 } else { 60.0 } } }) { mut v => v.text("t", "… ${plural(l.old, "more line")} not shown", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) }; return }
+            if one {
+                v.row("l", ui.Box { h: .Fill, align: .Center, style: v.style(ui.Style { bg: line_ground(p, l), clip_children: true }) }) { mut v =>
+                    number(mut v, p, "o", if l.kind == 2 { 0 } else { l.old })
+                    number(mut v, p, "n", if l.kind == 3 { 0 } else { l.new })
+                    code(mut v, p, l)
+                }
+                return
+            }
+        }
+        let half: f32 = (w - 1.0) / 2.0
+        v.row("two", ui.Box { h: .Fill }) { mut v =>
+            draw_half(p, f, r.left, true, half, mut v)
+            v.rect("mid", ui.Box { w: fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) })
+            draw_half(p, f, r.right, false, half, mut v)
+        }
+    }
+}
+
+/// What the preview of a changed picture is kept under.
+pub fn diff_picture(root: str, path: str) -> str { "diff${card_of("$root/$path")}" }
+
+/// A changed picture, over the rows it has; a click opens it.
+priv fn draw_diff_picture(m: Model, p: Palette, f: FileDiff, k: u64, w: f32, mut v: ui.View<Msg>) {
+    let h: f32 = PICTURE_ROWS.to_f32() * DIFF_ROW
+    let key: str = diff_picture(m.path, f.path)
+    v.row_ix(k, ui.Box { w: fixed(w), h: fixed(h), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Look("${m.path}/${f.path}"))
+        v.describe_label("Preview ${f.path}")
+        let id = m.images.lookup(sight_key(key))
+        match m.sights.get_view(key) {
+            .Some(s) if s.is == .Picture && id is .Some(_) => { let (iw, ih) = fit(s.w, s.h, w - 16.0, h - 16.0); if id is .Some(x) { v.image("x", ui.Size { w: std.num.min(iw, s.w / 2.0 + 0.0), h: std.num.min(ih, s.h / 2.0 + 0.0) }, x) } }
+            .Some(s) if s.is == .Note => v.text("n", s.note, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+            _ => ui.kit.spinner(mut v, "s", 14.0, p.icon)
+        }
+    }
+}
+
+/// The view is `DIFF_BAR` of tools over the list.
+pub fn diff_room(ph: f32) -> f32 { std.num.max(ph - DIFF_BAR - 10.0, 20.0) }
+
+priv fn draw_diff(m: Model, p: Palette, t: Tab, d: Diff, pw: f32, ph: f32, mut v: ui.View<Msg>) {
+    let (added, removed, seen): (u64, u64, u64) = (0, 0, 0)
+    for f in d.files { added += f.added; removed += f.removed; if d.is_seen(f) { seen += 1 } }
+    let n: u64 = d.files.len()
+    let all: bool = n > 0 && d.folded.len() >= n
+    v.col("diff", ui.Box { w: fixed(pw), h: fixed(ph), style: v.style(ui.Style { bg: .Some(p.card) }) }) { mut v =>
+        v.row("bar", ui.Box { h: fixed(DIFF_BAR - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            let quiet = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) })
+            v.row("fold", ui.Box { w: .Hug, h: fixed(26.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: quiet }) { mut v =>
+                v.on_click(.DiffFoldAll)
+                v.describe_label("Fold")
+                lucide(m, mut v, "i", if all { "chevron-right" } else { "chevron-down" }, 13.0, 13.0, "i")
+                v.text("t", if all { "Expand All" } else { "Collapse All" }, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+            }
+            if d.hash.is_empty() {
+                v.row("which", ui.Box { w: .Hug, h: fixed(26.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: quiet }) { mut v =>
+                    v.on_click(.DiffScopes)
+                    v.describe_label("Which changes")
+                    v.text("t", if d.scope == 0 { "All Changes" } else { d.title() }, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+                    lucide(m, mut v, "i", "chevron-down", 12.0, 12.0, "i")
+                }
+                v.spacer("s", .Fill, fixed(1.0))
+            } else {
+                v.text("h", d.hash, ink(mut v, p.muted, 12.5, ui.FACE_MONO))
+                v.text_box("s", d.subject, .Fill, .Hug, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+            }
+            tracked(mut v, p, "layout", 12.0, p.card_hover, ["Unified", "Split"], if m.prefs.on("diff_split") { 1 } else { 0 }) { k => .DiffSplit(k == 1) }
+            v.text("n", if seen > 0 { "$seen of $n viewed" } else { plural(n, "file") }, ink(mut v, if seen > 0 && seen == n { p.success } else { p.faint }, 12.0, ui.FACE_REGULAR))
+            if added > 0 { v.text("a", "+$added", ink(mut v, p.success, 12.0, ui.FACE_REGULAR)) }
+            if removed > 0 { v.text("r", "-$removed", ink(mut v, p.danger, 12.0, ui.FACE_REGULAR)) }
+            icon_button(m, mut v, p, "again", "refresh-cw", "Refresh", 24.0, .DiffRead(t.id))
+        }
+        v.rect("line", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+        let room: f32 = diff_room(ph)
+        if n == 0 {
+            v.col("none", ui.Box { h: fixed(room), align: .Center, justify: .Center }) { mut v =>
+                v.text("t", if d.loading { "Loading changes…" } else if !d.hash.is_empty() { "This commit changed no files here" } else if d.scope == 1 { "Nothing staged" } else if d.scope == 3 { "No commits that aren't in the base branch yet" } else { "No changes" }, ink(mut v, p.faint, 13.0, ui.FACE_REGULAR))
+            }
+            return
+        }
+        v.stack("page", ui.Box { w: fixed(pw), h: fixed(room) }) { mut v =>
+            let count: u64 = d.rows.len()
+            let top: u64 = std.num.min((std.num.max(m.diff_scroll, 0.0) / DIFF_ROW).to_u64(), count)
+            let from: u64 = top.saturating_sub(12)
+            let to: u64 = std.num.min(top + (room / DIFF_ROW).to_u64() + 26, count)
+            // A picture is drawn whole.
+            if from < count && d.rows[from].picture() is .Some(band) { from -= band }
+            while to < count && (d.rows[to].picture() ?? 0) > 0 { to += 1 }
+            v.scroll("log", ui.Box { w: fixed(pw), h: fixed(room), gap: 0.0 }) { mut v =>
+                if from > 0 { v.spacer("over", .Fill, fixed(from.to_f32() * DIFF_ROW)) }
+                for k in from..to { if d.rows[k].picture() is .Some(band) { if band == 0 { draw_diff_picture(m, p, d.files[d.rows[k].file], k, pw, mut v) } } else { draw_diff_row(m, p, t, d, k, pw, mut v) } }
+                if to < count { v.spacer("under", .Fill, fixed((count - to).to_f32() * DIFF_ROW)) }
+            }
+            // The header of the file at the top stays while its lines pass under it.
+            if m.diff_scroll > 0.5 && top < count && d.rows[top].left != FOOTER {
+                v.col("pin", ui.Box { w: fixed(pw), h: fixed(DIFF_ROW), style: v.style(ui.Style { shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: if p.dark { 0.3 } else { 0.06 } }) }) { mut v => draw_diff_header(m, p, t, d, d.rows[top].file, false, mut v) }
+            }
+        }
+    }
+}

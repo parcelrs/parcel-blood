@@ -1,0 +1,108 @@
+/// The bar over a file that is open: its name and folder, the size of its text, Save, and the apps it can be opened in.
+namespace parcel
+
+pub const FILE_BAR: f32 = 36.0
+
+/// An app files can be opened in, and the picture made of its icon.
+pub struct Opener { name: str, app: str, icon: str = "" }
+
+/// Apps that are here, one on a line: name, folder, picture. `$$1` is where the pictures are kept.
+pub const OPENERS_SCRIPT: str = r#"mkdir -p "$1"
+for a in "Antigravity IDE" "Antigravity" "Visual Studio Code" "Cursor" "Windsurf" "Zed" "Sublime Text" "Nova" "Xcode" "BBEdit" "TextEdit"; do
+  for d in /Applications /System/Applications; do
+    [ -d "$d/$a.app" ] || continue
+    p=$1/$(printf %s "$a" | tr ' ' -).png
+    if [ ! -s "$p" ]; then
+      i=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$d/$a.app/Contents/Info.plist" 2>/dev/null)
+      f="$d/$a.app/Contents/Resources/${i%.icns}.icns"
+      [ -f "$f" ] || f=$(ls "$d/$a.app/Contents/Resources/"*.icns 2>/dev/null | head -1)
+      [ -z "$f" ] || sips -s format png --resampleHeightWidthMax 64 "$f" --out "$p" >/dev/null 2>&1
+    fi
+    [ -s "$p" ] || p=
+    printf '%s\037%s\037%s\n' "$a" "$d/$a.app" "$p"
+    break
+  done
+done
+printf '\036'"#
+
+pub fn parse_openers(text: str) -> Vec<Opener> {
+    let out: Vec<Opener> = []
+    for l in text.split("\n") { let f = l.split("\x1f"); if f.len() == 3 { out.push(Opener { name: f[0].trim(), app: f[1].clone(), icon: f[2].trim() }) } }
+    out
+}
+
+/// The file in tab `i` that is on this computer; empty for one of a server.
+pub fn Model.local_file(m: Model, i: u64) -> str { if m.tabs[i].edit is .Some(e) { if m.tabs[i].far_id.is_empty() { return e.path.clone() } }; "" }
+
+pub fn open_menu(m: Model, i: u64) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    let path: str = m.local_file(i)
+    if path.is_empty() { return out }
+    let changed: Option<u64> = .None
+    if m.git.get_view(m.path) is .Some(g) { for k in 0..g.changes.len() { if joined(m.path, g.changes[k].path) == path { changed = .Some(k) } } }
+    if changed is .Some(k) { out.push(MenuItem { label: "Open diff", icon: "", after: "file-diff", msg: .Change(k) }) }
+    out.push(MenuItem { label: "Reveal in Finder", icon: "", msg: .ShowInFinder(path.clone()) })
+    out.push(MenuItem { label: "Open in default app", icon: "", after: "external-link", msg: .OpenOutside(path.clone()) })
+    for k in 0..m.openers.len() { let o = m.openers[k]; out.push(MenuItem { label: o.name.clone(), icon: if o.icon.is_empty() { "app-window" } else { "pic:${o.icon}" }, detail: "${k + 1}", msg: .OpenWith { app: o.app.clone(), path: path.clone() }, line: k == 0 }) }
+    out
+}
+
+priv fn draw_file_bar(m: Model, p: Palette, i: u64, wide: f32, mut v: ui.View<Msg>) {
+    let .Some(e) = m.tabs[i].edit else { return }
+    let far: bool = !m.tabs[i].far_id.is_empty()
+    let full: str = if far { m.tabs[i].far_path.clone() } else { e.path.clone() }
+    let name: str = base_name(full)
+    let folder: str = if far { parent_of(full) } else { let f: str = folder_in(full, m.path); if f.is_empty() && !full.starts_with("${m.path}/") { short_path(parent_of(full), m.home) } else { f } }
+    v.row("file-bar", ui.Box { w: fixed(wide), h: fixed(FILE_BAR), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        // Only what can be clicked knows the pointer is over it.
+        v.on_click(.Nothing)
+        let over: bool = v.hover_within(v.scope_id())
+        lucide(m, mut v, "i", file_symbol(name, false, false), 15.0, 15.0, "i")
+        v.row("n", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v => v.text("t", name, ink(mut v, p.text, 13.0, ui.FACE_REGULAR)) }
+        hint(mut v, full, 0)
+        if m.tabs[i].unsaved() { v.rect("dot", ui.Box { w: fixed(6.0), h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.muted) }) }) }
+        v.text_box("d", if folder.is_empty() { "" } else { "$folder/" }, .Fill, .Hug, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR))
+        if rich_kind(name) > 0 { segmented(mut v, p, 11.5, ["Rich", "Source"], if m.tabs[i].rich { 0 } else { 1 }, { k => .Rich(k == 0) }) }
+        if over && !m.tabs[i].rich {
+            v.row("size", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                icon_button(m, mut v, p, "less", "minus", "Smaller text  ⌘−", 20.0, .Font(-1))
+                v.row("at", ui.Box { w: fixed(22.0), h: fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Font(0))
+                    v.describe_label("Reset text size")
+                    v.text("t", "${m.code_pt().to_i64()}", ink(mut v, p.muted, 11.5, ui.FACE_REGULAR))
+                }
+                hint(mut v, "Reset text size  ⌘0", 0)
+                icon_button(m, mut v, p, "more", "plus", "Larger text  ⌘+", 20.0, .Font(1))
+            }
+        }
+        if m.tabs[i].unsaved() {
+            v.row("save", ui.Box { w: .Hug, h: fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press), fade_enter: true }) }) { mut v =>
+                v.on_click(.EditKey("save"))
+                v.describe_label("Save")
+                v.text("t", "Save", ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+            }
+            hint(mut v, "Save  ⌘S", 0)
+        }
+        let opened: bool = match m.menu { .Some(x) => !x.file.is_empty(), .None => false }
+        if !far && (over || opened) { icon_button(m, mut v, p, "open", "external-link", "Open in…", 24.0, .OpenMenu) }
+    }
+    v.rect("file-line", ui.Box { w: fixed(wide), h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+}
+
+/// The head of the "Open in…" menu: the file, its folder, and its path to copy.
+priv fn menu_file(m: Model, p: Palette, mut v: ui.View<Msg>, path: str) {
+    let name: str = base_name(path)
+    v.row("file", ui.Box { h: fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        lucide(m, mut v, "i", file_symbol(name, false, false), 15.0, 15.0, "i")
+        v.col("n", ui.Box { w: .Fill }) { mut v =>
+            fill_line(mut v, "a", name, p.text, 13.0, ui.FACE_BOLD)
+            fill_line(mut v, "b", short_path(parent_of(path), m.home), p.muted, 12.0, ui.FACE_REGULAR)
+        }
+        v.row("copy", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(peek_strong(p)), pressed_bg: .Some(p.press) }) }) { mut v =>
+            v.on_click(.CopyIt { text: path.clone(), say: "Path copied" })
+            v.describe_label("Copy path")
+            lucide(m, mut v, "i", "copy", 14.0, 14.0, "i")
+        }
+        hint(mut v, "Copy path", 0)
+    }
+}

@@ -1,0 +1,149 @@
+namespace parcel
+
+test "what is remembered comes back the same" {
+    let o = Own {
+        workspace: "Work", path: "/a b", left_w: 240.0, right_w: 300.0, left_hidden: true, right_hidden: false, page: 2, font: 13.0
+        tabs: [OwnTab { project: "/a", cwd: "/a/b", title: "İş \"x\"", agent: "claude", session: "0827e5d2-aa9e", origin: "", front: true }]
+        orders: [OwnOrder { name: "Work", paths: ["/b", "/a"] }], dropped: ["x"]
+    }
+    let .Some(back) = parse_own(encode_own(o)) else { assert false; return }
+    assert back.path == "/a b" && back.left_w == 240.0 && back.left_hidden && back.page == 2
+    assert back.tabs.len() == 1 && back.tabs[0].title == "İş \"x\"" && back.tabs[0].front
+    assert back.orders[0].paths[0] == "/b" && back.dropped[0] == "x"
+    assert parse_own("{broken") is .None
+}
+
+test "a tab takes a place when it passes a neighbour's middle" {
+    let w: Vec<f32> = [100.0, 60.0, 80.0]
+    assert tab_slot(w, 0, 0.0) == 0
+    assert tab_slot(w, 0, 29.0) == 0
+    assert tab_slot(w, 0, 31.0) == 1
+    assert tab_slot(w, 0, 200.0) == 2
+    assert tab_slot(w, 2, 131.0) == 2
+    assert tab_slot(w, 2, 129.0) == 1
+    assert tab_slot(w, 2, -50.0) == 0
+}
+
+test "an agent goes on in its own conversation, and a copy never writes to the one it came from" {
+    let a: str = "0827e5d2-aa9e-4edb-af00-f42a4642ee7b"
+    let b: str = "1827e5d2-aa9e-4edb-af00-f42a4642ee7b"
+    assert agent_command(.Claude, a, "", false) == "claude --session-id $a"
+    assert agent_command(.Claude, a, "", true) == "claude --resume $a"
+    assert agent_command(.Claude, b, a, false) == "claude --resume $a --fork-session --session-id $b"
+    assert agent_command(.Claude, b, a, true) == "claude --resume $b"
+    assert agent_command(.Codex, "", a, false) == "codex -c check_for_update_on_startup=false fork $a"
+    assert agent_command(.Codex, b, a, false) == "codex -c check_for_update_on_startup=false resume $b"
+    assert agent_command(.Claude, "x; rm -rf ~", "", true) == "claude"
+    assert agent_command(.Shell, a, "", true) == ""
+}
+
+test "a shell's title is its folder" {
+    assert shell_title("me@Mac: ~/DEV/x", "/q/z") == "x"
+    assert shell_title("me@Mac:~", "/q/z") == "~"
+    assert shell_title("me@Mac", "/q/z") == "z"
+    assert shell_title("vim a.txt", "/q/z") == "vim a.txt"
+}
+
+test "files named in a terminal are found, and only web addresses are opened" {
+    assert full_path("src/a.rs", "/p", "/h") == "/p/src/a.rs"
+    assert full_path("./a", "/p", "/h") == "/p/a"
+    assert full_path("~/a", "/p", "/h") == "/h/a"
+    assert full_path("/a", "/p", "/h") == "/a"
+    assert is_web_link("HTTPS://blood.so")
+    assert !is_web_link("file:///etc/passwd") && !is_web_link("javascript:1")
+}
+
+test "a codex file's name gives its conversation" {
+    assert codex_id("rollout-2026-12-28T21-22-27-01a2bde3-b967-7db0-b89c-49bac6087955.jsonl") == "01a2bde3-b967-7db0-b89c-49bac6087955"
+    assert codex_id("notes.jsonl") == ""
+}
+
+test "projects keep the user's order and new ones go last" {
+    let list: Vec<Project> = [Project { name: "a", path: "/a" }, Project { name: "b", path: "/b" }, Project { name: "c", path: "/c" }]
+    let o = in_order(list, ["/c", "/gone", "/a"])
+    assert o.len() == 3 && o[0].path == "/c" && o[1].path == "/a" && o[2].path == "/b"
+}
+
+test "what an agent says becomes its state, and its question is kept" {
+    assert read_news("{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"x\"}").live == WORKING
+    assert read_news("{\"hook_event_name\":\"Stop\"}").live == DONE
+    let p = read_news("{\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}")
+    assert p.live == ASKING && p.ask == "Needs approval: Bash ls"
+    let q = read_news("{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"AskUserQuestion\",\"tool_input\":{\"questions\":[{\"question\":\"Hangi renk?\"}]}}")
+    assert q.live == ASKING && q.ask == "Hangi renk?"
+    // It only reminds that it is idle: nothing new.
+    assert read_news("{\"hook_event_name\":\"Notification\",\"notification_type\":\"idle_prompt\"}").live == 0
+    assert read_news("not json").live == 0
+}
+
+test "Codex's turn is read from its events, not from what was said" {
+    let on: str = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}"
+    let off: str = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}"
+    let said: str = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"task_complete\"}}"
+    assert codex_live("$on\n$said\n") == WORKING
+    assert codex_live("$on\n$off\n") == DONE
+    assert codex_live("$said\n") == 0
+}
+
+test "the settings for Claude are JSON, with a space in the path" {
+    let v = (try std.json.Value.parse(live_settings("/a b/say.sh", true))).ok()
+    assert v is .Some(_)
+}
+
+test "an agent's own word goes before what it draws" {
+    let t = Tab { id: 1, path: "/a", title: "t", agent: .Claude, pane: ui.terminal.PaneState.new(4, 10, .Dark), last_out_ns: 1_000 }
+    assert t.busy(2_000)
+    t.live = DONE
+    assert !t.busy(2_000) && !t.waits()
+    t.live = ASKING
+    assert !t.busy(2_000) && t.waits()
+    t.live = WORKING
+    assert t.busy(2_000) && !t.busy(2_000 + QUIET_NS)
+}
+
+test "a workspace changed here stands in the other Parcel's place, and one made here comes last" {
+    let theirs = parse_workspaces(r#"{"workspaces":[{"id":"1","name":"Work","folders":["/a","/b"]},{"id":"2","name":"Web","folders":["/c"]}]}"#)
+    let ours: Vec<OwnSpace> = []
+    assert with_spaces(theirs, ours).len() == 2
+    let id: str = new_space(mut ours, " Client sites ")
+    let i: u64 = keep_space(mut ours, theirs[0])
+    ours[i].name = "Job"
+    ours[i].folders.push("/z")
+    assert keep_space(mut ours, theirs[0]) == i
+    let both = with_spaces(theirs, ours)
+    assert both.len() == 3
+    assert both[0].name == "Job" && both[0].folders.len() == 3 && both[0].projects[2].path == "/z"
+    assert both[1].name == "Web"
+    assert both[2].name == "Client sites" && both[2].id == id && both[2].folders.is_empty()
+    // Another one never gets the same id.
+    assert new_space(mut ours, "Two") != id
+}
+
+test "a removed workspace stays away, and only one made here is forgotten for good" {
+    let theirs = parse_workspaces(r#"{"workspaces":[{"id":"1","name":"Work","folders":["/a"]}]}"#)
+    let ours: Vec<OwnSpace> = []
+    let _ = new_space(mut ours, "Mine")
+    drop_space(mut ours, with_spaces(theirs, ours)[1])
+    assert ours.is_empty()
+    drop_space(mut ours, theirs[0])
+    assert ours.len() == 1 && ours[0].gone
+    assert with_spaces(theirs, ours).is_empty()
+}
+
+test "a workspace's name is taken once" {
+    let list = parse_workspaces(r#"{"workspaces":[{"id":"1","name":"Work","folders":[]},{"id":"2","name":"Web","folders":[]}]}"#)
+    assert !name_free(list, "", " work ")
+    assert !name_free(list, "2", "Work")
+    assert name_free(list, "1", "Work")
+    assert name_free(list, "1", "Jobs")
+}
+
+test "a file from before workspaces could be changed here still opens" {
+    let .Some(o) = parse_own(r#"{"workspace":"W","path":"/","left_w":1,"right_w":1,"left_hidden":false,"right_hidden":false,"page":0,"font":12,"tabs":[],"orders":[],"dropped":[]}"#) else { assert false; return }
+    assert o.spaces.is_empty()
+}
+
+test "what a shell says failed is read" {
+    let f = parse_ended("7\x1f2\x1f45\x1fnpm run build\x1f1\nbroken\n8\x1f0\x1f3\x1ftsc\x1f\n")
+    assert f.len() == 2 && f[0].0 == 7 && f[0].1 == 2 && f[0].2 == 45 && f[0].3 == "npm run build" && f[0].4 && f[1].1 == 0 && !f[1].4
+}

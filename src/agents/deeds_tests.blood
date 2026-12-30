@@ -1,0 +1,32 @@
+namespace parcel
+
+test "a tool's use reads as a sentence" {
+    let d = deed_of("Bash: cd ~/app && RUST_LOG=1 timeout 60 cargo test --release 2>&1 | tail -5", "")
+    assert d.did == .Test && d.say == "Ran the tests" && d.raw == "cargo test --release"
+    assert deed_of("Bash: ./x.sh", "Check the drops").say == "Check the drops"
+    assert deed_of("Read src/ui/view.rs", "").say == "Read view.rs"
+    assert deed_of("Edit (patch)", "").say == "Edited files" && deed_of("Write a/b.txt", "").say == "Wrote b.txt"
+    assert deed_of("Bash: git status --short", "").say == "Looked at the changes"
+    assert deed_of("Bash: sed -n 1,20p src/a.rs", "").say == "Read a.rs"
+    assert deed_of("Bash: sed -i s/a/b/ x", "").did == .Run
+    assert deed_of("Bash: node make.js", "").say.is_empty() && deed_of("Bash: node make.js", "").raw == "node make.js"
+    assert deed_of("", "").did == .Other
+}
+
+test "several become one sentence" {
+    let all: Vec<Did> = []
+    for l in ["Read a.rs", "Read b.rs", "Edit a.rs", "Bash: cargo test", "Bash: node x.js"] { all.push(deed_of(l, "").did) }
+    assert deeds_line(all) == "Read 2 files, made an edit, ran the tests, ran a command"
+}
+
+test "output is cleaned, whatever is in it" {
+    assert plain_output("\x1b[32mok\x1b[0m\r\n\n\n10%\r50%\r100%\n\x1b]0;title\x07çğü\n\n") == "ok\n\n100%\nçğü"
+    let long: str = ""
+    for i in 0..100u64 { long.push("line $i\n") }
+    let p: str = plain_output(long)
+    assert p.split("\n").len() == SAID_HEAD + SAID_TAIL + 1 && p.contains("⋯ 82 more lines") && p.ends_with("line 99")
+    assert plain_output("").is_empty() && plain_output("\x1b[").is_empty() && plain_output("\x1b").is_empty()
+    let wide: str = ""
+    for _i in 0..20_000u64 { wide.push("ş") }
+    assert plain_output(wide).len() < 460
+}

@@ -1,0 +1,194 @@
+/// Git asked and told in the background, and the Changes tab filled.
+namespace parcel
+
+priv const LOOK_NS: u64 = 3_000_000_000
+
+/// Reads git beside the window: starts a hidden `git`, collects what it prints and takes it in when it ends.
+priv fn look_at_git(mut m: Model, mut side: Side, mut sh: ui.Window, mut rx: std.bytes.Bytes, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs }
+{
+    if side.job.is_empty() {
+        if !side.stale || (side.looked_ns > 0 && now.saturating_sub(side.looked_ns) < LOOK_NS) { return }
+        side.stale = false
+        side.looked_ns = now
+        side.job_path = m.path.clone()
+        side.job_out.clear()
+        let args: Vec<str> = ["-c", GIT_SCRIPT, "sh", m.bases.lookup(m.path) ?? ""]
+        let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(800.0, 600.0)
+        let env: Vec<(str, str)> = []
+        let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
+            ui.terminal.LocalSession.spawn_with_env("/bin/sh", args.view_of(), side.job_path, size, env.view_of(), .None, [])?
+        }
+        match move res {
+            .Ok(local) => {
+                let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() { .Some(fd) => sh.watch_fd(fd, EV_PTY), .None => .None }
+                side.job.push(Session { id: 0, local: move local, wake: move wake })
+            }
+            .Err(e) => m.errors.insert(m.path.clone(), ["Couldn't read git: $e"])
+        }
+        return
+    }
+    if !drain(mut side.job, mut side.job_out, mut rx) { return }
+    end_session(mut side.job, 0, false)
+    let text: str = std.text.from_utf8_lossy(side.job_out.view_of())
+    if parse_git(text) is .Some((git, dark)) {
+        if m.mode != "light" && m.mode != "dark" { side.system_dark = dark; set_dark(mut m, mut sh, dark) }
+        let icons: Vec<str> = []
+        for c in git.changes {
+            let icon: str = if icons.len() < 600 { side.icons.icon_for(base_name(c.path), false) } else { "" }
+            if !icon.starts_with("lu:") { want_in(mut side, icon) }
+            icons.push(icon)
+        }
+        m.change_icons.insert(side.job_path.clone(), move icons)
+        let moved: bool = match m.git.get_view(side.job_path) { .Some(old) => !same_changes(old.changes, git.changes), .None => false }
+        m.git.insert(side.job_path.clone(), move git)
+        if moved { for i in 0..m.tabs.len() { if m.tabs[i].path == side.job_path && (match m.tabs[i].diff { .Some(d) => d.hash.is_empty(), .None => false }) { read_diff(mut m, mut side, i) } } }
+        if side.job_path == m.path { refresh_files(mut m, mut side) }
+        m.dirty = true
+    }
+    // The project changed while this one was read.
+    if side.job_path != m.path { side.stale = true; side.looked_ns = 0 }
+}
+
+/// Starts a git command that changes the project in front.
+priv fn run_op(mut m: Model, mut side: Side, sh: ui.Window, label: str, kind: str, message: str, paths: Vec<str>)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env }
+{
+    if !side.op.is_empty() { return }
+    // Through the login shell, so hooks find the tools the user's own terminal finds.
+    let shell: str = std.sys.Env.var("SHELL") ?? "/bin/zsh"
+    let known: bool = shell.ends_with("/zsh") || shell.ends_with("/bash")
+    let args: Vec<str> = if known { ["-l", "-c", "exec \"$$@\"", "parcel", "/bin/sh", "-c", OP_SCRIPT, "sh", kind.clone(), message.clone()] } else { ["-c", OP_SCRIPT, "sh", kind.clone(), message.clone()] }
+    for p in paths { args.push(p.clone()) }
+    let program: str = if known { shell } else { "/bin/sh" }
+    let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(1600.0, 600.0)
+    let env: Vec<(str, str)> = []
+    let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
+        ui.terminal.LocalSession.spawn_with_env(program, args.view_of(), m.path, size, env.view_of(), .None, [])?
+    }
+    let _ = m.errors.remove(m.path)
+    match move res {
+        .Ok(local) => {
+            let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() { .Some(fd) => sh.watch_fd(fd, EV_PTY), .None => .None }
+            side.op_out.clear()
+            side.op.push(Session { id: 0, local: move local, wake: move wake })
+            m.doing = label.clone()
+            m.doing_path = m.path.clone()
+        }
+        .Err(e) => m.errors.insert(m.path.clone(), ["Couldn't start git: $e"])
+    }
+    m.dirty = true
+}
+
+/// Takes in a finished git command: its error when it failed, and a fresh look at the project either way.
+priv fn finish_op(mut m: Model, mut side: Side, mut rx: std.bytes.Bytes) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if !drain(mut side.op, mut side.op_out, mut rx) { return }
+    end_session(mut side.op, 0, false)
+    let end = parse_outcome(std.text.from_utf8_lossy(side.op_out.view_of()))
+    if end.committed { let _ = m.drafts.remove(m.doing_path) }
+    if m.renaming {
+        m.renaming = false
+        let why: str = ""
+        for l in end.lines { if !l.trim().is_empty() { why = l.trim() } }
+        say(mut m, if end.ok { "Branch renamed" } else { "The branch kept its name: $why" }, !end.ok, m.now_ns)
+        if end.ok { m.queue.push(.Reload) }
+    } else if !m.tree_gone.is_empty() {
+        let name: str = base_name(m.tree_gone)
+        m.tree_gone = ""
+        if end.ok { say(mut m, "Deleted the folder $name. Its branch is still there", false, m.now_ns); m.queue.push(.Reload) }
+        else {
+            let why: str = ""
+            for l in end.lines { why = "$why $l" }
+            say(mut m, if why.contains("modified or untracked") { "$name has work that isn't committed, so it was kept" } else { "$name wasn't deleted:$why" }, true, m.now_ns)
+        }
+    } else if !end.ok {
+        m.errors.insert(m.doing_path.clone(), end.lines.clone())
+        // The Changes page says why; a branch is switched from anywhere.
+        if m.doing_path == m.path { m.page = 1; m.right_hidden = false }
+    }
+    if end.ok && !m.doing_said.is_empty() { let words: str = m.doing_said.clone(); say(mut m, words, false, m.now_ns) }
+    if end.ok && m.doing_tree {
+        // Its folder is gone: its tabs go too, and work goes on in the repository's own folder.
+        for t in m.tabs { if t.path == m.doing_path || t.path == dock_key(m.doing_path) { m.queue.push(.CloseNow(t.id)) } }
+        let home: str = ""
+        for w in m.workspaces { for pr in w.projects { for t in pr.trees { if t.path == m.doing_path { home = pr.path.clone() } } } }
+        if m.path == m.doing_path && !home.is_empty() { m.queue.push(.Go { path: home, tab: 0 }) }
+        m.queue.push(.Reload)
+    }
+    let done_at: str = m.doing_path.clone()
+    hub_due(mut side, done_at)
+    m.doing_said = ""
+    m.doing_tree = false
+    m.doing = ""
+    m.dirty = true
+    side.stale = true
+    side.looked_ns = 0
+}
+
+/// The changes in front, when a tab shows them.
+priv fn front_diff(m: Model) -> Option<u64> {
+    let .Some(i) = m.active() else { return .None }
+    if m.tabs[i].diff is .Some(_) { .Some(i) } else { .None }
+}
+
+priv fn read_diff(mut m: Model, mut side: Side, i: u64) {
+    let job: str = ""
+    let id: u64 = m.tabs[i].id
+    let path: str = m.tabs[i].path.clone()
+    if std.mem.take(mut m.tabs[i].diff) is .Some(d) {
+        job = "$path\x1f${d.scope}\x1f${d.hash}\x1f\x1f$id"
+        d.loading = true
+        m.tabs[i].diff = .Some(move d)
+    }
+    for t in side.tasks { if t.0 == "diff" && t.1 == job { return } }
+    next_task(mut side, "diff", job)
+}
+
+/// A file folded while its header stood at the top: the list goes back to it.
+priv fn settle_at(mut d: Diff, scroll: f32, file: u64, now: u64) {
+    if file >= d.files.len() { return }
+    let at: f32 = (d.header_row(d.files[file].path) ?? 0).to_f32() * DIFF_ROW
+    if at < scroll { d.from = at; d.to = at; d.since_ns = now }
+}
+
+/// Slides the list to the file it was opened for.
+priv fn go_to_file(mut d: Diff, scroll: f32, now: u64) {
+    if d.focus.is_empty() || d.files.is_empty() { return }
+    if d.header_row(d.focus) is .Some(k) { d.from = scroll; d.to = k.to_f32() * DIFF_ROW; d.since_ns = now }
+    d.focus = ""
+}
+
+/// Shows what changed, at `path`: the project's changes (no `hash`) and one commit's each have one tab, used again.
+priv fn open_diff(mut m: Model, mut side: Side, mut next: u64, hash: str, path: str, now: u64) {
+    m.grid = false
+    m.goals = false; m.disk.open = false
+    let split: bool = m.prefs.on("diff_split")
+    let subject: str = match commit_of(m, hash) { .Some(c) => c.subject.clone(), .None => "" }
+    let k: u64 = m.tabs.len()
+    for i in 0..m.tabs.len() {
+        if m.tabs[i].path == m.path && (match m.tabs[i].diff { .Some(d) => d.hash.is_empty() == hash.is_empty(), .None => false }) { k = i; break }
+    }
+    if k == m.tabs.len() {
+        m.tabs.push(Tab { id: next, path: m.path.clone(), title: "", agent: .Viewer, diff: .Some(Diff { hash: hash.clone(), subject }), pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+        next += 1
+    }
+    let shown: bool = m.active() == .Some(k)
+    m.front.insert(m.path.clone(), m.tabs[k].id)
+    if std.mem.take(mut m.tabs[k].diff) is .Some(d) {
+        if d.hash != hash { d = Diff { hash: hash.clone(), subject: match commit_of(m, hash) { .Some(c) => c.subject.clone(), .None => "" } } }
+        d.focus = path.clone()
+        if d.folded.contains(path) { d.folded.retain { p => p != path }; d.lay(split) }
+        go_to_file(mut d, if shown { m.diff_scroll } else { 0.0 }, now)
+        // A file the changes read last time don't have yet comes with the new ones.
+        if !path.is_empty() && d.header_row(path) is .None { d.focus = path.clone() }
+        m.tabs[k].title = d.title()
+        m.tabs[k].diff = .Some(move d)
+    }
+    read_diff(mut m, mut side, k)
+}
+
+priv fn same_changes(a: Vec<Change>, b: Vec<Change>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].path != b[i].path || a[i].status != b[i].status || a[i].staged != b[i].staged || a[i].added != b[i].added || a[i].removed != b[i].removed { return false } }
+    true
+}

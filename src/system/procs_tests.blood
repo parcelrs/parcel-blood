@@ -1,0 +1,133 @@
+namespace parcel
+
+priv fn a_proc(pid: u64, ppid: u64, name: str, args: str) -> str { "$pid $ppid 1024 0.5 01:00 $name|$pid $args" }
+
+/// A table as the script tells it, from "p|a" lines.
+priv fn a_table(ports: str, rows: Vec<str>) -> DevTable {
+    let (p, a): (str, str) = ("", "")
+    for r in rows { let w = r.split("|"); p = "$p  ${w[0]}\r\n"; a = "$a  ${w[1]}\r\n" }
+    parse_devs("\x1dL\r\n$ports\x1dP\r\n$p\x1dA\r\n$a\x1dM\r\n8589934592\r\n8\r\nMach Virtual Memory Statistics: (page size of 16384 bytes)\r\nPages free:      100.\r\nPages active:   7.\r\nPages inactive:  28.\r\n\x1dZ\r\n")
+}
+
+priv fn devs_from(t: DevTable, cwd: str) -> Devs {
+    let (pids, jobs) = dev_wants(t)
+    let cwds: Map<u64, str> = Map.new()
+    for p in pids { cwds.insert(p, cwd.clone()) }
+    let homes: Map<str, (str, str, str)> = Map.new()
+    homes.insert("/w/site", ("/w/site", "Site", "main"))
+    make_devs(t, jobs, cwds, homes)
+}
+
+test "times and numbers as ps and the panel write them" {
+    assert elapsed("00:05") == 5 && elapsed("01:02:03") == 3723 && elapsed("2-00:00:10") == 172810
+    assert mem_text(0) == "0 MB" && mem_text(1000) == "<1 MB" && mem_text(300 * 1048576) == "300 MB" && mem_text(1100 * 1048576) == "1.07 GB"
+    assert cpu_text(0.0) == "0%" && cpu_text(0.05) == "<0.1%" && cpu_text(12.34) == "12.3%"
+    assert up_text(59) == "<1m" && up_text(3700) == "1h 1m" && up_text(90000) == "1d 1h"
+    assert dev_tip((0, 0, 0)).ends_with("Nothing running") && dev_tip((1, 0, 2)).ends_with("1 server, 2 checks running")
+}
+
+test "a table is read" {
+    let t = a_table("p20\r\nn*:3000\r\nn[::1]:3000\r\n", [a_proc(20, 1, "/opt/my tools/node", "node server.js --port 3000")])
+    assert t.whole && t.total == 8589934592 && t.cores == 8 && t.free == 128 * 16384
+    assert t.ports.len() == 1 && t.ports[0].0 == 3000 && t.ports[0].1 == 20
+    assert t.procs[0].name == "/opt/my tools/node" && t.procs[0].args == "node server.js --port 3000" && t.procs[0].up == 60 && t.procs[0].rss == 1048576
+    assert parse_cwds("p20\r\nfcwd\r\nn/w/my site\r\n")[0].1 == "/w/my site"
+}
+
+test "a server is the whole command the shell started, also under an agent" {
+    let t = a_table("p1\r\nn*:5000\r\np12\r\nn127.0.0.1:62000\r\np15\r\nn*:3000\r\np16\r\nn*:9229\r\n", [
+        a_proc(2, 1, "/Applications/Parcel.app/Contents/MacOS/parcel", "parcel"), a_proc(10, 2, "-zsh", "-zsh")
+        a_proc(12, 10, "claude", "claude --resume x"), a_proc(13, 12, "/bin/zsh", "/bin/zsh -c pnpm dev"), a_proc(14, 13, "node", "node /usr/local/bin/pnpm dev")
+        a_proc(141, 14, "sh", "sh -c vite"), a_proc(15, 141, "node", "node /w/site/node_modules/.bin/vite"), a_proc(16, 15, "node", "node worker.js")
+    ])
+    let d = devs_from(t, "/w/site")
+    // The agent's own port and the worker's aren't servers of their own.
+    assert d.servers.len() == 1
+    let s = d.servers[0]
+    assert s.port == 3000 && s.pid == 15 && s.top == 14 && s.project == "Site" && s.branch == "main" && s.procs.len() == 4 && s.procs[3].deep == 3
+    assert s.above.contains(10) && !s.above.contains(14) && s.rss == 4 * 1048576
+    // "pnpm dev" is the server already, not a watcher beside it.
+    assert d.jobs.is_empty() && d.weight().0 == 4 * 1048576
+}
+
+test "codex starts a server without a shell" {
+    let t = a_table("p30\r\nn*:8080\r\n", [a_proc(10, 2, "-zsh", "-zsh"), a_proc(20, 10, "node", "node /usr/local/bin/codex"), a_proc(30, 20, "/w/site/target/debug/api", "/w/site/target/debug/api")])
+    let d = devs_from(t, "/w/site")
+    assert d.servers.len() == 1 && d.servers[0].top == 30
+}
+
+test "apps, daemons and things outside a terminal don't count" {
+    let t = a_table("p40\r\nn*:7000\r\np41\r\nn*:7001\r\np42\r\nn*:7002\r\n", [
+        a_proc(40, 1, "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter", "x"), a_proc(41, 1, "/opt/thing/daemon", "daemon"), a_proc(42, 1, "/usr/local/bin/node", "node /w/site/server.js")
+    ])
+    let d = devs_from(t, "/w/site")
+    assert d.servers.len() == 1 && d.servers[0].port == 7002
+}
+
+test "a server run by the Python that sits in an app of its own counts" {
+    let py: str = "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python"
+    let t = a_table("p20\r\nn*:8123\r\n", [a_proc(10, 2, "-zsh", "-zsh"), a_proc(20, 10, py, "$py -m http.server 8123")])
+    let d = devs_from(t, "/w/site")
+    assert d.servers.len() == 1 && d.servers[0].name == "python3" && d.servers[0].command == "python3 -m http.server 8123" && d.servers[0].run.starts_with("/App") && dev_label(d.servers[0].procs[0]) == "http.server"
+}
+
+test "watchers and checks are told by their command line" {
+    let lines: Vec<(str, i64)> = [("node /w/node_modules/.bin/tsc --watch", 1), ("tsc -w", 1), ("cargo watch -x test", 1), ("pnpm run dev", 1), ("npm run watch:css", 1), ("node --inspect vitest --watch=false", 2), ("pnpm --filter web test", 2)
+        ("npx eslint .", 2), ("cargo test --release", 2), ("cargo run", 0), ("python3 -m pytest", 2), ("node esbuild --service=0.2 --ping", 0), ("vite", 0), ("vite build", 2), ("webpack serve", 0), ("webpack", 2)
+        ("zsh", 0), ("npm install", 0), ("pnpm exec tsc", 2), ("go test ./...", 2), ("bun run build", 2)]
+    for x in lines {
+        let k: i64 = match dev_kind(x.0, "") { .Some(k) => if k == .Watcher { 1 } else { 2 }, .None => 0 }
+        assert k == x.1
+    }
+    assert is_check("cd web && CI=1 pnpm test") && is_check("time cargo build | tee log") && !is_check("pnpm dev") && !is_check("ls; git status") && !is_check("")
+}
+
+test "a check is one row with what it started, and only in a project" {
+    let rows: Vec<str> = [a_proc(10, 2, "-zsh", "-zsh"), a_proc(20, 10, "node", "node /usr/bin/pnpm verify"), a_proc(21, 20, "sh", "sh -c tsc"), a_proc(22, 21, "node", "node /w/site/node_modules/.bin/tsc"), a_proc(23, 21, "node", "node /w/site/node_modules/.bin/eslint .")]
+    let t = a_table("", rows)
+    let d = devs_from(t, "/w/site")
+    assert d.jobs.len() == 1 && d.jobs[0].pid == 20 && d.jobs[0].kind == .Check && d.jobs[0].procs.len() == 4 && d.jobs[0].command == "node /usr/bin/pnpm verify"
+    assert devs_from(t, "/elsewhere").jobs.is_empty()
+}
+
+test "who uses the memory" {
+    assert dev_label(Proc { pid: 1, name: "/Applications/Google Chrome.app/Contents/Frameworks/x", args: "" }) == "Google Chrome"
+    assert dev_label(Proc { pid: 1, name: "node", args: "node /a/node_modules/@me/mcp/bin/x.js" }) == "@me/mcp"
+    assert dev_label(Proc { pid: 1, name: "/usr/bin/node", args: "node --inspect /a/server.js" }) == "server"
+    assert dev_label(Proc { pid: 1, name: "/usr/bin/vim", args: "vim node_modules/x" }) == "vim"
+    let procs: Vec<Proc> = []
+    for i in 0..9u64 { procs.push(Proc { pid: i, name: "p$i", rss: (20 - i) * 100, cpu: if i == 8 { 50.0 } else { 0.0 } }) }
+    procs.push(Proc { pid: 20, name: "p5", rss: 5000 })
+    let h = heaviest(procs)
+    assert h.len() == 7 && h[0].name == "p5" && h[0].count == 2 && h[6].name == "p8"
+}
+
+test "folding a process keeps its siblings" {
+    let procs: Vec<Proc> = []
+    for x in [(1u64, 0u64), (2, 1), (3, 2), (4, 1), (5, 2)] { procs.push(Proc { pid: x.0, deep: x.1 }) }
+    let s = shown_procs(procs, [2])
+    assert s.len() == 4 && s[2].0 == 3 && s[1].1 && !s[3].1
+    assert shown_procs(procs, []).len() == 5 && shown_procs(procs, [1]).len() == 1
+}
+
+test "a check that ended is listed once" {
+    let s: u64 = 1_000_000_000
+    let all: Vec<DevEnd> = [DevEnd { command: "node /bin/pnpm test", project: "a", secs: 5, at_ns: 100 * s }, DevEnd { command: "pnpm test", project: "a", secs: 5, code: 1, at_ns: 101 * s }, DevEnd { command: "tsc", project: "b", secs: 2, at_ns: 90 * s }]
+    let e = dev_ends(all, 120 * s)
+    assert e.len() == 2 && e[0].code == 1 && e[1].command == "tsc"
+    assert dev_ends(all, 800 * s).is_empty()
+}
+
+test "a folder's project is the nearest one, never home" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("/h/me/site/web/src")?
+        std.sys.Fs.make_dir_all("/h/me/site/.git")?
+        std.sys.Fs.write("/h/me/site/.git/HEAD", std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write("/h/me/site/web/package.json", std.bytes.of_str("{\"name\":\"shop\"}"))?
+        std.sys.Fs.write("/h/me/package.json", std.bytes.of_str("{}"))?
+        let a = dev_home("/h/me/site/web/src", "/h/me")
+        assert a.0 == "/h/me/site/web" && a.1 == "shop" && a.2 == "main"
+        assert dev_home("/h/me/site", "/h/me").1 == "site"
+        assert dev_home("/h/me/other", "/h/me").0.is_empty()
+    }
+}

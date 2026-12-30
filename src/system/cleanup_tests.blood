@@ -1,0 +1,32 @@
+namespace parcel
+
+test "only what is strictly inside home or a project may go" {
+    let roots: Vec<str> = ["/Volumes/w/site", "/tmp"]
+    let h: str = "/Users/me"
+    assert path_trouble("/Users/me/Library/Caches/pip", h, roots).is_empty()
+    assert path_trouble("/Volumes/w/site/node_modules", h, roots).is_empty()
+    assert path_trouble("/tmp/metro-cache", h, roots).is_empty()
+    for bad in ["/Users/me", "/Users", "/", "relative/x", "/Users/me/../you/x", "/Users/me//x", "/Volumes/w/site", "/Volumes/w", "/Volumes/w/other/node_modules", "/Users/meow/a/b", "/tmp", "/usr", "/Users/me/x/"] { assert !path_trouble(bad, h, roots).is_empty() }
+}
+
+test "build output is told by its name and what is beside it" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        for d in ["/p/node_modules/x/node_modules", "/p/target", "/p/sub/target", "/p/sub/vendor", "/p/app/ios/build", "/p/docs/build", "/p/.git/node_modules"] { std.sys.Fs.make_dir_all(d)? }
+        for f in ["/p/package.json", "/p/sub/Cargo.toml", "/p/sub/composer.json"] { std.sys.Fs.write(f, [120u8])? }
+        let found: Vec<Junk> = []
+        let todo: Vec<(str, u64)> = [("/p", 1)]
+        while todo.try_remove(0) is .Some(t) { for n in look_in("/p", "Site", t.0, t.1, mut found) { todo.push((n.clone(), t.1 + 1)) } }
+        let names: Vec<str> = []
+        for j in found { names.push(j.detail.clone()) }
+        assert names.contains("Site · node_modules") && names.contains("Site · sub/target") && names.contains("Site · sub/vendor") && names.contains("Site · app/ios/build")
+        // No Cargo.toml beside this target, no manifest beside docs/build, nothing inside a match or a hidden folder.
+        assert found.len() == 4
+        for j in found { assert j.needed == (j.label == "vendor") }
+    }
+}
+
+test "what the script says is read" {
+    let l = parse_disk("noise\x1dS120\x1f1700000000\x1f\x1dD1000\x1f400")
+    assert l.len() == 2 && l[0].1 == 120 && l[0].2 == 1700000000 && l[0].3.is_empty() && l[1].0 == "D" && l[1].2 == 400
+    assert parse_disk("\x1dS0\x1f0\x1fDocker isn't running")[0].3 == "Docker isn't running"
+}

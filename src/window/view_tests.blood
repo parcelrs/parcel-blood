@@ -1,0 +1,214 @@
+namespace parcel
+
+test "an agent is busy only just after it drew" {
+    assert is_busy(.Claude, false, 1_000, 2_000)
+    assert !is_busy(.Claude, false, 1_000, 1_000 + BUSY_NS)
+    assert !is_busy(.Claude, true, 1_000, 2_000)
+    assert !is_busy(.Claude, false, 0, 2_000)
+    assert !is_busy(.Shell, false, 1_000, 2_000)
+}
+
+test "each project keeps its own tab in front" {
+    let m = Model { workspaces: [], path: "/a", tabs: [], front: Map.new(), queue: [], git: Map.new(), change_icons: Map.new(), files: [], images: Map.new(), drafts: Map.new(), errors: Map.new(), win_w: 900.0, win_h: 600.0 }
+    assert m.active() is .None
+    for id in 1..=3u64 {
+        let path: str = if id == 3 { "/b" } else { "/a" }
+        m.tabs.push(Tab { id, path, title: "t", agent: .Shell, pane: ui.terminal.PaneState.new(4, 10, .Dark) })
+    }
+    m.front.insert("/a", 2)
+    m.front.insert("/b", 3)
+    assert m.active() == .Some(1)
+    m.path = "/b"
+    assert m.active() == .Some(2)
+    m.path = "/a"
+    assert m.active() == .Some(1)
+}
+
+test "titles lose the marks programs put before them" {
+    assert clean_title("✳ Fix tabs") == "Fix tabs"
+    assert clean_title("⠂ İş listesi") == "İş listesi"
+    assert clean_title("~/DEV") == "~/DEV"
+    assert clean_title("✳") == "✳"
+}
+
+test "short_path only shortens what is under home" {
+    assert short_path("/Users/a/DEV/x", "/Users/a") == "~/DEV/x"
+    assert short_path("/Users/ab/x", "/Users/a") == "/Users/ab/x"
+}
+
+test "the badge's first letter is a whole letter" {
+    assert first_letter("parcel") == "P"
+    assert first_letter("çelik") == "Ç"
+    assert first_letter("") == ""
+}
+
+test "the terminal stays inside the card, with either panel hidden" {
+    let m = Model { workspaces: [], path: "/a", tabs: [], front: Map.new(), queue: [], git: Map.new(), change_icons: Map.new(), files: [], images: Map.new(), drafts: Map.new(), errors: Map.new(), win_w: 1320.0, win_h: 820.0 }
+    for left in [true, false] { for right in [true, false] {
+        m.left_hidden = left
+        m.right_hidden = right
+        let (cx, cy, cw, ch) = m.card()
+        let (x, y, w, h) = m.pane()
+        assert x > cx && y > cy
+        assert x + w < cx + cw + 0.01
+        assert y + h < cy + ch
+        assert cx + cw <= m.win_w
+    } }
+}
+
+priv fn small_window() -> Model {
+    Model { workspaces: [Workspace { name: "All", projects: [Project { name: "a", path: "/a" }, Project { name: "b", path: "/b" }] }], path: "/a", tabs: [], front: Map.new(), queue: [], git: Map.new(), change_icons: Map.new(), files: [], images: Map.new(), drafts: Map.new(), errors: Map.new(), win_w: 1320.0, win_h: 820.0 }
+}
+
+test "a control says what it does when the pointer rests on it, and stops when it leaves" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let m = small_window()
+    let w = ui.Scene.open<Msg>(1024, m.win_w, m.win_h)
+    let _ = w.step_with(m, mut sh, text, draw)
+    w.input_with(mut m, .Move { x: 124.0, y: 22.0 }, draw, on)
+    let label: str = match m.tip { .Some(t) => t.label.clone(), .None => "" }
+    assert label.starts_with("Search")
+    w.input_with(mut m, .Move { x: 600.0, y: 400.0 }, draw, on)
+    assert m.tip is .None
+    w.close()
+}
+
+test "the bottom terminal takes its room from the one above, and both stay inside the card" {
+    let m = small_window()
+    let full: f32 = m.pane().3
+    m.docks.push("/a")
+    m.front.insert(dock_key("/a"), 7)
+    m.tabs.push(Tab { id: 7, path: dock_key("/a"), title: "t", agent: .Shell, pane: ui.terminal.PaneState.new(4, 10, .Dark) })
+    m.dock.open = 1.0
+    let (_, y, _, h) = m.pane()
+    let (_, dy, _, dh) = m.dock_pane()
+    let (_, cy, _, ch) = m.card()
+    assert h < full && y + h <= dy - DOCK_HEAD + 0.01
+    // Under the card, on the window's own ground, and clear of the bar below.
+    assert dy - DOCK_HEAD > cy + ch && dy + dh <= m.win_h - BOTTOM_H + 0.01
+    assert m.active() is .None && m.dock_tab() == .Some(0)
+    // It isn't one of the project's tabs, and another project doesn't show it.
+    m.path = "/b"
+    assert !m.docked()
+    m.path = "/a"
+    m.win_h = 480.0
+    assert m.pane().3 >= 100.0
+}
+
+test "what was remembered before the bottom terminal existed still loads" {
+    let old: str = "{\"workspace\":\"w\",\"path\":\"/a\",\"left_w\":224.0,\"right_w\":279.0,\"left_hidden\":false,\"right_hidden\":false,\"page\":1,\"font\":12.0,\"tabs\":[],\"orders\":[],\"dropped\":[]}"
+    let .Some(o) = parse_own(old) else { assert false; return }
+    assert o.docks.is_empty() && o.dock_h == 230.0
+}
+
+test "the strips behind the card take room from it, and the terminal stays inside" {
+    let m = small_window()
+    let (_, y, _, h) = m.card()
+    m.deck = [Card { path: "/b", name: "b", rank: 2, count: 1, tab: 1, title: "" }]
+    assert m.strips() == 1 && m.card().1 == y + DECK_EDGE && m.card().3 == h - DECK_EDGE
+    m.deck.push(Card { path: "/c", name: "c", rank: 2, count: 1, tab: 2, title: "" })
+    m.deck.push(Card { path: "/d", name: "d", rank: 2, count: 1, tab: 3, title: "" })
+    assert m.strips() == 2 && m.card().1 == y + DECK_EDGE + DECK_STEP
+    m.grid = true
+    assert m.strips() == 0
+}
+
+test "the deck puts what waits for you first, then the project used last" {
+    let m = small_window()
+    for t in [("/b", 5u64, false), ("/c", 9u64, false), ("/d", 1u64, true), ("/a", 99u64, true)] {
+        m.tabs.push(Tab { id: t.1, path: t.0.clone(), title: "t", agent: .Claude, pane: ui.terminal.PaneState.new(4, 10, .Dark), used: t.1, unseen: t.2 })
+    }
+    let deck = deck_of(m)
+    assert deck.len() == 3
+    assert deck[0].path == "/d" && deck[1].path == "/c" && deck[2].path == "/b"
+}
+
+test "the title says what the agents are doing" {
+    assert agents_line(2, 1, 9) == "2 running · 1 waiting"
+    assert agents_line(1, 0, 9) == "1 agent running"
+    assert agents_line(0, 3, 9) == "3 waiting for you"
+    assert agents_line(0, 0, 9) == "9 agents"
+    assert agents_line(0, 0, 0) == ""
+}
+
+test "a file's folder is told from the project's root" {
+    assert folder_in("/a/src/ui/x.rs", "/a") == "src/ui"
+    assert folder_in("/a/x.rs", "/a") == ""
+}
+
+test "a press on a project or a tab is a click, and only a move drags it" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let m = small_window()
+    m.tabs.push(Tab { id: 7, path: "/a", title: "t", agent: .Shell, pane: ui.terminal.PaneState.new(4, 10, .Dark) })
+    let w = ui.Scene.open<Msg>(1024, m.win_w, m.win_h)
+    let _ = w.step_with(m, mut sh, text, draw)
+    // The second project's row.
+    let y: f32 = LIST_TOP + 31.0 + 15.0
+    w.input_with(mut m, .Down { x: 60.0, y }, draw, on)
+    w.input_with(mut m, .Up { x: 61.0, y }, draw, on)
+    let picked: u64 = 0
+    for q in m.queue { if q is .Project(1) { picked += 1 } }
+    assert picked == 1
+    m.queue = []
+    w.input_with(mut m, .Down { x: 60.0, y }, draw, on)
+    w.input_with(mut m, .Move { x: 60.0, y: y - 30.0 }, draw, on)
+    w.input_with(mut m, .Up { x: 60.0, y: y - 30.0 }, draw, on)
+    let dropped: u64 = 0
+    for q in m.queue { if q is .Project(_) { picked += 1 }; if q is .ProjectDrop { dropped += 1 } }
+    assert picked == 1 && dropped == 1
+    m.queue = []
+    let (cx, cy, _, _) = m.card()
+    w.input_with(mut m, .Down { x: cx + 40.0, y: cy + 16.0 }, draw, on)
+    w.input_with(mut m, .Up { x: cx + 40.0, y: cy + 16.0 }, draw, on)
+    let chosen: u64 = 0
+    for q in m.queue { if q is .Select(7) { chosen += 1 } }
+    assert chosen == 1
+    w.close()
+}
+
+test "the panel beside a project lists what was typed" {
+    let m = Model { workspaces: [Workspace { name: "w", projects: [] }], path: "/a", tabs: [], front: Map.new(), queue: [], git: Map.new(), change_icons: Map.new(), files: [], images: Map.new(), drafts: Map.new(), errors: Map.new(), win_w: 900.0, win_h: 600.0 }
+    m.apps.insert("/a", [App { path: "/a/web", name: "web", kind: "Vite", icon: "" }, App { path: "/a/api", name: "api", kind: "Go", icon: "" }])
+    m.pick.key = "/a"
+    assert m.pick_rows().len() == 2 && m.pick_msgs(2).len() == 1 && m.pick_msgs(0).len() == 1
+    m.pick.words.set("go ap")
+    assert m.pick_rows().len() == 1
+    m.pick.words.set("nothing")
+    assert m.pick_rows().is_empty()
+}
+
+test "every icon has a place of its own" {
+    let tones = icon_tones(true)
+    assert tones.len() == 18
+    let taken: Map<u64, bool> = Map.new()
+    for t in tones { let .Some(at) = icon_place("server", t.0) else { assert false; return }; assert !taken.contains(at); taken.insert(at, true); assert tones[at % 18].0 == t.0; assert LUCIDE[at / 18].0 == "server" }
+    assert icon_place("no-such-icon", "i") is .None
+}
+
+test "the search lists projects first, and files only once something is typed" {
+    let m = small_window()
+    m.finds = [FileRow { name: "main.rs", path: "/a/src/main.rs", dir: false, open: false, depth: 0, icon: "" }]
+    let all = hits(m)
+    assert !all.is_empty() && all.any({ h => h.part == "Projects" }) && !all.any({ h => h.part == "Files" || h.part == "Actions" })
+    m.query.set("main")
+    let some = hits(m)
+    assert some.len() == 1 && some[0].part == "Files" && some[0].detail == "src/main.rs"
+    let (at, high) = m.find_row(some, 0)
+    assert at == 6.0 && high == 62.0
+}
+
+test "the agents' list falls back to the recent ones when nothing waits" {
+    let m = small_window()
+    for k in [1u64, 2u64, 3u64] { m.tabs.push(Tab { id: k, path: "/a", title: "t$k", agent: .Claude, pane: ui.terminal.PaneState.new(4, 10, .Dark), used: k }) }
+    m.acts.tab = 1
+    assert m.act_list() == 3 && m.act_rows().len() == 3 && m.tabs[m.act_rows()[0].1].id == 3
+    m.tabs[0].unseen = true
+    assert m.act_list() == 1 && m.act_rows().len() == 1 && m.act_counts().1 == 1
+}
+
+test "a long answer is cut where a word ends" {
+    assert cut_words("one two three", 8) == "one two…"
+    assert cut_words("  short ", 20) == "short"
+}

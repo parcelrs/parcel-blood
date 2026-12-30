@@ -1,0 +1,124 @@
+namespace parcel
+
+priv fn typed(mut e: Editor, s: str) { let _ = e.input(std.bytes.of_str(s).view_of()) }
+
+test "typing, Turkish letters, undo by word and redo" {
+    let e = Editor.open("/a.txt", "one\ntwo\n", 0)
+    e.go("end", false)
+    typed(mut e, " şu çok")
+    assert e.text() == "one şu çok\ntwo\n" && e.changed()
+    e.undo()
+    assert e.text() == "one şu \ntwo\n"
+    e.redo()
+    assert e.text() == "one şu çok\ntwo\n"
+    typed(mut e, "\x7f\x7f")
+    assert e.lines[0] == "one şu ç"
+    while e.past.len() > 0 { e.undo() }
+    assert e.text() == "one\ntwo\n" && !e.changed()
+}
+
+test "a letter whose bytes come apart is one letter" {
+    let e = Editor.open("/a", "", 0)
+    let b = std.bytes.of_str("ğ")
+    let first: Vec<u8> = [b[0]]
+    let second: Vec<u8> = [b[1]]
+    assert !e.input(first.view_of())
+    assert e.input(second.view_of()) && e.text() == "ğ"
+}
+
+test "saving is remembered through undo, and lost when another way is taken" {
+    let e = Editor.open("/a", "x", 0)
+    e.go("end", false)
+    typed(mut e, "1")
+    e.was_saved(5)
+    assert !e.changed()
+    typed(mut e, "2")
+    assert e.changed()
+    e.undo()
+    assert e.text() == "x1" && !e.changed()
+    e.undo()
+    assert e.changed()
+    typed(mut e, "3")
+    assert e.text() == "x3" && e.changed()
+}
+
+test "pasting many lines over a selection, and line ends stay the file's" {
+    let e = Editor.open("/a", "aa\r\nbb\r\ncc", 0)
+    assert e.lines.len() == 3
+    typed(mut e, "\x1b[1;2B")
+    assert e.selected() == "aa\n"
+    typed(mut e, "\x1b[200~1\r2\n3\x1b[201~")
+    assert e.text() == "1\r\n2\r\n3bb\r\ncc"
+    e.undo()
+    assert e.text() == "aa\r\nbb\r\ncc"
+    e.select_all()
+    typed(mut e, "z")
+    assert e.text() == "z"
+}
+
+test "a new line keeps the indent, Tab moves the lines taken and ⇧Tab brings them back" {
+    let e = Editor.open("/a.rs", "    a", 0)
+    e.go("end", false)
+    typed(mut e, "\rb")
+    assert e.text() == "    a\n    b"
+    e.select_all()
+    typed(mut e, "\t")
+    assert e.text() == "        a\n        b"
+    typed(mut e, "\x1b[Z")
+    assert e.text() == "    a\n    b"
+}
+
+test "the mouse puts the caret, drags a selection and scrolls" {
+    let e = Editor.open("/a", "abcdef\n\tx\nlast", 0)
+    e.rows = 3
+    e.cols = 40
+    // The gutter is three wide here.
+    typed(mut e, "\x1b[<0;6;1M")
+    assert e.row == 0 && e.col == 2
+    typed(mut e, "\x1b[<32;8;1M")
+    assert e.selected() == "cd"
+    typed(mut e, "\x1b[<0;8;2M")
+    assert e.row == 1 && e.col == 1
+    typed(mut e, "\x1b[<65;8;2M")
+    assert e.top == 1 && e.row == 1
+    e.widen(true)
+    assert e.selected() == "\tx"
+}
+
+test "find goes round, both ways, and Esc closes it" {
+    let e = Editor.open("/a", "Foo bar\nfoo\nx", 0)
+    e.finding = true
+    typed(mut e, "foo")
+    assert e.row == 0 && e.selected() == "Foo"
+    typed(mut e, "\r")
+    assert e.row == 1
+    typed(mut e, "\r")
+    assert e.row == 0
+    typed(mut e, "\x1b[A")
+    assert e.row == 1
+    typed(mut e, "q")
+    assert e.note == "Not found"
+    typed(mut e, "\x1b")
+    assert !e.finding
+}
+
+test "colours, and a file can't steer the terminal" {
+    let k = paint_line("let x = \"a // b\" // c", "/a.rs")
+    assert k[0] == 4u8 && k[8] == 2u8 && k[12] == 2u8 && k[17] == 1u8
+    assert paint_line("it's # not", "/a.rs")[5] == 0u8 && paint_line("a # b", "/a.py")[2] == 1u8
+    assert paint_line("http://x", "/a.js")[6] == 0u8
+    let e = Editor.open("/a", "a\x1b]0;evil\x07b", 0)
+    assert !e.draw(true).contains("\x1b]0")
+}
+
+test "a long line scrolls sideways with the caret" {
+    let e = Editor.open("/a", std.text.repeat("x", 300), 0)
+    e.cols = 40
+    e.rows = 5
+    e.go("end", false)
+    let _ = e.draw(true)
+    assert 300 >= e.left && 300 <= e.left + 37
+    e.go("home", false)
+    let _ = e.draw(true)
+    assert e.left == 0
+}

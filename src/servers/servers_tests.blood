@@ -1,0 +1,107 @@
+namespace parcel
+
+test "comments and trailing commas go, what is quoted stays" {
+    assert plain_json("{ // x\n \"a\": \"//no /* */ ,}\", /* c */ \"b\": [1, 2, ], }") == "{ \n \"a\": \"//no /* */ ,}\",  \"b\": [1, 2 ] }" || (try std.json.Value.parse(plain_json("{ // x\n \"a\": \"//no /* */ ,}\", /* c */ \"b\": [1, 2, ], }"))).ok() is .Some(_)
+}
+
+test "sftp.json with a profile gives two servers" {
+    let s = parse_servers("{\"name\": \"Site\", \"host\": \"h\", \"username\": \"u\", \"remotePath\": \"/www\", \"ignore\": [\"*.log\"], \"profiles\": {\"prod\": {\"host\": \"p\", \"port\": 2222}},}", "/p/.vscode/sftp.json", "/p")
+    assert s.len() == 2 && s[0].kind == "sftp" && s[0].port == 22 && s[0].root == "/p"
+    assert s[1].name == "Site · prod" && s[1].host == "p" && s[1].port == 2222 && s[1].path == "/www" && s[1].user == "u"
+    let f = parse_servers("[{\"protocol\":\"ftp\",\"secure\":true,\"host\":\"a\"},{\"protocol\":\"ftp\",\"host\":\"b\",\"port\":\"2121\"},{\"host\":\"\"}]", "f", "")
+    assert f.len() == 2 && f[0].kind == "ftps" && f[0].port == 21 && f[1].port == 2121 && f[1].name == "Connection"
+}
+
+test "listings of sftp, ftp and mlsd" {
+    let now: i64 = 1_798_600_000
+    let (dir, l) = parse_listing("-rw-r--r--    ? me wheel           3 Dec 30 05:53 a  b.txt\ndrwxr-xr-x    ? me wheel          96 Mar  1  2025 dir\ndrwxr-xr-x    ? me wheel          96 Dec 30 05:53 ..\nlrwxr-xr-x ? me wheel 4 Dec 30 05:53 link\nRemote working directory: /srv/www", "", now)
+    assert dir == "/srv/www" && l.len() == 3
+    assert l[0].name == "a  b.txt" && l[0].path == "/srv/www/a  b.txt" && l[0].size == 3 && l[0].at == 20817 * 86_400 + 21_180
+    assert l[1].dir && l[1].at == (day_number("2025-03-01") ?? 0) * 86_400 && l[2].link
+    let (_, k) = parse_listing("type=cdir;modify=20261230055300; /x\nType=file;Size=12;Modify=20261230055300; ş; =x.txt\ntype=dir;modify=20261230055300; sub\n", "/x", now)
+    assert k.len() == 2 && k[0].name == "ş; =x.txt" && k[0].size == 12 && k[1].dir && k[1].path == "/x/sub"
+}
+
+test "what an ignore list leaves out" {
+    let s = Server { id: "", name: "", host: "", ignore: ["*.log", "/cache/", "docs/**/x.txt"] }
+    assert s.ignores("a.log") && s.ignores("deep/a.log") && s.ignores("cache/a") && s.ignores("docs/x.txt") && s.ignores("docs/a/b/x.txt") && s.ignores(".git/HEAD") && s.ignores("sub/.git/x")
+    assert !s.ignores("a.logs") && !s.ignores("mycache/a") && !s.ignores("node_modules/a")
+    assert Server { id: "", name: "", host: "" }.ignores("a/node_modules/b.js")
+}
+
+test "a server's folder never leaves the project" {
+    assert Server { id: "", name: "", host: "", root: "/p/web", context: "dist" }.local("/p") == "/p/web/dist"
+    assert Server { id: "", name: "", host: "", context: "../../etc" }.local("/p").is_empty()
+    assert Server { id: "", name: "", host: "" }.local("/p") == "/p"
+}
+
+test "words for sftp and curl" {
+    assert sftp_word("/a \"b\"\\c") == "\"/a \\\"b\\\"\\\\c\""
+    assert url_path("/a b/ş#.txt") == "%2Fa%20b/%C5%9F%23.txt"
+    let l = put_lines(Server { id: "", name: "", host: "", path: "/www" }, [Send { local: "/p/a/b/c", remote: "/www/a/b/c", rel: "a/b/c" }], "x")
+    assert l.starts_with("-mkdir \"/www/a\"\n-mkdir \"/www/a/b\"\nput \"/p/a/b/c\" \"/www/a/b/c.parcel-x\"\nrename ")
+}
+
+test "what a run said" {
+    assert parse_remote("hello\n\x02auth\x1fh asks for a password\x1e") == ("auth", "h asks for a password")
+    assert parse_remote("\x02\x061\x06\x062\x06ok\x1ebody\x1e") == ("ok", "body")
+    assert parse_remote("\x02").0 == "failed"
+    assert remote_count("\x02\x061\x06\x0612\x06") == 12 && remote_count("\x02\x061\x06\x0612") == 1 && remote_count("") == 0
+}
+
+test "sizes and ages read like the other Parcel's" {
+    assert size_text(12) == "12 B" && size_text(1536) == "1.5 KB" && size_text(5_242_880) == "5.0 MB"
+    assert age_text(100, 130) == "just now" && age_text(0, 9) == "" && age_text(1, 7300) == "2h ago"
+}
+
+test "a WebDAV folder, whatever its server calls the namespace" {
+    let xml: str = "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/a%20b/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response><d:response><d:href>/dav/a%20b/%C5%9F%20&amp;%20x.txt</d:href><d:prop><d:resourcetype/><d:getcontentlength>42</d:getcontentlength><d:getlastmodified>Tue, 03 Nov 2026 10:15:00 GMT</d:getlastmodified></d:prop></d:response><D:response xmlns:D=\"DAV:\"><D:href>https://h.example/dav/a%20b/img/</D:href><D:prop><D:resourcetype><D:collection xmlns:D=\"DAV:\"/></D:resourcetype></D:prop></D:response></d:multistatus>"
+    let (dir, l) = parse_listing(xml, "/dav/a b", 0)
+    assert dir == "/dav/a b" && l.len() == 2
+    assert l[0].name == "ş & x.txt" && l[0].path == "/dav/a b/ş & x.txt" && l[0].size == 42 && !l[0].dir
+    assert l[0].at == (day_number("2026-11-03") ?? 0) * 86_400 + 36_900
+    assert l[1].name == "img" && l[1].dir
+    assert http_time("Thu, 01 Jan 1970 00:01:00 GMT") == 60 && url_plain("/a%2") == "/a%2"
+}
+
+test "the two kinds of WebDAV" {
+    let f = parse_servers("[{\"protocol\":\"webdav\",\"host\":\"a\"},{\"protocol\":\"webdavs\",\"host\":\"b\"}]", "f", "")
+    assert f[0].kind == "webdav" && f[0].port == 80 && f[1].kind == "webdavs" && f[1].port == 443 && f[1].dav()
+}
+
+test "a transfer counts, goes past a file that fails and keeps what is left" {
+    let s = Server { id: "s", name: "S", host: "h" }
+    let l: Vec<Send> = []
+    for n in ["a", "b", "c", "d"] { l.push(Send { local: "/p/$n", remote: "/w/$n", rel: n.clone(), size: 100 }) }
+    let h = Haul { id: 1, up: true, name: "S", total: 4, size: 400, job: Job { what: "put", server: s.clone(), sends: l.clone() } }
+    h.went(1, 50, 1_000_000_000)
+    assert h.done == 1 && h.sent == 150 && h.file == "b" && h.says() == "38%"
+    h.went(2, 50, 2_000_000_000)
+    assert h.sent == 250 && h.speed == 100.0
+    // The second one failed: the last two are tried.
+    let rest = h.ended(1, "no room")
+    assert rest.len() == 2 && rest[0].rel == "c" && h.running && h.lost.len() == 1 && h.failed[0].0 == "b"
+    h.job = Job { what: "put", server: s.clone(), sends: rest.clone() }
+    assert h.ended(2, "").is_empty() && !h.running && h.done == 3 && h.sent == 300 && h.says() == "1 failed"
+    assert hauls_head([h.clone()]).0 == "1 failed"
+}
+
+test "a server that takes nothing isn't asked for every file" {
+    let l: Vec<Send> = []
+    for n in 0..9u64 { l.push(Send { local: "/p/$n", remote: "/w/$n", rel: "$n" }) }
+    let h = Haul { id: 1, up: true, name: "S", total: 9, job: Job { what: "put", server: Server { id: "s", name: "S", host: "h" }, sends: l } }
+    let k: u64 = 0
+    while h.running && k < 20 { k += 1; let rest = h.ended(0, "refused"); h.job = Job { what: "put", server: h.job.server.clone(), sends: move rest } }
+    assert k == 3 && h.failed.len() == 3 && h.lost.len() == 9
+}
+
+test "signs of a run stay out of what it says" {
+    let raw: str = "\x02\x05p812\x05\x05100\x05\x061\x06\x05250\x05ok\x1ebody\x1e"
+    assert remote_signs(raw) == (812, 250) && remote_count(raw) == 1 && parse_remote(raw) == ("ok", "body")
+    assert remote_signs("\x05p81") == (0, 0)
+}
+
+test "why a file didn't go, without the paths" {
+    assert plain_why("remote rename \"/a\" to \"/b\": Failure") == "The server refused it"
+    assert plain_why("remote open \"/a\": Permission denied") == "Permission denied" && plain_why("no room") == "no room"
+}

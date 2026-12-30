@@ -1,0 +1,629 @@
+/// An agent's conversation, read from the file the agent itself writes: what was asked, what it answered, the tools
+/// it used and its questions. Everything here is pure; the files are read in the main program.
+namespace parcel
+
+@derive(Copy, Eq) pub enum Who { User, Agent, Thought, Tool, Question, Helper }
+
+pub struct Turn {
+    /// Its place in the conversation as it was read, for the view to know it by.
+    key: u64
+    who: Who
+    text: str
+    /// An answer, taken apart for drawing.
+    blocks: Vec<Block> = []
+    /// What a question offers.
+    options: Vec<str> = []
+    /// Clicking a choice answers it: one choice, not several.
+    plain: bool = false
+    /// The call it belongs to, so its result finds it.
+    id: str = ""
+    done: bool = false
+    answer: str = ""
+    /// What a tool was used for, in words, and whether it went wrong. What it said is the answer.
+    deed: Deed = Deed {}
+    failed: bool = false
+}
+
+/// Added to a tool's own key in `Chat.open`: what it said is shown.
+pub const SAID_KEY: u64 = 1_000_000_000
+
+/// A conversation in one tab. The terminal under it stays the agent's home.
+pub struct Chat {
+    on: bool = false
+    /// How the agent asks for permission now, as its screen says; empty when it doesn't.
+    mode: str = ""
+    file: str = ""
+    /// How far the file was read, and how much of its end the reading began with.
+    read: u64 = 0
+    most: u64 = CHAT_FIRST
+    /// The file had more before the part that was read.
+    cut: bool = false
+    turns: Vec<Turn> = []
+    seen: Map<str, bool> = Map.new()
+    count: u64 = 0
+    /// How many of the last turns are drawn.
+    shown: u64 = CHAT_STEP
+    open: Vec<u64> = []
+    field: ui.TextField = ui.TextField {}
+    writing: Writing = Writing {}
+    /// Sent from here and not in the file yet.
+    pending: Vec<str> = []
+    /// Sent before, and the one the arrows brought back.
+    sent: Vec<str> = []
+    recalled: u64 = std.u64.MAX
+    /// The questions answered here by a click, and with which choice, until the file has them.
+    picks: Vec<(str, u64)> = []
+    /// Every question of the call was answered: the agent's last page, which sends them, is still to come.
+    sending: bool = false
+    /// Codex says nothing until its first message; this is its empty line seen on the screen.
+    fresh: bool = false
+    /// When the book it is read from was last written.
+    stamp: str = ""
+    /// New turns are followed while its end is in sight.
+    follow: bool = true
+    /// How far from its end it is put back once older turns stand above; below 0 for not at all.
+    keep: f32 = -1.0
+    /// How tall each part of it is, for the width it was laid out in: parts out of sight are only a space that tall.
+    tall: Map<u64, Tall> = Map.new()
+    tall_w: f32 = 0.0
+    /// How far it was scrolled when it was drawn.
+    at: f32 = 0.0
+    hint: Hint = Hint {}
+}
+
+/// A part's height, and what it looked like then.
+@derive(Copy) pub struct Tall { stamp: u64, h: f32 }
+
+/// What Tab would put in and what is offered over the box, and for which state of the conversation that was worked out.
+pub struct Hint { of: str = "", ghost: str = "", guess: str = "", steps: Vec<str> = [] }
+
+/// One part of the conversation as it is drawn: a turn, or tools in a row. `stamp` changes when its height may.
+@derive(Copy) pub struct Part { key: u64, from: u64, to: u64, stamp: u64 }
+
+/// The space between two parts, and how far past what is in sight they are drawn.
+pub const PART_GAP: f32 = 10.0
+pub const PART_OVER: f32 = 450.0
+/// Moved this far, the parts are chosen again; less than `PART_OVER`, so nothing empty ever shows.
+pub const PART_MOVE: f32 = 200.0
+
+pub fn Chat.parts(c: Chat) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let n: u64 = c.turns.len()
+    let i: u64 = n.saturating_sub(c.shown)
+    while i < n {
+        let q = c.turns[i]
+        let to: u64 = i + 1
+        if q.who == .Tool { while to < n && c.turns[to].who == .Tool { to += 1 } }
+        let folded: bool = !c.open.contains(q.key)
+        let said: u64 = 0
+        let bad: u64 = 0
+        // One line while it is closed, whatever is in it.
+        if q.who == .Tool { for k in i..to {
+            let t = c.turns[k]
+            if t.failed { bad += 1 }
+            if (!folded || to - i == 1) && c.open.contains(t.key + SAID_KEY) { said = said * 31 + t.answer.len() + 1 }
+        } }
+        let stamp: u64 = if q.who == .Tool { (said % 1_000_000_007 * 1000 + (to - i) * 4 + (if bad > 0 { 2 } else { 0 }) + if folded { 1 } else { 0 }) * 2 + 1 } else { 0 }
+        if q.who != .Tool { stamp = (q.text.len() * 31 + q.answer.len()) * 64 + (to - i) * 4 + (if q.done { 2 } else { 0 }) + if folded { 0 } else { 1 } }
+        // A picture may still come, and a question changes with what is chosen: these are always drawn.
+        if q.who == .Question || q.blocks.any({ b => b.shape == .Pic }) { stamp = 0 }
+        out.push(Part { key: q.key, from: i, to, stamp })
+        i = to
+    }
+    out
+}
+
+/// The parts to draw, and in place of each run of the others one space: how tall, or 0 for a part.
+pub fn Chat.in_sight(c: Chat, parts: Vec<Part>, w: f32, view: f32) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let y: f32 = 36.0
+    let blank: f32 = 0.0
+    let from: u64 = 0
+    for i in 0..parts.len() {
+        let known: Option<Tall> = if parts[i].stamp == 0 || c.tall_w != w { .None } else { c.tall.lookup(parts[i].key) }
+        let h: f32 = match known { .Some(t) => if t.stamp == parts[i].stamp { t.h } else { -1.0 }, .None => -1.0 }
+        let hidden: bool = h > 0.0 && (y + h < c.at - PART_OVER || y > c.at + view + PART_OVER)
+        if hidden {
+            if blank == 0.0 { from = i; blank = h } else { blank += PART_GAP + h }
+        } else {
+            if blank > 0.0 { out.push((from, blank)); blank = 0.0 }
+            out.push((i, 0.0))
+        }
+        y += std.num.max(h, 0.0) + PART_GAP
+    }
+    if blank > 0.0 { out.push((from, blank)) }
+    out
+}
+
+pub const CHAT_FIRST: u64 = 1_500_000
+pub const CHAT_STEP: u64 = 60
+/// No more of a file than this is looked through by itself.
+pub const CHAT_MOST: u64 = 24_000_000
+
+/// Pieces of an answer. A line of text comes in runs, each in one face.
+@derive(Copy, Eq) pub enum Face { Plain, Strong, Code }
+pub struct Run { text: str, face: Face }
+@derive(Copy, Eq) pub enum Shape { Para, Head, Item, Quote, Code, Rule, Row, Pic }
+pub struct Block { shape: Shape, runs: Vec<Run>, mark: str = "", deep: u64 = 0 }
+
+/// One line of what someone wrote, no longer than `most` bytes.
+pub fn one_line(text: str, most: u64) -> str {
+    let out: str = ""
+    for w in text.split_whitespace() { if !out.is_empty() { out.push(" ") }; out.push(w); if out.len() > most { break } }
+    if out.len() <= most { out } else { "${out[0u64..std.text.floor_char_boundary(out, most - 2)]}…" }
+}
+
+priv fn first_line(text: str) -> str {
+    for l in text.split("\n") { let t: str = l.trim(); if !t.is_empty() { return t } }
+    ""
+}
+
+/// The words in bold and the ones in code, taken out of a line. A mark without its partner stays as it was written.
+pub fn runs_of(line: str) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let plain: str = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let rest: str = line[at..line.len()].clone()
+        let mark: str = if rest.starts_with("`") { "`" } else if rest.starts_with("**") { "**" } else { "" }
+        if !mark.is_empty() {
+            let end: Option<u64> = std.text.find_sub_in(line, at + mark.len(), line.len(), mark)
+            if end is .Some(e) {
+                if e > at + mark.len() {
+                    if !plain.is_empty() { out.push(Run { text: plain.clone(), face: .Plain }); plain = "" }
+                    let inside: str = line[(at + mark.len())..e].clone()
+                    out.push(Run { text: if mark == "**" { std.text.replace(inside, "`", "") } else { inside }, face: if mark == "`" { .Code } else { .Strong } })
+                    at = e + mark.len()
+                    continue
+                }
+            }
+        }
+        // On to the next mark in one step.
+        // The marks are looked for as bytes: a letter may be longer than one, and a cut inside it isn't allowed.
+        let next: u64 = std.num.min(std.text.find_sub_in(line, at + 1, line.len(), "`") ?? line.len(), std.text.find_sub_in(line, at + 1, line.len(), "**") ?? line.len())
+        plain.push(line[at..next])
+        at = next
+    }
+    if !plain.is_empty() { out.push(Run { text: links(plain), face: .Plain }) }
+    for r in mut out { if r.face != .Code { r.text = unstarred(links(r.text)) } }
+    out
+}
+
+priv fn is_letter(b: u8) -> bool { b >= 128u8 || b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 }
+
+/// "*word*" without its marks: the library has no slanted face. "2 * 3 * 4" and "*.rs" stay.
+pub fn unstarred(text: str) -> str {
+    if !text.contains("*") { return text.clone() }
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 42u8 && i + 2 < text.len() && (i == 0 || !is_letter(text.byte(i - 1))) && is_letter(text.byte(i + 1)) {
+            if std.text.find_sub_in(text, i + 1, text.len(), "*") is .Some(e) {
+                if text.byte(e - 1) != 32u8 && (e + 1 == text.len() || !is_letter(text.byte(e + 1)) && text.byte(e + 1) != 42u8) {
+                    out.push(text[from..i])
+                    out.push(text[(i + 1)..e])
+                    from = e + 1
+                    i = e + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// "[name](address)" reads as its name.
+pub fn links(text: str) -> str {
+    if !text.contains("](") { return text.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = std.text.find_sub_in(text, at, text.len(), "[")
+        let .Some(a) = open else { break }
+        let mid = std.text.find_sub_in(text, a, text.len(), "](")
+        let .Some(b) = mid else { break }
+        let end = std.text.find_sub_in(text, b, text.len(), ")")
+        let .Some(c) = end else { break }
+        out.push(text[at..a])
+        out.push(text[(a + 1u64)..b])
+        at = c + 1
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// "12. " at the start of a line: the number, and where its text begins.
+priv fn numbered(line: str) -> u64 {
+    let k: u64 = 0
+    let b = std.bytes.of_str(line).view_of()
+    while k < b.len() && k < 4 && b[k] >= 48u8 && b[k] <= 57u8 { k += 1 }
+    if k == 0 || k + 1 >= b.len() || (b[k] != 46u8 && b[k] != 41u8) || b[k + 1] != 32u8 { 0 } else { k }
+}
+
+/// An answer as blocks: paragraphs, headings, lists, quotes, tables and code.
+pub fn blocks_of(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let code: str = ""
+    let fence: bool = false
+    let para: str = ""
+    for raw in "$text\n\n".split("\n") {
+        let line: str = std.text.replace(raw, "\r", "")
+        let t: str = line.trim()
+        if t.starts_with("```") {
+            if fence { out.push(Block { shape: .Code, runs: [Run { text: code.clone(), face: .Code }] }) }
+            else if !para.is_empty() { out.push(Block { shape: .Para, runs: runs_of(para) }); para = "" }
+            fence = !fence
+            code = ""
+            continue
+        }
+        if fence { if !code.is_empty() { code.push("\n") }; code.push(std.text.replace(line, "\t", "    ")); continue }
+        let deep: u64 = (line.len() - std.text.trim_start(line).len()) / 2
+        let block: Option<Block> = .None
+        if t.starts_with("#") {
+            let k: u64 = 0
+            while k < t.len() && t[k..t.len()].starts_with("#") { k += 1 }
+            if k <= 6 && k < t.len() && t[k..t.len()].starts_with(" ") { block = .Some(Block { shape: .Head, runs: runs_of(std.text.replace(t[k..t.len()].trim(), "**", "")), deep: k }) }
+        } else if t == "---" || t == "***" || t == "___" { block = .Some(Block { shape: .Rule, runs: [] }) }
+        else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") { block = .Some(Block { shape: .Item, runs: runs_of(t[2u64..t.len()].trim()), mark: "•", deep: std.num.min(deep, 6) }) }
+        else if numbered(t) > 0 { let k: u64 = numbered(t); block = .Some(Block { shape: .Item, runs: runs_of(t[(k + 2u64)..t.len()].trim()), mark: "${t[0u64..k]}.", deep: std.num.min(deep, 6) }) }
+        else if t.starts_with(">") { block = .Some(Block { shape: .Quote, runs: runs_of(t[1u64..t.len()].trim()) }) }
+        else if t.starts_with("|") && t.len() > 1 {
+            // The line under a table's head says nothing.
+            let bare: str = std.text.replace(std.text.replace(std.text.replace(t, "|", ""), "-", ""), ":", "")
+            if bare.trim().is_empty() { continue }
+            let cells: Vec<Run> = []
+            let row: str = if t.ends_with("|") { t[1u64..(t.len() - 1u64)].clone() } else { t[1u64..t.len()].clone() }
+            for c in row.split("|") { cells.push(Run { text: std.text.replace(std.text.replace(links(c.trim()), "**", ""), "`", ""), face: .Plain }) }
+            let head: bool = out.is_empty() || out[out.len() - 1].shape != .Row
+            block = .Some(Block { shape: .Row, runs: move cells, deep: if head || !para.is_empty() { 1 } else { 0 } })
+        }
+        if t.is_empty() || block is .Some(_) {
+            if !para.is_empty() { out.push(Block { shape: .Para, runs: runs_of(para) }); para = "" }
+        } else {
+            // A line under an item goes on with it.
+            if para.is_empty() && deep > 0 && out.len() > 0 && out[out.len() - 1].shape == .Item {
+                let last: u64 = out.len() - 1
+                for r in runs_of(" $t") { out[last].runs.push(Run { text: r.text.clone(), face: r.face }) }
+            } else { if !para.is_empty() { para.push("\n") }; para.push(t) }
+        }
+        if move block is .Some(b) { out.push(move b) }
+    }
+    // Still being written, or never closed.
+    if fence && !code.trim().is_empty() { out.push(Block { shape: .Code, runs: [Run { text: code.trim_end(), face: .Code }] }) }
+    out
+}
+
+/// A path as short as still says which file.
+priv fn near(path: str, cwd: str) -> str {
+    if !cwd.is_empty() && path.starts_with("$cwd/") { return path[(cwd.len() + 1u64)..path.len()].clone() }
+    let parts: Vec<str> = []
+    for s in path.split("/") { if !s.is_empty() { parts.push(s.clone()) } }
+    if parts.len() <= 3 { return path.clone() }
+    "${parts[parts.len() - 3]}/${parts[parts.len() - 2]}/${parts[parts.len() - 1]}"
+}
+
+/// A tool's use as one short line: "Read src/main.rs", "Bash: cargo check".
+pub fn tool_line(name: str, v: std.json.Value, cwd: str) -> str {
+    let what: str = ""
+    match name {
+        "Bash" => { what = first_line(word_at(v, "command")); if what.is_empty() { what = word_at(v, "description") }; if !what.is_empty() { what = "Bash: $what" } }
+        "Read" | "Edit" | "MultiEdit" | "Write" => { let p: str = word_at(v, "file_path"); if !p.is_empty() { what = "$name ${near(p, cwd)}" } }
+        "Grep" | "Glob" => { let q: str = word_at(v, "pattern"); let p: str = word_at(v, "path"); if !q.is_empty() { what = if p.is_empty() { "$name \"$q\"" } else { "$name \"$q\" in ${near(p, cwd)}" } } }
+        "WebFetch" => what = "WebFetch ${word_at(v, "url")}"
+        "WebSearch" => what = "WebSearch: ${word_at(v, "query")}"
+        "Skill" => what = "Skill ${word_at(v, "skill")}"
+        "shell" | "exec_command" => {
+            let c: str = word_at(v, "command")
+            if c.is_empty() { c = word_at(v, "cmd") }
+            // A list of arguments: the last one is the script.
+            if c.is_empty() { if v.get_view("command") is .Some(l) { let n: u64 = count(l); if n > 0 { if l.at_view(n - 1) is .Some(x) { c = x.as_str() ?? "" } } } }
+            if !c.is_empty() { what = "Bash: ${first_line(c)}" }
+        }
+        "apply_patch" => what = "Edit (patch)"
+        _ => if name.starts_with("mcp__") { let bare: str = name[5u64..name.len()].clone(); what = std.text.replace(bare, "__", " · ") } else {
+            for k in ["path", "file_path", "query", "url"] { if what.is_empty() && !word_at(v, k).is_empty() { what = "$name ${word_at(v, k)}" } }
+        }
+    }
+    one_line(if what.is_empty() { name.clone() } else { what }, 140)
+}
+
+priv fn count(v: std.json.Value) -> u64 { match v { .List { items } => items.len(), _ => 0 } }
+
+priv fn parsed(text: str) -> std.json.Value { (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null }
+
+/// The first command in the script Codex runs its tools with.
+priv fn script_command(src: str) -> str {
+    let .Some(i) = std.text.find_sub_in(src, 0, src.len(), "cmd:") else { return first_line(src) }
+    let rest: str = std.text.trim_start(src[(i + 4u64)..src.len()])
+    if rest.is_empty() { return "" }
+    let quote: str = if rest.starts_with("\"") { "\"" } else if rest.starts_with("'") { "'" } else if rest.starts_with("`") { "`" } else { return first_line(src) }
+    let at: u64 = 1
+    while at < rest.len() {
+        let .Some(e) = std.text.find_sub_in(rest, at, rest.len(), quote) else { break }
+        if !rest[0u64..e].ends_with("\\") { let inside: str = rest[1u64..e].clone(); return first_line(std.text.replace(std.text.replace(inside, "\\n", "\n"), "\\$quote", quote)) }
+        at = e + 1
+    }
+    first_line(rest[1u64..rest.len()])
+}
+
+/// The text in a message, whether it is one string or a list of parts; the harness's own notes are left out.
+priv fn said(content: std.json.Value, person: bool) -> str {
+    let out: Vec<str> = []
+    let take: Vec<str> = [content.as_str() ?? ""]
+    let pictures: u64 = 0
+    for i in 0..count(content) {
+        if content.at_view(i) is .Some(x) {
+            match word_at(x, "type") {
+                "text" | "input_text" | "output_text" => take.push(word_at(x, "text"))
+                "image" | "input_image" => pictures += 1
+                _ => {}
+            }
+        }
+    }
+    for t in take {
+        let s: str = t.trim()
+        if s.is_empty() || person && (s.starts_with("<") || s.starts_with("[Request interrupted") || s.starts_with("[Image: source:") || s.starts_with("# AGENTS.md instructions")) { continue }
+        out.push(s)
+    }
+    if pictures > 0 && (out.is_empty() || !out[0].contains("[Image #")) { out.push(if pictures == 1 { "[picture]" } else { "[$pictures pictures]" }) }
+    let text: str = ""
+    for s in out { if !text.is_empty() { text.push("\n\n") }; text.push(s) }
+    text
+}
+
+priv fn result_of(content: std.json.Value) -> str {
+    let text: str = content.as_str() ?? ""
+    for i in 0..count(content) { if content.at_view(i) is .Some(x) { if !text.is_empty() { text.push("\n") }; text.push(word_at(x, "text")) } }
+    text
+}
+
+pub fn Chat.add(mut c: Chat, who: Who, text: str, id: str) -> u64 {
+    if who == .User {
+        for t in mut c.turns { if t.who == .Question { t.done = true } }
+        let now: str = one_line(text, 200)
+        for i in 0..c.pending.len() { if one_line(c.pending[i], 200) == now { let _ = c.pending.try_remove(i); break } }
+    }
+    c.count += 1
+    c.turns.push(Turn { key: c.count, who, text: text.clone(), blocks: if who == .Agent { blocks_of(text) } else { [] }, id: id.clone() })
+    c.turns.len() - 1
+}
+
+/// A tool was used; `note` is what the agent itself said it is for.
+priv fn Chat.used(mut c: Chat, line: str, note: str, id: str) {
+    let at: u64 = c.add(.Tool, line, id)
+    c.turns[at].deed = deed_of(line, note)
+}
+
+/// What Codex notes over a command's output ("Exit code: 1", "Wall time: …", "Output:") is left out; the code says whether it went wrong.
+priv fn codex_said(text: str) -> (str, bool) {
+    let .Some(i) = std.text.find_sub_in(text, 0, std.num.min(text.len(), 600), "Output:\n") else { return (text.clone(), false) }
+    let head: str = text[0u64..i].clone()
+    if !head.contains("Wall time") && !head.contains("exited with code") && !head.contains("Exit code") { return (text.clone(), false) }
+    let bad: bool = false
+    for mark in ["exited with code ", "Exit code: "] {
+        if std.text.find_sub_in(head, 0, head.len(), mark) is .Some(k) { bad = !head[(k + mark.len())..head.len()].starts_with("0") }
+    }
+    (text[(i + 8)..text.len()].clone(), bad)
+}
+
+priv fn Chat.finish(mut c: Chat, id: str, text: str, extra: std.json.Value, failed: bool) {
+    if id.is_empty() { return }
+    // The call is among the last ones; several questions may share one.
+    let k: u64 = c.turns.len()
+    let found: bool = false
+    while k > 0 {
+        k -= 1
+        if c.turns[k].id != id { if found { break }; continue }
+        found = true
+        if c.turns[k].who == .Tool { c.turns[k].done = true; c.turns[k].failed = failed; c.turns[k].answer = plain_output(text) }
+        if c.turns[k].who == .Helper {
+            if text.trim().starts_with("Async agent launched") { return }
+            c.turns[k].done = true
+            c.turns[k].answer = one_line(text, 1200)
+        }
+        if c.turns[k].who != .Question { continue }
+        c.turns[k].done = true
+        c.turns[k].answer = match extra.get_view("answers") { .Some(a) => word_at(a, c.turns[k].text), .None => "" }
+        if c.turns[k].answer.is_empty() {
+            let best: str = ""
+            let options: Vec<str> = c.turns[k].options.clone()
+            for o in options { if o.len() > best.len() && text.contains(o) { best = o.clone() } }
+            c.turns[k].answer = best
+        }
+        if c.turns[k].answer.is_empty() { c.turns[k].answer = one_line(text, 120) }
+    }
+}
+
+/// Takes in lines added to the file.
+pub fn Chat.feed(mut c: Chat, text: str, codex: bool) {
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        // Most lines are neither side's words; the ones that can't be are not taken apart.
+        if codex { if !line.contains("\"response_item\"") { continue } }
+        else if !line.contains("\"user\"") && !line.contains("\"assistant\"") && !line.contains("\"queued_command\"") { continue }
+        // A picture a tool gave back: nothing in it is shown.
+        if line.len() > 100_000 && line.contains("\"tool_result\"") { continue }
+        let .Some(v) = (try std.json.Value.parse(line)).ok() else { continue }
+        if codex { c.codex(v) } else { c.claude(v) }
+    }
+}
+
+priv fn yes_at(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(b) => b.as_bool() ?? false, .None => false } }
+
+priv fn Chat.claude(mut c: Chat, v: std.json.Value) {
+    let kind: str = word_at(v, "type")
+    if kind != "user" && kind != "assistant" && kind != "attachment" || yes_at(v, "isSidechain") { return }
+    // A resumed conversation writes some of its lines again.
+    let uuid: str = word_at(v, "uuid")
+    if !uuid.is_empty() { if c.seen.contains(uuid) { return }; c.seen.insert(uuid, true) }
+    let null = std.json.Value.Null
+    if kind == "attachment" {
+        // Typed while the agent worked.
+        let a = v.get_view("attachment") ?? null
+        let human: bool = yes_at(a, "humanTurn") || (match a.get_view("origin") { .Some(o) => word_at(o, "kind") == "human", .None => false })
+        if word_at(a, "type") != "queued_command" || !human { return }
+        let text: str = said(a.get_view("prompt") ?? null, true)
+        if !text.is_empty() { let _ = c.add(.User, text, "") }
+        return
+    }
+    let msg = v.get_view("message") ?? null
+    let content = msg.get_view("content") ?? null
+    if kind == "user" {
+        for i in 0..count(content) { if content.at_view(i) is .Some(x) { if word_at(x, "type") == "tool_result" { c.finish(word_at(x, "tool_use_id"), result_of(x.get_view("content") ?? null), v.get_view("toolUseResult") ?? null, yes_at(x, "is_error")) } } }
+        if yes_at(v, "isMeta") || yes_at(v, "isCompactSummary") { return }
+        let text: str = said(content, true)
+        if !text.is_empty() { let _ = c.add(.User, text, "") }
+        return
+    }
+    let cwd: str = word_at(v, "cwd")
+    for i in 0..count(content) {
+        if content.at_view(i) is .Some(x) {
+            match word_at(x, "type") {
+                "text" => { let t: str = word_at(x, "text").trim(); if !t.is_empty() { let _ = c.add(.Agent, t, "") } }
+                "thinking" => { let t: str = word_at(x, "thinking").trim(); if !t.is_empty() { let _ = c.add(.Thought, t, "") } }
+                "tool_use" => {
+                    let name: str = word_at(x, "name")
+                    let id: str = word_at(x, "id")
+                    let input = x.get_view("input") ?? null
+                    if name == "AskUserQuestion" {
+                        if input.get_view("questions") is .Some(qs) {
+                            for n in 0..count(qs) {
+                                let .Some(q) = qs.at_view(n) else { continue }
+                                let k: u64 = c.add(.Question, word_at(q, "question"), id)
+                                if q.get_view("options") is .Some(os) { for j in 0..count(os) { if os.at_view(j) is .Some(o) { c.turns[k].options.push(word_at(o, "label")) } } }
+                                c.turns[k].plain = !yes_at(q, "multiSelect") && c.turns[k].options.len() < 9
+                            }
+                        }
+                    } else if name == "Task" || name == "Agent" {
+                        let what: str = word_at(input, "description")
+                        let _ = c.add(.Helper, one_line(if what.is_empty() { first_line(word_at(input, "prompt")) } else { what }, 140), id)
+                    } else { c.used(tool_line(name, input, cwd), if name == "Bash" { one_line(word_at(input, "description"), 140) } else { "" }, id) }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn Chat.codex(mut c: Chat, v: std.json.Value) {
+    if word_at(v, "type") != "response_item" { return }
+    let null = std.json.Value.Null
+    let p = v.get_view("payload") ?? null
+    let id: str = word_at(p, "call_id")
+    match word_at(p, "type") {
+        "message" => {
+            let role: str = word_at(p, "role")
+            if role != "user" && role != "assistant" { return }
+            let text: str = said(p.get_view("content") ?? null, role == "user")
+            if !text.is_empty() { let _ = c.add(if role == "user" { .User } else { .Agent }, text, "") }
+        }
+        "reasoning" => {
+            let text: str = result_of(p.get_view("summary") ?? null).trim()
+            if !text.is_empty() { let _ = c.add(.Thought, text, "") }
+        }
+        "function_call" => {
+            let name: str = word_at(p, "name")
+            let args = parsed(word_at(p, "arguments"))
+            if name == "spawn_agent" { let what: str = std.text.replace(word_at(args, "task_name"), "_", " "); let _ = c.add(.Helper, if what.is_empty() { "Sub-agent" } else { what }, id) }
+            else { c.used(tool_line(name, args, ""), "", id) }
+        }
+        "custom_tool_call" => {
+            let name: str = word_at(p, "name")
+            let src: str = word_at(p, "input")
+            c.used(one_line(if name == "exec" { "Bash: ${script_command(src)}" } else if name == "apply_patch" { "Edit (patch)" } else { "$name: ${first_line(src)}" }, 140), "", id)
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            let out = p.get_view("output") ?? null
+            let text: str = result_of(out)
+            // Older ones wrap it: {"output": "…", "metadata": {"exit_code": 0}}.
+            let code: i64 = 0
+            if text.starts_with("{\"output\"") {
+                let inner = parsed(text)
+                if inner.get_view("metadata") is .Some(d) { if d.get_view("exit_code") is .Some(n) { code = n.as_i64() ?? 0 } }
+                if inner.get_view("output") is .Some(o) { text = o.as_str() ?? "" }
+            }
+            let (words, bad) = codex_said(text)
+            c.finish(id, words, null, code != 0 || bad)
+        }
+        _ => {}
+    }
+}
+
+/// The question that waits for an answer now: only tools were used after it.
+pub fn Chat.waiting(c: Chat) -> Option<u64> {
+    let i: u64 = c.turns.len()
+    while i > 0 {
+        i -= 1
+        let t = c.turns[i]
+        if t.who == .Question {
+            // Of several in one call, the first that is still open.
+            let found: Option<u64> = .None
+            let k: u64 = i + 1
+            while k > 0 && c.turns[k - 1].who == .Question && c.turns[k - 1].id == t.id { k -= 1; if !c.turns[k].done && c.pick_of(c.turns[k]) == 0 { found = .Some(k) } }
+            return found
+        }
+        if t.who == .User || t.who == .Agent { return .None }
+    }
+    .None
+}
+
+/// Which choice of a question was clicked here, 0 for none.
+pub fn Chat.pick_of(c: Chat, q: Turn) -> u64 {
+    let key: str = "${q.id}|${q.text}"
+    for p in c.picks { if p.0 == key { return p.1 } }
+    0
+}
+
+/// How many questions came in the same call.
+pub fn Chat.beside(c: Chat, q: Turn) -> u64 { let n: u64 = 0; for t in c.turns { if t.who == .Question && t.id == q.id { n += 1 } }; n }
+
+/// Whether the agent's screen shows this question now: every choice of it, however the lines were folded.
+pub fn shows_choices(screen: str, options: Vec<str>) -> bool {
+    let all: str = squeezed(screen)
+    for i in 0..options.len() { if !all.contains("${i + 1}.${squeezed(options[i])}") { return false } }
+    !options.is_empty()
+}
+
+priv fn squeezed(s: str) -> str {
+    let out: str = ""
+    for w in std.text.replace(s, "\n", " ").split(" ") { let t: str = w.trim(); if !t.is_empty() && t != "│" && t != "❯" { out = "$out$t" } }
+    out
+}
+
+/// Whether Codex's screen ends in its line for a message, and not in a question whose answer Return would be.
+pub fn codex_free(screen: str) -> bool {
+    let at: str = ""
+    for l in screen.split("\n") {
+        let t: str = l.trim()
+        if t.starts_with("›") { at = t.clone() }
+        if t.lower().contains("press enter to") { return false }
+    }
+    if at.is_empty() { return false }
+    let rest: str = std.text.replace(at, "›", "").trim()
+    !(rest.len() > 1 && rest.byte(0) >= 48u8 && rest.byte(0) <= 57u8 && rest.byte(1) == 46u8)
+}
+
+/// Starts reading again, from another file or from further back. What is being written stays.
+pub fn Chat.restart(mut c: Chat, file: str, most: u64) {
+    if c.file != file { c.shown = CHAT_STEP; c.open = []; c.follow = true }
+    c.file = file.clone()
+    c.most = most
+    c.read = 0
+    c.cut = false
+    c.turns = []
+    c.seen = Map.new()
+    c.count = 0
+    c.tall = Map.new()
+}
+
+/// Whether a message may be typed into the agent now. While it asks for something, Return would be the answer.
+pub fn Tab.takes_words(t: Tab, now_ns: u64) -> bool {
+    if t.exited || t.asleep { return false }
+    if t.agent.quiet() { return t.chat.fresh }
+    t.live == DONE || t.live == 0 && t.agent == .Codex && t.chat.fresh || t.live == WORKING && (t.agent == .Claude || t.busy(now_ns))
+}
+
+pub fn Tab.can_chat(t: Tab) -> bool { t.agent == .Claude || t.agent == .Codex || t.agent == .Agy || t.agent == .Copilot || t.agent == .OpenCode }

@@ -1,0 +1,399 @@
+/// Where a key, a press or a swipe goes.
+namespace parcel
+
+/// What the pointer and keyboard are doing, between events.
+priv struct Hand {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// A button went down in the terminal, so it gets the moves until the button comes up.
+    in_pane: bool = false
+    /// It went down in the message being written.
+    words: bool = false
+    /// The pointer is over the bottom terminal.
+    dock: bool = false
+    tracker: ui.terminal.InputTracker
+    twice: Twice = Twice {}
+}
+
+/// The pointer and the keys in the panel's text of several rows. True when it took them.
+priv fn pad_event(mut m: Model, mut scene: ui.Scene<Msg>, sh: ui.Window, mut hand: Hand, ev: ui.engine.HostEvent, now: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+    let .Some(r) = scene.rect_of(pad_root()) else { return false }
+    let id: ui.Id = pad_root().child(CHAT_KEY)
+    let k: u32 = ev.kind
+    let home: str = m.home.clone()
+    let press: bool = k == ui.engine.EV_DOWN && ui.engine.button_from_mods(ev.mods) is .Left && !scene.is_dragging() && r.contains(hand.x, hand.y)
+    if press && scene.focused() != id { scene.input_with(mut m, ui.Input.Focus { id }, draw, on) }
+    let keyed: bool = scene.focused() == id
+    let .Some(s) = std.mem.take(mut m.sheet) else { return false }
+    let took: bool = false
+    let w = s.pad.writing.clone()
+    if press {
+        s.pad.field.press(w.near(w.top + std.num.max((hand.y - r.y) / WORDS_ROW, 0.0).to_u64(), hand.x - r.x), hand.x, ui.terminal.mods_from_host(ev.mods).shift, now)
+        hand.words = true
+        took = true
+    } else if hand.words && k == ui.engine.EV_UP { hand.words = false; s.pad.field.release(); took = true }
+    else if hand.words && k == ui.engine.EV_MOVE {
+        let row: u64 = if hand.y < r.y { w.top.saturating_sub(1) } else { w.top + ((hand.y - r.y) / WORDS_ROW).to_u64() }
+        s.pad.field.drag(w.near(std.num.min(row, w.rows.len() - 1), hand.x - r.x))
+        took = true
+    } else if k == ui.engine.EV_SCROLL && r.contains(hand.x, hand.y) && w.rows.len() > WORDS_MOST {
+        let far: u64 = w.rows.len() - WORDS_MOST
+        s.pad.writing.top = if ev.b > 0 { w.top.saturating_sub(1) } else if ev.b < 0 { std.num.min(w.top + 1, far) } else { w.top }
+        took = true
+    } else if keyed {
+        if k == ui.engine.EV_KEY { took = words_key(mut s.pad, home, m.trial, sh, ev.a, ui.terminal.mods_from_host(ev.mods)) }
+        if k == ui.engine.EV_PREEDIT && sh.has_cap(ui.CAP_IME) { s.pad.writing.marked = ui.field_ime_text(sh.host_handle(), ev) }
+        if k == ui.engine.EV_COMMIT { s.pad.writing.marked = "" }
+    }
+    if took { m.dirty = true }
+    m.sheet = .Some(move s)
+    took
+}
+
+/// Whether this goes to something the start page would hide.
+priv fn covers(msg: Msg) -> bool {
+    match msg {
+        .Project(_) | .New(_) | .NewIn { .. } | .NewAt { .. } | .Go { .. } | .GoTab(_) | .Select(_) | .Grid | .Goals | .Home | .NextWaiting | .StepTab(_) | .StepProject(_)
+        | .Reopen | .File(_) | .ViewFile(_) | .Look(_) | .ViewAt { .. } | .Change(_) | .Commit(_) | .CommitFile { .. } | .AgentCommit => true
+        _ => false
+    }
+}
+
+/// Whether this goes to something the settings would hide.
+priv fn leaves(msg: Msg) -> bool {
+    match msg {
+        .Project(_) | .WorkspacePick(_) | .Workspace(_) | .New(_) | .NewIn { .. } | .NewAt { .. } | .Go { .. } | .GoTab(_) | .Select(_) | .Grid | .Goals | .Home | .NextWaiting | .StepTab(_) | .StepProject(_)
+        | .Reopen | .File(_) | .ViewFile(_) | .Look(_) | .ViewAt { .. } | .Change(_) | .Commit(_) | .Dock | .DockNew | .Page(_) | .RunTests(_) | .Right | .AskFor { .. } | .ToggleChat | .AddFolder => true
+        _ => false
+    }
+}
+
+/// The app's own shortcuts; anything else goes to the terminal.
+pub fn shortcut(m: Model, key: i32, mods: vt.KeyMods) -> Option<Msg> {
+    if mods.ctrl && !mods.super_key && !mods.alt && key == 96 { return .Some(.Dock) }
+    if !mods.super_key || mods.ctrl { return .None }
+    let code: i32 = if key >= 65 && key <= 90 { key + 32 } else { key }
+    if mods.alt {
+        if mods.shift { return .None }
+        return match code {
+            // ⌥B types "∫" on some keyboards.
+            98 | 8747 => .Some(.Right)
+            ui.engine.HOST_KEY_LEFT => .Some(.StepTab(-1))
+            ui.engine.HOST_KEY_RIGHT => .Some(.StepTab(1))
+            ui.engine.HOST_KEY_UP => .Some(.StepProject(-1))
+            ui.engine.HOST_KEY_DOWN => .Some(.StepProject(1))
+            ui.engine.HOST_KEY_ENTER => .Some(.NextWaiting)
+            // ⌥O types "ø" on some keyboards.
+            111 | 248 => .Some(.Grid)
+            103 | 287 => .Some(.Goals)
+            100 | 8706 => .Some(.Disk(.Show))
+            110 | 732 => .Some(.NewWindow)
+            _ => .None
+        }
+    }
+    if !mods.shift && code == 44 { return .Some(.Prefs) }
+    if mods.shift {
+        return match code {
+            116 => .Some(.Reopen)
+            106 => .Some(.ToggleChat)
+            110 => .Some(.Act(.Notes))
+            103 => match m.active() { .Some(i) => if m.tabs[i].far is .Some(_) { .Some(.Srv(.Ask { tab: m.tabs[i].id, what: 3 })) } else { .None }, .None => .None }
+            91 | 123 => .Some(.StepTab(-1))
+            93 | 125 => .Some(.StepTab(1))
+            43 | 61 => .Some(.Font(1))
+            _ => .None
+        }
+    }
+    match code {
+        113 => return .Some(.Quit)
+        98 => return .Some(.Left)
+        116 => return .Some(.New(m.last_new))
+        111 => return .Some(.AddFolder)
+        110 => return .Some(.AddServer)
+        107 | 112 => return .Some(.Search)
+        43 | 61 => return .Some(.Font(1))
+        45 => return .Some(.Font(-1))
+        48 => return .Some(.Font(0))
+        119 => return match m.keyed() { .Some(i) => .Some(.Close(m.tabs[i].id)), .None => .None }
+        _ => {}
+    }
+    if code >= 49 && code <= 57 {
+        let want: i32 = code - 49
+        for t in m.tabs {
+            if t.path != m.path { continue }
+            if want == 0 { return .Some(.Select(t.id)) }
+            want -= 1
+        }
+    }
+    .None
+}
+
+/// The keys with ⌘ that a file being edited takes for itself.
+priv fn edit_key(m: Model, key: i32, mods: vt.KeyMods) -> Option<Msg> {
+    let .Some(i) = m.keyed() else { return .None }
+    if !mods.super_key || mods.ctrl || mods.alt || m.tabs[i].edit is .None { return .None }
+    let code: i32 = if key >= 65 && key <= 90 { key + 32 } else { key }
+    let what: str = match code {
+        115 => "save"
+        122 => if mods.shift { "redo" } else { "undo" }
+        97 => "all"
+        99 => "copy"
+        120 => "cut"
+        102 => "find"
+        ui.engine.HOST_KEY_LEFT => "home"
+        ui.engine.HOST_KEY_RIGHT => "end"
+        ui.engine.HOST_KEY_UP => "top"
+        ui.engine.HOST_KEY_DOWN => "bottom"
+        _ => return .None
+    }
+    .Some(.EditKey(if mods.shift && code != 122 { "+$what" } else { what }))
+}
+
+/// Keys of the menu and the search while one is open.
+priv fn sheet_key(m: Model, code: i32) -> Option<Msg> {
+    if m.menu is .Some(menu) {
+        // The apps of "Open in…" have a number each.
+        if !menu.file.is_empty() && code >= 49 && code <= 57 { for it in menu.items { if it.detail == "${code - 48}" { return .Some(it.msg.clone()) } } }
+        return if code == ui.engine.HOST_KEY_ESCAPE { .Some(.MenuClose) } else { .None }
+    }
+    if m.acts.open { return if code == ui.engine.HOST_KEY_ESCAPE { .Some(.Activity) } else { .None } }
+    if m.devs.open { return if code == ui.engine.HOST_KEY_ESCAPE { .Some(.Dev(if m.devs.picking { .Pick(false) } else { .Shut })) } else { .None } }
+    if m.hauls.open { return if code == ui.engine.HOST_KEY_ESCAPE { .Some(.Haul(.Shut)) } else { .None } }
+    if m.spend.open { return if code == ui.engine.HOST_KEY_ESCAPE { .Some(.Spend(if m.spend.page > 0 { .Page(0) } else { .Shut })) } else { .None } }
+    if m.sheet is .Some(s) { return if code == ui.engine.HOST_KEY_ESCAPE { .Some(.Srv(.Shut)) } else if code == ui.engine.HOST_KEY_ENTER && s.what > 2 && !s.has_pad() && s.what != 12 { .Some(.Srv(.Done)) } else { .None } }
+    if !m.searching && code == ui.engine.HOST_KEY_ESCAPE && m.active() is .Some(i) && m.tabs[i].far is .Some(f) {
+        if f.ask > 0 { return .Some(.Srv(.Ask { tab: m.tabs[i].id, what: 0 })) }
+        if f.finding { return .Some(.Srv(.Find(m.tabs[i].id))) }
+    }
+    if !m.searching && !m.in_dock && m.settings == 0 && !m.grid && m.asking == 0 && m.graph_front() is .Some(i) && m.tabs[i].graph is .Some(g) {
+        if code == ui.engine.HOST_KEY_UP { return .Some(.Graph(.Step(-1))) }
+        if code == ui.engine.HOST_KEY_DOWN { return .Some(.Graph(.Step(1))) }
+        if code == ui.engine.HOST_KEY_ESCAPE { if g.finding { return .Some(.Graph(.Find)) }; if !g.picked.is_empty() { return .Some(.Graph(.Shut)) } }
+    }
+    if !m.searching {
+        if code != ui.engine.HOST_KEY_ESCAPE { return .None }
+        return if m.asking > 0 && m.asked { .Some(.Ask(0)) } else if m.settings > 0 && m.ws_edit > 0 { .Some(.SpaceEdit { id: "", what: 0 }) } else if m.settings > 0 { .Some(.Settings(0)) } else if m.grid { .Some(.Grid) } else if m.disk.open { .Some(.Disk(.Show)) } else if m.goals { .Some(.Goals) } else if m.updates_open { .Some(.Updates) } else if m.start > 0 { .Some(.Start(0)) } else if m.chatting() is .Some(i) && !m.in_dock { if m.tabs[i].busy(m.now_ns) { .Some(.ChatStop) } else if !from_field(m.tabs[i].chat.field.value).trim().is_empty() { .None } else { .Some(.ShowChat { id: m.tabs[i].id, on: false }) } } else { .None }
+    }
+    match code {
+        ui.engine.HOST_KEY_ESCAPE => .Some(.FindClose)
+        ui.engine.HOST_KEY_UP => .Some(.FindMove(-1))
+        ui.engine.HOST_KEY_DOWN => .Some(.FindMove(1))
+        ui.engine.HOST_KEY_ENTER => .Some(.FindPick(m.chosen))
+        _ => .None
+    }
+}
+
+/// Opens a hidden sidebar when the pointer reaches its edge, and closes it when the pointer leaves it.
+priv fn peek_track(mut m: Model) {
+    let may: bool = m.prefs.on("auto_hide_sidebars") && m.settings == 0
+    let held: bool = m.menu is .Some(_) || m.sheet is .Some(_) || m.searching
+    let (l, r) = (m.peeks_l, m.peeks_r)
+    m.peeks_l = may && m.left_hidden && (if l { m.mouse_x <= m.left_w + 26.0 || held } else { m.mouse_x <= 6.0 && m.mouse_y > TITLE_H && !held })
+    let from: f32 = m.win_w - m.mouse_x
+    m.peeks_r = may && m.right_hidden && (if r { from <= m.right_w + 26.0 || held || m.asking > 0 } else { from <= 6.0 && m.mouse_y > TITLE_H && !held })
+    if l != m.peeks_l || r != m.peeks_r { m.dirty = true }
+}
+
+/// The pointer is over the panel beside a project.
+priv fn on_pick(m: Model) -> bool { !m.pick.key.is_empty() && m.pick_place().contains(m.mouse_x, m.mouse_y) }
+
+/// The pointer is over a hidden sidebar that shows now.
+priv fn on_peek(m: Model, x: f32) -> bool {
+    m.left_hidden && m.peek_l.open > 0.0 && x < m.left_w + 16.0 || m.right_hidden && m.peek_r.open > 0.0 && x > m.win_w - m.right_w - 16.0
+}
+
+/// A swipe over a side panel goes to the next workspace or page. True when the event was its.
+priv fn swiped(mut m: Model, ev: ui.engine.HostEvent, x: f32, y: f32, now: u64) -> bool {
+    if y < TITLE_H || y > m.win_h - BOTTOM_H { return false }
+    let (cx, _, cw, _) = m.card()
+    let left: bool = if m.left_hidden { m.peek_l.open == 1.0 && x < m.left_w + 16.0 } else { x < cx - 2.0 }
+    let right: bool = if m.right_hidden { m.peek_r.open == 1.0 && x > m.win_w - m.right_w - 16.0 } else { x > cx + cw + 2.0 }
+    if !left && !right { return false }
+    let stage: Stage = match ui.engine.wheel_phase(ev.mods) {
+        .MayBegin | .Began => Stage.Start
+        .Ended | .Cancelled => Stage.End
+        _ => match ui.engine.wheel_momentum_phase(ev.mods) { .None => Stage.Move, _ => Stage.Glide }
+    }
+    let (dx, dy) = (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+    let (mine, way): (bool, i64) = if left { m.swipe_l.feed(dx, dy, stage, now) } else { m.swipe_r.feed(dx, dy, stage, now) }
+    if mine { m.dirty = true }
+    if way != 0 {
+        if left {
+            let to: i64 = m.ws.to_i64() + way
+            if to >= 0 && to < m.workspaces.len().to_i64() { m.queue.push(.WorkspacePick(to.to_u64())) } else { m.swipe_l.back_x = m.swipe_l.x; m.swipe_l.back_ns = now }
+        } else {
+            let last: i64 = if m.has_tests() { 3 } else { 2 }
+            let to: i64 = m.right_page().to_i64() + way
+            if to >= 0 && to <= last { m.queue.push(.Page(to.to_u64())) }
+        }
+    }
+    mine
+}
+
+priv fn route(mut m: Model, mut ss: Vec<Session>, mut scene: ui.Scene<Msg>, sh: ui.Window, mut hand: Hand, ev: ui.engine.HostEvent, now: u64)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process }
+{
+    let k: u32 = ev.kind
+    let pointer: bool = k == ui.engine.EV_MOVE || k == ui.engine.EV_DOWN || k == ui.engine.EV_UP
+    if pointer { hand.x = ev.a.to_f32() / 16.0; hand.y = ev.b.to_f32() / 16.0; m.mouse_x = hand.x; m.mouse_y = hand.y }
+    if pointer { peek_track(mut m) }
+    if k == ui.engine.EV_MOVE && !scene.is_dragging() {
+        let had: str = m.pick.key.clone()
+        if m.pick_track(now) is .Some(path) { m.queue.push(.PickOpen(path)) }
+        if !had.is_empty() { m.dirty = true }
+    }
+    // A press anywhere else puts the panel away.
+    if k == ui.engine.EV_DOWN && !m.pick.key.is_empty() { if !m.pick_place().contains(hand.x, hand.y) { m.pick = Pick {}; m.dirty = true } }
+    // A list that moves takes its card with it.
+    if k == ui.engine.EV_SCROLL && m.tip is .Some(t) { if t.label.starts_with("\x01") { m.tip = .None; m.dirty = true } }
+    if k == ui.engine.EV_SCROLL && !scene.is_dragging() && m.menu is .None && !m.searching && m.sheet is .None && m.settings == 0 && swiped(mut m, ev, hand.x, hand.y, now) { return }
+    if k == ui.engine.EV_FOCUS || k == ui.engine.EV_BLUR { m.focused = k == ui.engine.EV_FOCUS; m.dirty = true }
+    if k == ui.engine.EV_BLUR { hand.tracker = ui.terminal.InputTracker.new(); hand.in_pane = false; m.tip = .None }
+    if k == ui.engine.EV_DOWN {
+        let held = ui.terminal.mods_from_host(ev.mods)
+        m.with_cmd = held.super_key
+        m.with_shift = held.shift
+        m.with_alt = held.alt
+        // Pressed, the hint has done its work until the pointer leaves.
+        let tab: u64 = match m.tip { .Some(t) => t.tab, .None => 0 }
+        if m.tip is .Some(t) { m.tip = .Some(Tip { label: t.label.clone(), rect: t.rect, tab: t.tab, at_ns: std.u64.MAX }) }
+        if tab != 0 && m.menu is .None && ui.engine.button_from_mods(ev.mods) is .Middle { m.queue.push(.Close(tab)); return }
+    }
+    if k == ui.engine.EV_RESIZE {
+        m.win_w = ev.a.to_f32() / 16.0
+        m.win_h = ev.b.to_f32() / 16.0
+        scene.input_with(mut m, ui.Input.Resize { width: m.win_w, height: m.win_h }, draw, on)
+        show_front(mut m, mut ss, sh, now)
+        return
+    }
+    if k == ui.engine.EV_KEY {
+        if !m.pick.key.is_empty() && scene.focused() == pick_field() {
+            let msg: Option<Msg> = match ev.a { ui.engine.HOST_KEY_ESCAPE => .Some(.PickClose), ui.engine.HOST_KEY_UP => .Some(.PickMove(-1)), ui.engine.HOST_KEY_DOWN => .Some(.PickMove(1)), ui.engine.HOST_KEY_ENTER => .Some(.PickTake(m.pick.at)), _ => .None }
+            if msg is .Some(k2) { m.queue.push(k2); return }
+        }
+        if sheet_key(m, ev.a) is .Some(msg) { m.queue.push(msg); return }
+        if edit_key(m, ev.a, ui.terminal.mods_from_host(ev.mods)) is .Some(msg) && scene.field_route(scene.focused()) is .None { m.queue.push(msg); return }
+        if shortcut(m, ev.a, ui.terminal.mods_from_host(ev.mods)) is .Some(msg) { m.queue.push(msg); return }
+    }
+    if m.sheet is .Some(s) && s.has_pad() { if pad_event(mut m, mut scene, sh, mut hand, ev, now) { return } }
+    // The message being written has rows of its own.
+    if m.chatting() is .Some(i) && !m.tabs[i].exited && m.menu is .None && !m.searching && m.sheet is .None && m.asking == 0 {
+        let r: ui.Rect = m.words_place(i)
+        if k == ui.engine.EV_DOWN && ui.engine.button_from_mods(ev.mods) is .Left && !scene.is_dragging() && r.contains(hand.x, hand.y) {
+            if scene.focused() != chat_field(m.tabs[i].id) { scene.input_with(mut m, ui.Input.Focus { id: chat_field(m.tabs[i].id) }, draw, on) }
+            m.in_dock = false
+            hand.words = true
+            let w = m.tabs[i].chat.writing
+            let at: u64 = w.near(w.top + std.num.max((hand.y - r.y) / WORDS_ROW, 0.0).to_u64(), hand.x - r.x)
+            m.tabs[i].chat.field.press(at, hand.x, ui.terminal.mods_from_host(ev.mods).shift, now)
+            m.caret_ns = now
+            m.dirty = true
+            return
+        }
+        if hand.words && (k == ui.engine.EV_MOVE || k == ui.engine.EV_UP) {
+            if k == ui.engine.EV_UP { hand.words = false; m.tabs[i].chat.field.release(); return }
+            let w = m.tabs[i].chat.writing
+            // Past an edge it goes on by a row.
+            let row: u64 = if hand.y < r.y { w.top.saturating_sub(1) } else { w.top + ((hand.y - r.y) / WORDS_ROW).to_u64() }
+            m.tabs[i].chat.field.drag(w.near(std.num.min(row, w.rows.len() - 1), hand.x - r.x))
+            m.dirty = true
+            return
+        }
+        if k == ui.engine.EV_SCROLL && r.contains(hand.x, hand.y) && m.tabs[i].chat.writing.rows.len() > WORDS_MOST {
+            let far: u64 = m.tabs[i].chat.writing.rows.len() - WORDS_MOST
+            let top: u64 = m.tabs[i].chat.writing.top
+            m.tabs[i].chat.writing.top = if ev.b > 0 { top.saturating_sub(1) } else if ev.b < 0 { std.num.min(top + 1, far) } else { top }
+            m.dirty = true
+            return
+        }
+        if scene.focused() == chat_field(m.tabs[i].id) {
+            if k == ui.engine.EV_KEY { let home: str = m.home.clone(); let trial: str = m.trial.clone(); if words_key(mut m.tabs[i].chat, home, trial, sh, ev.a, ui.terminal.mods_from_host(ev.mods)) { m.dirty = true; return } }
+            if k == ui.engine.EV_PREEDIT && sh.has_cap(ui.CAP_IME) { m.tabs[i].chat.writing.marked = ui.field_ime_text(sh.host_handle(), ev) }
+            if k == ui.engine.EV_COMMIT { m.tabs[i].chat.writing.marked = "" }
+        }
+    }
+    if k == ui.engine.EV_UP { hand.words = false }
+    // The terminal under the pointer; while a button is down, the one it went down in.
+    let sheet: bool = m.menu is .Some(_) || m.searching || m.sheet is .Some(_) || m.updates_open || m.spend.open || m.devs.open || m.hauls.open || m.acts.open || on_peek(m, hand.x) || on_pick(m)
+    if pointer && !hand.in_pane { hand.dock = m.dock_tab() is .Some(_) && hand.y >= m.dock_pane().1 - DOCK_HEAD }
+    let pointing: bool = pointer || k == ui.engine.EV_SCROLL
+    let target: Option<u64> = if !pointing { m.keyed() } else if hand.dock { m.dock_tab() } else { m.active() }
+    // Behind its conversation a terminal gets nothing by hand.
+    if target is .Some(i) { if m.tabs[i].flat() { target = .None } }
+    if m.chatting() is .Some(_) && (k == ui.engine.EV_SCROLL || scene.is_dragging()) { m.scrolled_ns = now }
+    let (px, py, pw, ph) = if hand.dock { m.dock_pane() } else { m.pane() }
+    let over: bool = !sheet && target is .Some(_) && (hand.dock || !m.on_switch(hand.x, hand.y)) && m.edge_at(hand.x, hand.y) == 0 && !scene.is_dragging() && hand.x >= px && hand.y >= py && hand.x < px + pw && hand.y < py + ph
+    // A field that is being typed in gets the keys, with the clipboard and the input method; a press in the
+    // terminal gives them back.
+    let typing: bool = scene.field_route(scene.focused()) is .Some(_)
+    if typing && !(pointer || k == ui.engine.EV_SCROLL) {
+        let _ = sh.route_event_with(ev, mut scene, mut m, draw, on)
+        m.dirty = true
+        return
+    }
+    if typing && k == ui.engine.EV_DOWN && over {
+        for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] { let _ = sh.route_event_with(ui.engine.HostEvent { kind, ..ev }, mut scene, mut m, draw, on) }
+        m.dirty = true
+    }
+    let to_pane: bool = !sheet && target is .Some(_) && (hand.in_pane || over || !(pointer || k == ui.engine.EV_SCROLL))
+    if k == ui.engine.EV_DOWN {
+        hand.in_pane = over && target is .Some(_)
+        if hand.in_pane && m.in_dock != hand.dock { m.in_dock = hand.dock; m.dirty = true }
+    }
+    // The view sees every move, so a hover it started ends when the pointer goes into the terminal.
+    if (pointer || k == ui.engine.EV_SCROLL) && !hand.in_pane {
+        if !(to_pane && k == ui.engine.EV_SCROLL) {
+            if k == ui.engine.EV_SCROLL {
+                if ui.engine.HostEvent.input(ev, hand.x, hand.y) is .Some(inp) { scene.input_with(mut m, inp, draw, on) }
+            } else { let _ = sh.route_event_with(ev, mut scene, mut m, draw, on) }
+            if k != ui.engine.EV_MOVE || !over { m.dirty = true }
+        }
+    }
+    if to_pane && target is .Some(i) {
+        let at: ui.engine.HostEvent = if pointer {
+            ui.engine.HostEvent { a: ev.a - (px * 16.0).to_i32(), b: ev.b - (py * 16.0).to_i32(), t_ns: now, ..ev }
+        } else { ui.engine.HostEvent { t_ns: now, ..ev } }
+        let ime: str = if (k == ui.engine.EV_PREEDIT || k == ui.engine.EV_COMMIT) && sh.has_cap(ui.CAP_IME) { ui.field_ime_text(sh.host_handle(), ev) } else { "" }
+        if m.tabs[i].pane.has_pending_snapshot() { m.tabs[i].pane.flush_snapshot() }
+        if k == ui.engine.EV_KEY && m.tabs[i].edit is .None && m.tabs[i].pane.overlay is .None {
+            // ⌘A takes everything there is, what scrolled away too.
+            if ev.a == 97 && ev.mods & 15u32 == 1u32 {
+                let size = m.tabs[i].pane.term.size()
+                let all = vt.Selection { anchor: vt.AbsPoint.new(0, 0), focus: vt.AbsPoint.new(m.tabs[i].pane.term.total_rows().saturating_sub(1), size.cols.saturating_sub(1)), kind: .Char }
+                m.tabs[i].pane.term.set_selection(all)
+                m.tabs[i].pane.selection = .Some(all)
+                m.dirty = true
+                return
+            }
+            let own: str = line_key(ev.a, ev.mods & 15u32, m.tabs[i].pane.term.kitty_flags().is_empty())
+            if !own.is_empty() {
+                run_actions(mut m, mut ss, i, sh, [ui.terminal.PaneAction.SendBytes(std.bytes.Bytes.from_vec(std.bytes.of_str(own)))], true, now)
+                return
+            }
+        }
+        let ctx = ui.terminal.InputContext {
+            overlay_open: !(m.tabs[i].pane.overlay is .None)
+            has_selection: m.tabs[i].pane.selection is .Some(_)
+        }
+        let inp = ui.terminal.translate_host_event(at, m.tabs[i].pane.metrics, m.tabs[i].pane.term.size(), hand.x - px, hand.y - py, ctx, ime, mut hand.tracker)
+        if inp is .Some(input) {
+            let acts: Vec<ui.terminal.PaneAction> = []
+            // The question about a paste takes an answer only once it counts as shown, and a frame still on its way never did.
+            if (k == ui.engine.EV_KEY || k == ui.engine.EV_DOWN) && m.tabs[i].pane.overlay is .SafePaste(_) { m.tabs[i].pane.mark_presented() }
+            m.tabs[i].pane.handle_input(input, now, mut acts)
+            run_actions(mut m, mut ss, i, sh, move acts, true, now)
+            if m.paste_to == m.tabs[i].id {
+                m.paste_to = std.u64.MAX
+                let text: str = read_clip(m.home, sh, m.trial)
+                let more: Vec<ui.terminal.PaneAction> = []
+                if !text.is_empty() {
+                    // A program that takes pasted words as such runs none of them; only for the others are several lines asked about.
+                    if m.tabs[i].pane.term.modes().bracketed_paste { more.push(.SendBytes(m.tabs[i].pane.term.encode_paste(text))) }
+                    else { m.tabs[i].pane.handle_input(.Paste(text), now, mut more) }
+                    run_actions(mut m, mut ss, i, sh, move more, true, now)
+                }
+            }
+        }
+    }
+    if k == ui.engine.EV_UP { hand.in_pane = false }
+}

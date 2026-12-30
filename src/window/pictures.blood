@@ -1,0 +1,114 @@
+/// Pictures and icons put on the graphics card, and the window's ground.
+namespace parcel
+
+/// The window drawn as large as its text size asks: 13 is its own size. The terminal keeps the size chosen for it.
+priv fn fit_ui(mut m: Model, mut sh: ui.Window) needs { ui.WindowHost } {
+    let now: f32 = m.ui_size()
+    if m.drawn == now || !sh.set_ui_scale(std.f32.round(now * 1000.0).to_u64()) { return }
+    // The window then says its size again, in the new measure.
+    m.drawn = now
+    m.dirty = true
+}
+
+/// Projects' and files' pictures; the rest of the window's 255 are the icons and the agents' marks.
+priv const MAX_IMAGES: u64 = 110
+
+priv fn want_in(mut s: Side, path: str) {
+    if path.is_empty() || s.asked.contains(path) || s.asked.len() >= MAX_IMAGES { return }
+    s.asked.insert(path.clone(), true)
+    s.wanted.push(path.clone())
+}
+
+priv fn upload(mut m: Model, mut sh: ui.Window, key: str, rgba: [u8], w: u64, h: u64) needs { ui.WindowHost } {
+    m.images.insert(key.clone(), sh.upload_image(rgba, w, h))
+    m.dirty = true
+}
+
+priv fn upload_svg(mut m: Model, mut sh: ui.Window, key: str, text: str) needs { ui.WindowHost } {
+    if (try svg.render(std.bytes.of_str(text).view_of(), 48, 48)).ok() is .Some(s) { upload(mut m, mut sh, key, s.pixels.view_of(), s.width, s.height) }
+}
+
+/// The window takes 255 pictures. Past this many, icons that are out of sight make room.
+priv const ROOM: u64 = 236
+
+/// Makes the icons the last look asked for and didn't find, true when there were any. The other appearance's go.
+priv fn fill_icons(mut m: Model, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if m.seen.is_empty() { return false }
+    let tones: Vec<(str, str)> = icon_tones(m.dark)
+    let set: str = if m.dark { "d" } else { "l" }
+    let old: str = if m.dark { "l" } else { "d" }
+    let some: bool = false
+    for at in 0..m.seen.len() {
+        let last: u64 = m.seen[at].load(.Relaxed)
+        if last != m.look { continue }
+        let name: str = LUCIDE[at / tones.len()].0
+        let tone: (str, str) = tones[at % tones.len()].clone()
+        let key: str = "lu:$name:${tone.0}:$set"
+        if m.images.contains(key) { continue }
+        if m.images.len() >= ROOM { make_room(mut m, mut sh, tones.len(), set) }
+        if m.images.remove("lu:$name:${tone.0}:$old") is .Some(id) { sh.release_image(id) }
+        let text: str = std.text.replace(LUCIDE[at / tones.len()].1, "currentColor", tone.1)
+        if (try svg.render(std.bytes.of_str(text).view_of(), 32, 32)).ok() is .Some(s) { upload(mut m, mut sh, key, s.pixels.view_of(), s.width, s.height); some = true }
+    }
+    some
+}
+
+/// Lets go of every icon that wasn't in the last look.
+priv fn make_room(mut m: Model, mut sh: ui.Window, tones: u64, set: str) needs { ui.WindowHost } {
+    let gone: Vec<str> = []
+    for key in m.images.keys() {
+        if !key.starts_with("lu:") { continue }
+        let part: Vec<str> = key.split(":")
+        let kept: bool = false
+        if part[3] == set && icon_place(part[1], part[2]) is .Some(at) { kept = at < m.seen.len() && m.seen[at].load(.Relaxed) == m.look }
+        if !kept { gone.push(key.clone()) }
+    }
+    for key in gone { if m.images.remove(key) is .Some(id) { sh.release_image(id) } }
+}
+
+/// How a few files look in the theme that is on.
+priv fn show_samples(mut m: Model, mut side: Side) {
+    m.samples = []
+    for n in ["src", "package.json", "index.ts", "styles.css", "README.md", ".env", "logo.svg"] {
+        let icon: str = side.icons.icon_for(n, n == "src")
+        if !icon.starts_with("lu:") { want_in(mut side, icon) }
+        m.samples.push((n.clone(), icon))
+    }
+}
+
+/// Something asked for by hand goes before what is only looked up.
+/// Loads one waiting picture, so many of them never hold up a frame.
+priv fn load_picture(mut m: Model, mut side: Side, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(path) = side.wanted.try_remove(0) else { return }
+    if path.ends_with(".svg") {
+        if (try std.sys.Fs.read_text(path)).ok() is .Some(text) { upload_svg(mut m, mut sh, path, text) }
+        return
+    }
+    let .Some(data) = (try std.sys.Fs.read(path)).ok() else { return }
+    let .Some(full) = (try image.decode(data.view_of(), image.Caps.default())).ok() else { return }
+    if full.w > 72u32 || full.h > 72u32 {
+        if (try image.resize(full, 72u32, 72u32)).ok() is .Some(small) { upload(mut m, mut sh, path, small.pixels.view_of(), 72, 72) }
+    } else { upload(mut m, mut sh, path, full.pixels.view_of(), full.w.to_u64(), full.h.to_u64()) }
+}
+
+/// Puts the desktop, blurred, behind the window's own ground.
+priv fn see_through(mut sh: ui.Window, dark: bool) needs { ui.WindowHost } {
+    let _ = sh.set_glass(ui.GlassKnobs { glass_opacity: 0.0, frost_opacity: 1.0, tint_alpha: 0.0, corner_radius: 0.0, tint_rgb: 0, style: .Regular, appearance: if dark { .Dark } else { .Light } })
+}
+
+priv fn set_dark(mut m: Model, mut sh: ui.Window, dark: bool) needs { ui.WindowHost } {
+    if m.dark == dark { return }
+    m.dark = dark
+    m.dirty = true
+    let _ = sh.set_theme(if dark { .Dark } else { .Light })
+    if m.clear { see_through(mut sh, dark) }
+    for i in 0..m.tabs.len() {
+        m.tabs[i].pane.set_custom_theme(theme(dark, m.tabs[i].path.starts_with("dock:")), kind_of(dark))
+        m.tabs[i].pane.dirty = true
+        let edits: bool = match m.tabs[i].edit { .Some(_) => true, .None => false }
+        if edits {
+            if std.mem.take(mut m.tabs[i].edit) is .Some(e) { e.dark = dark; m.tabs[i].edit = .Some(move e) }
+            draw_edit(mut m, i, false, m.now_ns)
+        }
+    }
+}

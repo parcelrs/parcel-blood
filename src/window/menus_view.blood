@@ -1,0 +1,498 @@
+/// Everything that drops from a button or opens at a row, after the Rust Parcel's popups: menus, what the agents are
+/// doing, the branches, and the search over all of it.
+namespace parcel
+
+/// What the agents are doing, under the title's pill. `tab` is the list shown: 0 running, 1 waiting, 2 open, 3 recent.
+/// `over` is the tab under the pointer, and `text` what its agent said last, once that was read.
+pub struct Acts { open: bool = false, tab: u64 = 3, over: u64 = 0, y: f32 = 0.0, text: str = "", read: bool = false, slid_ns: u64 = 0, dir: f32 = 0.0 }
+
+pub const ACTS_W: f32 = 400.0
+pub const SLID_NS: u64 = 200_000_000
+priv const ROW_H: f32 = 24.0
+
+// ---- menus ----
+
+/// How wide the menu a control opens is; 0 leaves it to what is in it.
+pub fn menu_wide(msg: Msg) -> f32 {
+    match msg {
+        .Kinds | .ProjectMenu(_) | .TreeMenu(_) => 210.0
+        .OpenMenu => 240.0
+        .SortBy | .ShowOnly => 180.0
+        .Workspaces => 260.0
+        _ => 0.0
+    }
+}
+
+pub fn menu_high(menu: Menu) -> f32 {
+    let h: f32 = 8.0
+    for it in menu.items { h += (if it.line { 9.0 } else { 0.0 }) + (if it.head.is_empty() { 0.0 } else { 23.0 }) + (if menu.spaces { ROW_H + 2.0 } else { ROW_H }) }
+    if menu.ship { h += 20.0 }
+    if !menu.file.is_empty() { h += 53.0 }
+    if !menu.about.is_empty() { h += 30.0 + 15.0 * (menu.about.len() / 38 + 1).to_f32() }
+    h
+}
+
+/// A little under the pointer when it fits there, above it otherwise.
+pub fn menu_below(m: Model, h: f32) -> f32 {
+    let y: f32 = m.mouse_y + 14.0
+    if y + h <= m.win_h - 10.0 { y } else { std.num.max(m.mouse_y - h - 10.0, TITLE_H + 2.0) }
+}
+
+/// The left edge of a menu that belongs to a row of the sidebar.
+pub fn menu_side(m: Model) -> f32 { std.num.max(m.left_w + 8.0 - 48.0, 8.0) }
+
+priv fn menu_line(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.col(key, ui.Box { h: fixed(9.0), justify: .Center }) { mut v => v.rect("l", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(color) }) }) }
+}
+
+/// Whether agents start without asking, over the list of them.
+priv fn bypass_pill(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let on: bool = m.prefs.on("bypass_permissions")
+    let st = v.style(ui.Style { radius: 4.0, bg: .Some(if on { ui.Color.over_srgb(p.peek, p.warning, 0.14) } else { peek_soft(p) }), hover_bg: .Some(if on { ui.Color.over_srgb(p.peek, p.warning, 0.22) } else { peek_strong(p) }) })
+    v.row("bypass", ui.Box { w: .Hug, h: fixed(17.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Choose { key: "bypass_permissions", value: if on { "false" } else { "true" } })
+        v.describe_label(if on { "Bypass on" } else { "Bypass off" })
+        v.rect("d", ui.Box { w: fixed(5.0), h: fixed(5.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(if on { p.warning } else { p.faint }) }) })
+        v.text("t", if on { "bypass on" } else { "bypass off" }, ink(mut v, if on { p.warning } else { p.faint }, 10.0, ui.FACE_REGULAR))
+    }
+}
+
+/// A small button over the end of a menu's row.
+priv fn row_button(m: Model, p: Palette, mut v: ui.View<Msg>, key: str, icon: str, label: str, msg: Msg) {
+    v.row(key, ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 4.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        lucide(m, mut v, "i", icon, 16.0, 11.0, "f")
+    }
+}
+
+priv fn draw_menu(m: Model, p: Palette, menu: Menu, mut v: ui.View<Msg>) {
+    let h: f32 = menu_high(menu)
+    let wide: f32 = if menu.ship { std.num.max(m.right_w - 12.0, 200.0) } else if menu.wide > 0.0 { menu.wide } else { menu_w(menu) }
+    let x: f32 = std.num.max(std.num.min(menu.x, m.win_w - wide - 8.0), 8.0)
+    let y: f32 = std.num.max(std.num.min(if menu.ship { menu.y - h } else { menu.y }, m.win_h - h - 8.0), 8.0)
+    // The menu of the button that commits wears the button's colour.
+    let none = Git { changes: [], commits: [] }
+    let look: u64 = if menu.ship { m.ship_look(m.git.get_view(m.path) ?? none) } else { 0 }
+    let (face, on_face, tone) = ship_paint(p, look)
+    let on: ui.Color = if menu.ship { on_face } else { p.text }
+    let dim: ui.Color = if menu.ship { ui.Color.over_srgb(face, on_face, 0.55) } else { p.faint }
+    let over: ui.Color = if menu.ship { ui.Color.over_srgb(face, on_face, 0.12) } else { peek_strong(p) }
+    let row_h: f32 = if menu.spaces { ROW_H + 2.0 } else { ROW_H }
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.on_click(.MenuClose)
+        v.on_right_click(.MenuClose)
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            let ground: ui.StyleId = if menu.ship { v.style(ui.Style { overlay: true, radius: 8.0, bg: .Some(face), border_w: if look == 1 { 1.0 } else { 0.0 }, border: .Some(p.border), pad: ui.Insets.all(4.0), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: if p.dark { 0.3 } else { 0.12 }, clip_children: true, fade_enter: true, enter_dy: 5.0 }) } else { raised(mut v, p, 10.0, 3.0) }
+            v.col("box", ui.Box { w: fixed(wide), style: ground }) { mut v =>
+                let st = v.style(ui.Style { radius: if menu.spaces { 6.0 } else { 5.0 }, hover_bg: .Some(over), pressed_bg: .Some(over) })
+                if !menu.about.is_empty() {
+                    v.col("about", ui.Box { gap: 2.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 4.0 } }) { mut v =>
+                        v.text("t", menu.title, ink(mut v, p.text, 12.5, ui.FACE_BOLD))
+                        v.text_box("a", menu.about, .Fill, .Hug, prose(mut v, p.muted, 11.0, ui.FACE_REGULAR, 15.0))
+                    }
+                }
+                if !menu.file.is_empty() { menu_file(m, p, mut v, menu.file); menu_line(mut v, "file-l", peek_border(p)) }
+                for i in 0..menu.items.len() {
+                    let it = menu.items[i]
+                    if it.line { menu_line(mut v, "line$i", if menu.ship { over } else { peek_border(p) }) }
+                    if !it.head.is_empty() {
+                        v.row("head$i", ui.Box { h: fixed(23.0), align: .Center, pad: ui.Insets { left: if menu.spaces { 6.0 } else { 8.0 }, right: 8.0, top: 3.0 } }) { mut v =>
+                            v.text_box("t", it.head, .Fill, .Hug, ink(mut v, p.faint, if it.head == "Agents" { 10.5 } else { 11.0 }, ui.FACE_REGULAR))
+                            if it.head == "Agents" { bypass_pill(m, p, mut v) }
+                        }
+                    }
+                    if menu.ship && it.msg is .ShipTo(_) && (i == 0 || !(menu.items[i - 1].msg is .ShipTo(_))) { v.row("to", ui.Box { h: fixed(20.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => v.text("t", "The button ships to", ink(mut v, dim, 10.5, ui.FACE_REGULAR)) } }
+                    if menu.spaces && it.msg is .WorkspacePick(k) { space_row(m, p, i, k, it, st, mut v); continue }
+                    v.row_ix(i, ui.Box { h: fixed(row_h), gap: if it.tick { 6.0 } else { 8.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+                        v.on_click(.MenuPick(i))
+                        v.describe_label(it.label)
+                        if menu.ship && it.msg is .ShipTo(_) { if it.on { lucide(m, mut v, "on", "check", 14.0, 12.0, tone) } else { v.spacer("off", fixed(14.0), fixed(1.0)) } }
+                        if menu.ship { lucide(m, mut v, "i", it.icon, 14.0, 13.0, tone) }
+                        else if it.tick { if it.on { lucide(m, mut v, "on", "check", 12.0, 12.0, "t") } else { v.spacer("off", fixed(12.0), fixed(1.0)) } }
+                        else if it.icon.starts_with("pic:") { picture(m, mut v, "i", it.icon[4u64..it.icon.len()], 16.0) }
+                        else if !it.icon.is_empty() && !it.icon.is_ascii() { v.row("i", ui.Box { w: fixed(16.0), h: fixed(16.0), align: .Center, justify: .Center }) { mut v => v.text("e", it.icon, ink(mut v, p.text, 13.0, ui.FACE_REGULAR)) } }
+                        else if !it.icon.is_empty() { let pt: f32 = if it.msg is .New(_) { 14.0 } else { 13.0 }; symbol(m, mut v, "i", it.icon, pt, pt) }
+                        v.text_box("t", it.label, .Fill, .Hug, ink(mut v, on, if menu.spaces { 13.0 } else { 12.5 }, ui.FACE_REGULAR))
+                        if !it.after.is_empty() { lucide(m, mut v, "after", it.after, 14.0, 14.0, "i") }
+                        if !it.detail.is_empty() { v.text("d", it.detail, ink(mut v, dim, 11.0, ui.FACE_REGULAR)) }
+                        if it.on && !menu.ship && !it.tick { lucide(m, mut v, "on", "check", 13.0, 13.0, "a") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A workspace: its icon, how many projects it has, and on hover what can be done with one of your own.
+priv fn space_row(m: Model, p: Palette, i: u64, k: u64, it: MenuItem, st: ui.StyleId, mut v: ui.View<Msg>) {
+    let id: str = if k < m.workspaces.len() { m.workspaces[k].id.clone() } else { "" }
+    v.row_ix(i, ui.Box { h: fixed(ROW_H + 2.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+        let hovered: bool = v.hover_within(v.scope_id())
+        v.on_click(.MenuPick(i))
+        v.describe_label(it.label)
+        v.row("i", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, bg: if it.on { .Some(peek_strong(p)) } else { .None } }) }) { mut v =>
+            if !it.icon.is_ascii() { v.text("e", it.icon, ink(mut v, p.text, 13.0, ui.FACE_REGULAR)) } else { symbol(m, mut v, "l", it.icon, 13.0, 13.0) }
+        }
+        v.text_box("t", it.label, .Fill, .Hug, ink(mut v, p.text, 13.0, if it.on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
+        if it.on { lucide(m, mut v, "on", "check", 13.0, 13.0, "t") }
+        v.text("d", it.detail, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+        if k > 0 && hovered && !id.is_empty() {
+            row_button(m, p, mut v, "rename", "pencil", "Rename", .SpaceEdit { id: id.clone(), what: 1 })
+            row_button(m, p, mut v, "remove", "x", "Remove", .SpaceEdit { id, what: 3 })
+        }
+    }
+}
+
+// ---- what the agents are doing ----
+
+priv fn act_state(m: Model, t: Tab) -> u64 { if t.waits() { 1 } else if t.busy(m.now_ns) { 0 } else { 2 } }
+
+/// Every session, the one used last first; what it is doing never moves it.
+priv fn act_tabs(m: Model) -> Vec<u64> {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..m.tabs.len() { let t = m.tabs[i]; if !t.exited && t.agent.smart() { order.push((t.used, i)) } }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+    let out: Vec<u64> = []
+    for o in order { out.push(o.1) }
+    out
+}
+
+/// How many run, wait and are open.
+pub fn Model.act_counts(m: Model) -> (u64, u64, u64) {
+    let (run, wait, all): (u64, u64, u64) = (0, 0, 0)
+    for i in act_tabs(m) { all += 1; let s: u64 = act_state(m, m.tabs[i]); if s == 0 { run += 1 } else if s == 1 { wait += 1 } }
+    (run, wait, all)
+}
+
+/// The list shown: the one chosen while there is something in it, else the recent ones.
+pub fn Model.act_list(m: Model) -> u64 {
+    let (run, wait, all) = m.act_counts()
+    let there: bool = match m.acts.tab { 0 => run > 0, 1 => wait > 0, 2 => all > m.recents_most(), _ => false }
+    if there { m.acts.tab } else { 3 }
+}
+
+/// The rows of the list shown, each with the workspace it starts, when there are several.
+pub fn Model.act_rows(m: Model) -> Vec<(str, u64)> {
+    let list: u64 = m.act_list()
+    let picked: Vec<u64> = []
+    for i in act_tabs(m) { if list == 3 && picked.len() >= m.recents_most() { break }; if list > 1 || act_state(m, m.tabs[i]) == list { picked.push(i) } }
+    let out: Vec<(str, u64)> = []
+    if list == 3 { for i in picked { out.push(("", i)) }; return out }
+    let names: Vec<str> = []
+    for i in picked { let n: str = act_space(m, m.tabs[i].path); if !names.contains(n) { names.push(n) } }
+    for n in names {
+        let first: bool = names.len() > 1
+        for i in picked { if act_space(m, m.tabs[i].path) == n { out.push((if first { n.clone() } else { "" }, i)); first = false } }
+    }
+    out
+}
+
+/// The workspace a tab's project is in; the first one holds every project and says nothing.
+priv fn act_space(m: Model, path: str) -> str {
+    let at: str = project_path(path)
+    for k in 1..m.workspaces.len() { for pr in m.workspaces[k].projects { if pr.path == at { return m.workspaces[k].name.clone() } } }
+    "Other"
+}
+
+priv fn act_project(m: Model, path: str) -> Project {
+    let at: str = project_path(path)
+    for w in m.workspaces { for pr in w.projects { if pr.path == at { return pr.clone() } } }
+    Project { name: base_name(at), path: at }
+}
+
+/// The branch or folder a session works in, when that says more than its project.
+priv fn act_branch(m: Model, t: Tab, pr: Project) -> str {
+    let out: str = if t.cwd.is_empty() || t.cwd == pr.path { match m.git.get_view(pr.path) { .Some(g) if !g.branch.is_empty() => g.branch.clone(), _ => pr.branch.clone() } } else { base_name(t.cwd) }
+    for x in pr.trees { if x.path == t.cwd && !x.main { out = x.title.clone() } }
+    if out.lower() == pr.name.lower() { "" } else { out }
+}
+
+/// Where the list stands: under the pill, its left edge on it.
+pub fn Model.acts_at(m: Model) -> (f32, f32) {
+    let x: f32 = m.card().0 + (if m.strips() > 0 { 12.0 * m.strips().to_f32() } else { 16.0 }) + 26.0
+    (std.num.max(std.num.min(x, m.win_w - ACTS_W - 8.0), 8.0), TITLE_H / 2.0 + 11.0 + 6.0)
+}
+
+priv fn draw_acts(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let (left, top) = m.acts_at()
+    let list: u64 = m.act_list()
+    let rows = m.act_rows()
+    let (run, wait, all) = m.act_counts()
+    let body: f32 = 0.0
+    for r in rows { body += 46.0 + (if r.0.is_empty() { 0.0 } else { 25.0 }) }
+    if rows.is_empty() { body = 53.0 }
+    let most: f32 = std.num.max(m.win_h - TITLE_H - 40.0 - 48.0, 72.0)
+    v.stack("acts", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.on_click(.Activity)
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left, top } }) { mut v =>
+            v.col("box", ui.Box { w: fixed(ACTS_W), gap: 4.0, style: raised(mut v, p, 10.0, 4.0) }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("tabs", ui.Box { h: fixed(26.0), gap: 4.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                    act_tab(p, mut v, "Recent", std.num.min(all, m.recents_most()), 3, list)
+                    if run > 0 { act_tab(p, mut v, "Running", run, 0, list) }
+                    if wait > 0 { act_tab(p, mut v, "Waiting", wait, 1, list) }
+                    if all > m.recents_most() { act_tab(p, mut v, "Open", all, 2, list) }
+                }
+                rule(mut v, p, "line", 4.0)
+                let since: u64 = m.now_ns.saturating_sub(m.acts.slid_ns)
+                let part: f32 = if since >= SLID_NS { 1.0 } else { since.to_f32() / SLID_NS.to_f32() }
+                let rest: f32 = (1.0 - part) * (1.0 - part) * (1.0 - part)
+                v.scroll("list$list", ui.Box { h: fixed(std.num.min(body, most)) }) { mut v =>
+                    let dx: f32 = m.acts.dir * 28.0 * rest
+                    v.col("in", ui.Box { gap: 2.0, pad: ui.Insets { left: std.num.max(dx, 0.0), right: std.num.max(-dx, 0.0) }, style: v.style(ui.Style { opacity: 1.0 - 0.7 * rest }) }) { mut v =>
+                        if rows.is_empty() { v.row("none", ui.Box { h: fixed(53.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", match list { 0 => "Nothing is running.", 1 => "Nothing is waiting for you.", 2 => "No open terminals.", _ => "No sessions open." }, ink(mut v, p.faint, 13.0, ui.FACE_REGULAR)) } }
+                        for r in rows {
+                            if !r.0.is_empty() { v.row("ws${r.0}", ui.Box { h: fixed(23.0), align: .Center, pad: ui.Insets { left: 8.0, top: 4.0 } }) { mut v => v.text("t", r.0, ink(mut v, p.faint, 11.0, ui.FACE_MEDIUM)) } }
+                            act_row(m, p, m.tabs[r.1], mut v)
+                        }
+                    }
+                }
+            }
+        }
+        draw_said(m, p, left, mut v)
+    }
+}
+
+priv fn act_tab(p: Palette, mut v: ui.View<Msg>, label: str, n: u64, k: u64, list: u64) {
+    let on: bool = k == list
+    v.stack("t$k", ui.Box { w: .Hug, h: fixed(28.0) }) { mut v =>
+        v.on_click(.ActTab(k))
+        v.describe_label(label)
+        v.row("in", ui.Box { w: .Hug, h: fixed(26.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.text("l", label, v.style(ui.Style { color: .Some(if on { p.text } else { p.muted }), hover_color: .Some(p.text), inherit_hover: true, font: ui.Font.sized(12.0, ui.FACE_MEDIUM), text_trim: .Cap }))
+            v.text("n", "$n", ink(mut v, p.faint, 12.0, ui.FACE_MEDIUM))
+        }
+        if on {
+            let w: f32 = v.measure_text(label, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + v.measure_text("$n", ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 8.0
+            v.col("under", ui.Box { w: fixed(w + 8.0), h: fixed(28.0), justify: .End, pad: ui.Insets { left: 4.0, right: 4.0 } }) { mut v => v.rect("u", ui.Box { w: fixed(w), h: fixed(2.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.text) }) }) }
+            v.decorative()
+        }
+    }
+}
+
+priv fn act_row(m: Model, p: Palette, t: Tab, mut v: ui.View<Msg>) {
+    let pr = act_project(m, t.path)
+    let state: u64 = act_state(m, t)
+    let over: ui.Color = peek_strong(p)
+    v.stack("s${t.id}", ui.Box { h: fixed(44.0), style: v.style(ui.Style { radius: 7.0, clip_children: true, hover_bg: .Some(over), pressed_bg: .Some(over) }) }) { mut v =>
+        let hovered: bool = v.hover_within(v.scope_id())
+        v.on_click(.Go { path: project_path(t.path), tab: t.id })
+        v.describe_label(t.title)
+        v.row("in", ui.Box { h: fixed(44.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.stack("face", ui.Box { w: fixed(30.0), h: fixed(30.0) }) { mut v =>
+                v.row("a", ui.Box { w: fixed(30.0), h: fixed(30.0), pad: ui.Insets { left: 0.0, top: 2.0 } }) { mut v => avatar(m, p, mut v, pr, 26.0) }
+                v.col("b", ui.Box { w: fixed(30.0), h: fixed(32.0), justify: .End, align: .End }) { mut v =>
+                    v.row("r", ui.Box { w: fixed(15.0), h: fixed(15.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(if hovered { over } else { p.peek }) }) }) { mut v => agent_icon(m, mut v, "i", t.agent, 11.0) }
+                }
+            }
+            v.col("t", ui.Box {}) { mut v =>
+                v.row("top", ui.Box { h: fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+                    let w: f32 = std.num.min(v.measure_text(pr.name, ui.Font.sized(13.0, ui.FACE_BOLD)) + 1.0, 220.0)
+                    v.text_box("n", pr.name, fixed(w), .Hug, ink(mut v, p.text, 13.0, ui.FACE_BOLD))
+                    v.text_box("b", act_branch(m, t, pr), .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                }
+                fill_line(mut v, "s", t.title, p.muted, 12.5, ui.FACE_REGULAR)
+            }
+            v.row("d", ui.Box { w: fixed(18.0), h: fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                if state == 0 { ui.kit.spinner(mut v, "s", 14.0, p.muted) }
+                else if state == 1 { v.rect("w", ui.Box { w: fixed(8.0), h: fixed(8.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.warning) }) }) }
+            }
+        }
+        if hovered { over_end(mut v, over, 7.0) { mut v => icon_button(m, mut v, p, "x", "x", "Close session", 20.0, .Close(t.id)) } }
+        let id: u64 = t.id
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), |move e| match e.kind {
+            .Move => ui.Reply.Send(Msg.ActOver { id, y: e.rect.y })
+            _ => ui.Reply.Send(Msg.ActOut(id))
+        })
+    }
+}
+
+/// What the agent under the pointer said last, in a card beside the list.
+priv fn draw_said(m: Model, p: Palette, left: f32, mut v: ui.View<Msg>) {
+    if m.acts.over == 0 { return }
+    let w: f32 = 320.0
+    let x: f32 = if left + ACTS_W + 8.0 + w <= m.win_w - 8.0 { left + ACTS_W + 8.0 } else if left - 8.0 - w >= 8.0 { left - 8.0 - w } else { return }
+    let y: f32 = std.num.max(std.num.min(m.acts.y, m.win_h - 228.0), TITLE_H)
+    v.col("said", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("box", ui.Box { w: fixed(w), max_h: 220.0, gap: 6.0, style: raised(mut v, p, 10.0, 0.0), pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+            say_line(mut v, "h", "Last message", p.faint, 11.0, ui.FACE_REGULAR)
+            if !m.acts.read { v.row("r", ui.Box { h: fixed(19.0), gap: 8.0, align: .Center }) { mut v => ui.kit.spinner(mut v, "s", 12.0, p.muted); v.text("t", "Reading…", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) } }
+            else if m.acts.text.trim().is_empty() { say_line(mut v, "n", "Nothing to show yet.", p.faint, 12.0, ui.FACE_REGULAR) }
+            else { v.text_box("t", m.acts.text, .Fill, .Hug, prose(mut v, p.text, 12.0, ui.FACE_REGULAR, 17.4)) }
+        }
+    }
+}
+
+/// At most `most` letters, cut where a word ends.
+pub fn cut_words(text: str, most: u64) -> str {
+    let t: str = text.trim()
+    if t.len() <= most { return t }
+    let out: str = ""
+    for line in t.split("\n") {
+        let first: bool = true
+        for w in line.split(" ") {
+            if out.len() + w.len() + 1 > most { return "$out…" }
+            out = if first { if out.is_empty() { w.clone() } else { "$out\n$w" } } else { "$out $w" }
+            first = false
+        }
+    }
+    out
+}
+
+// ---- the search ----
+
+pub const SEARCH_KEY: str = "query"
+priv const FIND_W: f32 = 540.0
+priv const FIND_ROW: f32 = 32.0
+priv const FIND_HEAD: f32 = 30.0
+priv const BRANCH_W: f32 = 280.0
+
+/// The search field's identity, for giving it the keys.
+pub fn search_field() -> ui.Id { ui.Id.root().child("root").child("search").child("at").child("box").child("top").child(SEARCH_KEY) }
+pub fn search_list() -> ui.Id { ui.Id.root().child("root").child("search").child("at").child("box").child("list") }
+
+/// Where a row of the search is in its list, how high the list shows, and a point in it.
+pub fn Model.find_row(m: Model, list: Vec<Hit>, k: u64) -> (f32, f32) {
+    if m.picking { return (k.to_f32() * 26.0, ROW_H) }
+    let at: f32 = 6.0
+    let was: str = ""
+    for i in 0..list.len() {
+        if list[i].part != was { was = list[i].part.clone(); if i == k { return (at, FIND_HEAD + FIND_ROW) }; at += FIND_HEAD }
+        if i == k { return (at, FIND_ROW) }
+        at += FIND_ROW
+    }
+    (at, FIND_ROW)
+}
+
+/// Where the list is in the window, and how high.
+pub fn Model.find_box(m: Model, list: Vec<Hit>) -> ui.Rect {
+    if m.picking {
+        let h: f32 = if list.is_empty() { 37.0 } else { std.num.min(list.len().to_f32() * 26.0 - 2.0, 270.0) }
+        let foot: f32 = if m.basing || current(m).branch.is_empty() { 0.0 } else { 27.0 }
+        return ui.Rect.new(0.0, m.win_h - BOTTOM_H - 4.0 - foot - h, BRANCH_W, h)
+    }
+    let w: f32 = std.num.min(FIND_W, m.win_w - 32.0)
+    let all: f32 = 12.0
+    let was: str = ""
+    for h in list { if h.part != was { was = h.part.clone(); all += FIND_HEAD }; all += FIND_ROW }
+    if list.is_empty() { all = 65.0 }
+    let h: f32 = std.num.min(all, std.num.min(420.0, m.win_h - 64.0) - 70.0)
+    ui.Rect.new((m.win_w - w) / 2.0, (m.win_h - h - 70.0) / 2.0 - 8.0 + 42.0, w, h)
+}
+
+priv fn search_input(m: Model, p: Palette, mut v: ui.View<Msg>, words: str, pt: f32, h: f32, ground: ui.Color) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(2.0, 3.0), bg: .Some(ground), color: .Some(if m.query.value.is_empty() && m.query.marked_line.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.text), font: ui.Font.sized(pt, ui.FACE_REGULAR) })
+    v.text_field(SEARCH_KEY, words, m.query, ui.FieldSpec { h: fixed(h), style: st }, { move c => .Find(move c) })
+}
+
+priv fn draw_search(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let list = hits(m)
+    if m.picking { draw_branches(m, p, list, mut v) } else { draw_find(m, p, list, mut v) }
+}
+
+priv fn find_key(p: Palette, mut v: ui.View<Msg>, k: str, label: str) {
+    v.row(label, ui.Box { w: .Hug, h: fixed(18.0), gap: 4.0, align: .Center }) { mut v =>
+        v.row("k", ui.Box { w: .Hug, h: fixed(17.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(peek_soft(p)) }) }) { mut v => v.text("t", k, ink(mut v, p.muted, 11.0, ui.FACE_REGULAR)) }
+        v.text("l", label, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn draw_find(m: Model, p: Palette, list: Vec<Hit>, mut v: ui.View<Msg>) {
+    let r: ui.Rect = m.find_box(list)
+    v.stack("search", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if p.dark { 0.30 } else { 0.08 })) }) }) { mut v =>
+        v.on_click(.FindClose)
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left: r.x, top: r.y - 42.0 } }) { mut v =>
+            v.col("box", ui.Box { w: fixed(r.w), style: raised(mut v, p, 10.0, 0.0) }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("top", ui.Box { h: fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    lucide(m, mut v, "i", "search", 16.0, 16.0, "i")
+                    search_input(m, p, mut v, "Search connections, projects and files", 13.0, 26.0, p.peek)
+                }
+                rule(mut v, p, "line", 0.0)
+                v.scroll("list", ui.Box { h: fixed(r.h), pad: ui.Insets.all(6.0) }) { mut v =>
+                    if list.is_empty() { v.row("none", ui.Box { h: fixed(53.0), align: .Center, justify: .Center }) { mut v => v.text("t", if m.finding { "Searching files…" } else { "No matches" }, ink(mut v, p.faint, 13.0, ui.FACE_REGULAR)) } }
+                    let was: str = ""
+                    for i in 0..list.len() {
+                        let h = list[i]
+                        if h.part != was {
+                            was = h.part.clone()
+                            v.row("part${h.part}", ui.Box { h: fixed(FIND_HEAD), align: .Center, pad: ui.Insets { left: 10.0, top: 4.0 } }) { mut v => v.text("t", h.part, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR)) }
+                        }
+                        find_row_of(m, p, i, h, mut v)
+                    }
+                }
+                rule(mut v, p, "line2", 0.0)
+                v.row("foot", ui.Box { h: fixed(26.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    find_key(p, mut v, "↑↓", "navigate")
+                    find_key(p, mut v, "↵", "open")
+                    find_key(p, mut v, "esc", "close")
+                }
+            }
+        }
+    }
+}
+
+priv fn find_row_of(m: Model, p: Palette, i: u64, h: Hit, mut v: ui.View<Msg>) {
+    let on: bool = i == m.chosen
+    v.row_ix(i, ui.Box { h: fixed(FIND_ROW), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, bg: if on { .Some(ui.Color.over_srgb(p.peek, peek_ink(p), if p.dark { 0.06 } else { 0.048 })) } else { .None } }) }) { mut v =>
+        v.on_click(.FindPick(i))
+        v.describe_label(h.title)
+        if h.icon.is_empty() { agent_icon(m, mut v, "i", h.agent, 15.0) } else if h.icon.starts_with("lu:") || h.icon.starts_with("/") { picture(m, mut v, "i", h.icon, 15.0) } else { symbol(m, mut v, "i", h.icon, 15.0, 15.0) }
+        let w: f32 = std.num.min(v.measure_text(h.title, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0, FIND_W * 0.55)
+        v.text_box("t", h.title, fixed(w), .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+        v.text_box("d", h.detail, .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+        if on { lucide(m, mut v, "go", "corner-down-left", 13.0, 13.0, "f") }
+        v.on_input_masked(ui.InputMask.of(.Move), |move _e| ui.Reply.Send(Msg.FindAt(i)))
+    }
+}
+
+/// The branches, over the name in the bottom bar that opened them; the one in use is ticked.
+priv fn draw_branches(m: Model, p: Palette, list: Vec<Hit>, mut v: ui.View<Msg>) {
+    let r: ui.Rect = m.find_box(list)
+    let face = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let none = Git { changes: [], commits: [] }
+    let git = m.git.get_view(m.path) ?? none
+    let left: f32 = m.card().0 + 12.0 + 28.0 + v.measure_text(base_name(m.path), face) + 8.0 - 4.0
+    if m.basing { left += 30.0 + v.measure_text(git.branch, face) + 8.0 + (if git.late > 0 && git.base != git.branch { 32.0 } else { 0.0 }) }
+    let x: f32 = std.num.max(std.num.min(left, m.win_w - BRANCH_W - 8.0), 8.0)
+    let row = v.style(ui.Style { radius: 5.0, hover_bg: .Some(peek_strong(p)), pressed_bg: .Some(peek_strong(p)) })
+    v.stack("search", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.on_click(.FindClose)
+        v.col("at", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: x, bottom: BOTTOM_H - 4.0 } }) { mut v =>
+            v.col("box", ui.Box { w: fixed(BRANCH_W), gap: 2.0, style: raised(mut v, p, 10.0, 4.0) }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { h: fixed(22.0), align: .Center, pad: ui.Insets { left: 8.0, top: 4.0 } }) { mut v => v.text("t", if m.basing { "Merges into" } else { "Branch" }, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+                v.row("top", ui.Box { h: fixed(30.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(peek_soft(p)) }) }) { mut v =>
+                    lucide(m, mut v, "i", "search", 13.0, 13.0, "i")
+                    search_input(m, p, mut v, if m.basing { "Branch this merges into" } else { "Search branches" }, 13.0, 24.0, peek_soft(p))
+                }
+                v.scroll("list", ui.Box { h: fixed(r.h), gap: 2.0 }) { mut v =>
+                    if list.is_empty() { v.row("none", ui.Box { h: fixed(37.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", if git.branches.is_empty() { if git.branch.is_empty() { "Loading branches…" } else { "No branches yet" } } else { "No matching branch" }, ink(mut v, p.faint, 13.0, ui.FACE_REGULAR)) } }
+                    for i in 0..list.len() {
+                        let h = list[i]
+                        let here: bool = h.icon == "check"
+                        let st: ui.StyleId = if here || i == m.chosen && m.chose { v.style(ui.Style { radius: 5.0, bg: .Some(peek_strong(p)) }) } else { row }
+                        v.row_ix(i, ui.Box { h: fixed(ROW_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+                            v.on_click(.FindPick(i))
+                            v.describe_label(h.title)
+                            if here { lucide(m, mut v, "on", "check", 14.0, 13.0, "t") } else if h.icon == "plus" { lucide(m, mut v, "on", "plus", 14.0, 13.0, "i") } else { v.spacer("off", fixed(14.0), fixed(1.0)) }
+                            v.text_box("t", h.title, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                            if !m.basing && m.hub() is .Some(hub) { if hub.pull_of(h.title) is .Some(pull) { v.text("pr", "#${pull.number}", ink(mut v, p.accent, 11.0, ui.FACE_REGULAR)) } }
+                            if !h.detail.is_empty() { v.text("d", h.detail, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+                        }
+                    }
+                }
+                if !m.basing && !current(m).branch.is_empty() {
+                    rule(mut v, p, "line", 4.0)
+                    v.row("tree", ui.Box { h: fixed(ROW_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: row }) { mut v =>
+                        v.on_click(.TreeFrom(m.path.clone()))
+                        v.describe_label("New worktree")
+                        lucide(m, mut v, "i", "git-branch-plus", 13.0, 13.0, "i")
+                        v.text_box("t", "New worktree", .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                    }
+                }
+            }
+        }
+    }
+}

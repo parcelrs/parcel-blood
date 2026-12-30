@@ -1,0 +1,613 @@
+/// The file editor. It draws into a terminal pane with escape codes and reads what the pane would send to a
+/// program, so fonts, colours, pasting, the input method and the mouse are the terminal's own.
+namespace parcel
+
+/// One change: at this place `gone` was replaced by `came`.
+priv struct Step { row: u64, col: u64, gone: str, came: str, joins: bool = false }
+
+pub struct Editor {
+    path: str
+    lines: Vec<str>
+    /// The caret, `col` in bytes, and the other end of the selection.
+    row: u64 = 0
+    col: u64 = 0
+    from_row: u64 = 0
+    from_col: u64 = 0
+    /// The column the caret came from while it moves up and down.
+    want: Option<u64> = Option.None
+    top: u64 = 0
+    left: u64 = 0
+    rows: u64 = 24
+    cols: u64 = 80
+    past: Vec<Step> = []
+    future: Vec<Step> = []
+    /// How many steps were done when it was last saved; none when that can't be reached any more.
+    saved: Option<u64> = Option.Some(0)
+    /// Lines end as in the file.
+    crlf: bool = false
+    dark: bool = false
+    /// When the file was last changed, as far as is known here.
+    stamp: i64 = 0
+    /// The file changed under unsaved changes: the next save asks once more.
+    clash: bool = false
+    note: str = ""
+    finding: bool = false
+    query: str = ""
+    /// The start of a code or a letter whose rest hasn't come yet.
+    held: Vec<u8> = []
+    pasting: bool = false
+    pasted: Vec<u8> = []
+}
+
+priv const TAB: u64 = 4
+
+pub fn Editor.open(path: str, text: str, row: u64) -> Editor {
+    let crlf: bool = text.contains("\r\n")
+    let e = Editor { path: path.clone(), lines: (if crlf { std.text.replace(text, "\r\n", "\n") } else { text.clone() }).split("\n"), crlf }
+    if e.lines.is_empty() { e.lines.push("") }
+    e.row = std.num.min(row, e.lines.len() - 1)
+    e.from_row = e.row
+    e.top = e.row.saturating_sub(8)
+    e
+}
+
+pub fn Editor.text(e: Editor) -> str { std.text.join(e.lines, if e.crlf { "\r\n" } else { "\n" }) }
+
+pub fn Editor.changed(e: Editor) -> bool { e.saved != .Some(e.past.len()) }
+
+pub fn Editor.was_saved(mut e: Editor, stamp: i64) {
+    e.saved = .Some(e.past.len())
+    e.stamp = stamp
+    e.clash = false
+    e.note = "Saved"
+    // What is typed next is a step of its own, so undo can come back to the saved text.
+    if !e.past.is_empty() { let k: u64 = e.past.len() - 1; e.past[k].joins = false }
+}
+
+/// The file has other text now, and nothing here is lost by showing it.
+pub fn Editor.reload(mut e: Editor, text: str, stamp: i64) {
+    let fresh = Editor.open(e.path, text, 0)
+    e.lines = fresh.lines.clone()
+    e.crlf = fresh.crlf
+    e.past = []
+    e.future = []
+    e.saved = .Some(0)
+    e.stamp = stamp
+    e.clash = false
+    e.row = std.num.min(e.row, e.lines.len() - 1)
+    e.col = std.text.floor_char_boundary(e.lines[e.row], std.num.min(e.col, e.lines[e.row].len()))
+    e.from_row = e.row
+    e.from_col = e.col
+}
+
+priv fn width_at(line: str, col: u64) -> u64 {
+    let w: u64 = 0
+    let at: u64 = 0
+    while at < col && at < line.len() {
+        let next: u64 = std.text.next_grapheme(line, at)
+        w += if line.byte(at) == 9u8 { TAB - w % TAB } else { std.num.max(std.text.str_width_range(line, at, next), 1) }
+        at = next
+    }
+    w
+}
+
+/// The byte under the display column `want`.
+priv fn byte_at(line: str, want: u64) -> u64 {
+    let w: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let next: u64 = std.text.next_grapheme(line, at)
+        let step: u64 = if line.byte(at) == 9u8 { TAB - w % TAB } else { std.num.max(std.text.str_width_range(line, at, next), 1) }
+        if w + step > want { return if want - w > step / 2 { next } else { at } }
+        w += step
+        at = next
+    }
+    line.len()
+}
+
+/// The selection, its start first.
+priv fn Editor.span(e: Editor) -> (u64, u64, u64, u64) {
+    if e.from_row < e.row || (e.from_row == e.row && e.from_col <= e.col) { (e.from_row, e.from_col, e.row, e.col) } else { (e.row, e.col, e.from_row, e.from_col) }
+}
+
+pub fn Editor.selected(e: Editor) -> str {
+    let (r0, c0, r1, c1) = e.span()
+    e.between(r0, c0, r1, c1)
+}
+
+priv fn Editor.between(e: Editor, r0: u64, c0: u64, r1: u64, c1: u64) -> str {
+    if r0 == r1 { return e.lines[r0][c0..c1].clone() }
+    let parts: Vec<str> = [e.lines[r0][c0..e.lines[r0].len()].clone()]
+    for r in (r0 + 1)..r1 { parts.push(e.lines[r].clone()) }
+    parts.push(e.lines[r1][0u64..c1].clone())
+    std.text.join(parts, "\n")
+}
+
+/// Puts `came` where the text from one place to the other was; the caret goes to its end.
+priv fn Editor.swap(mut e: Editor, r0: u64, c0: u64, r1: u64, c1: u64, came: str) {
+    let head: str = e.lines[r0][0u64..c0].clone()
+    let tail: str = e.lines[r1][c1..e.lines[r1].len()].clone()
+    let parts = came.split("\n")
+    let last: u64 = parts.len() - 1
+    e.row = r0 + last
+    e.col = if last == 0 { c0 + came.len() } else { parts[last].len() }
+    if last == 0 && r0 == r1 { e.lines[r0] = "$head$came$tail" }
+    else {
+        let after: Vec<str> = e.lines.slice(r1 + 1, e.lines.len())
+        e.lines.truncate(r0)
+        for i in 0..=last { e.lines.push("${if i == 0 { head } else { "" }}${parts[i]}${if i == last { tail } else { "" }}") }
+        e.lines.append_move(move after)
+    }
+    e.from_row = e.row
+    e.from_col = e.col
+    e.want = .None
+}
+
+/// Replaces the selection. Letters typed one after another are one step to undo.
+pub fn Editor.put(mut e: Editor, came: str) {
+    let (r0, c0, r1, c1) = e.span()
+    let gone: str = e.between(r0, c0, r1, c1)
+    if gone.is_empty() && came.is_empty() { return }
+    let step: u64 = e.past.len()
+    // A step done after going back makes the text that was saved unreachable.
+    if e.saved is .Some(s) { if s > step { e.saved = .None } }
+    e.future = []
+    let one: bool = gone.is_empty() && came != "\n" && std.text.char_count(came) == 1
+    let joined: bool = false
+    if one && step > 0 {
+        let p: u64 = step - 1
+        if e.past[p].joins && e.past[p].row == r0 && e.past[p].col + e.past[p].came.len() == c0 {
+            let was: str = e.past[p].came.clone()
+            // A new word is a new step.
+            if !(was.ends_with(" ") && came != " ") { e.past[p].came = "$was$came"; joined = true }
+        }
+    }
+    if !joined { e.past.push(Step { row: r0, col: c0, gone, came: came.clone(), joins: one }) }
+    e.swap(r0, c0, r1, c1, came)
+    e.note = ""
+}
+
+priv fn end_of(row: u64, col: u64, text: str) -> (u64, u64) {
+    let parts = text.split("\n")
+    let last: u64 = parts.len() - 1
+    (row + last, if last == 0 { col + text.len() } else { parts[last].len() })
+}
+
+pub fn Editor.undo(mut e: Editor) {
+    let .Some(s) = e.past.try_pop() else { return }
+    let (r, c) = end_of(s.row, s.col, s.came)
+    e.swap(s.row, s.col, r, c, s.gone)
+    e.future.push(Step { row: s.row, col: s.col, gone: s.gone.clone(), came: s.came.clone() })
+    e.note = ""
+}
+
+pub fn Editor.redo(mut e: Editor) {
+    let .Some(s) = e.future.try_pop() else { return }
+    let (r, c) = end_of(s.row, s.col, s.gone)
+    e.swap(s.row, s.col, r, c, s.came)
+    e.past.push(Step { row: s.row, col: s.col, gone: s.gone.clone(), came: s.came.clone() })
+    e.note = ""
+}
+
+pub fn Editor.select_all(mut e: Editor) {
+    e.from_row = 0
+    e.from_col = 0
+    e.row = e.lines.len() - 1
+    e.col = e.lines[e.row].len()
+}
+
+priv fn is_word(b: u8) -> bool { b >= 128u8 || b == 95u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+priv fn Editor.step_left(mut e: Editor, word: bool) {
+    if e.col == 0 { if e.row > 0 { e.row -= 1; e.col = e.lines[e.row].len() }; return }
+    let line: str = e.lines[e.row].clone()
+    if !word { e.col = std.text.prev_grapheme(line, e.col); return }
+    while e.col > 0 && !is_word(line.byte(e.col - 1)) { e.col -= 1 }
+    while e.col > 0 && is_word(line.byte(e.col - 1)) { e.col -= 1 }
+}
+
+priv fn Editor.step_right(mut e: Editor, word: bool) {
+    let line: str = e.lines[e.row].clone()
+    if e.col >= line.len() { if e.row + 1 < e.lines.len() { e.row += 1; e.col = 0 }; return }
+    if !word { e.col = std.text.next_grapheme(line, e.col); return }
+    while e.col < line.len() && !is_word(line.byte(e.col)) { e.col += 1 }
+    while e.col < line.len() && is_word(line.byte(e.col)) { e.col += 1 }
+}
+
+/// A move by name: "left", "right", "up", "down", "home", "end", "pgup", "pgdn", "top", "bottom", "wleft", "wright".
+pub fn Editor.go(mut e: Editor, how: str, keep: bool) {
+    let (r0, c0, r1, c1) = e.span()
+    let some: bool = r0 != r1 || c0 != c1
+    let up: bool = how == "up" || how == "pgup"
+    if up || how == "down" || how == "pgdn" {
+        let want: u64 = e.want ?? width_at(e.lines[e.row], e.col)
+        let by: u64 = if how == "up" || how == "down" { 1 } else { std.num.max(e.view_rows(), 2) - 1 }
+        if up && e.row == 0 { e.col = 0 } else if !up && e.row + 1 == e.lines.len() { e.col = e.lines[e.row].len() }
+        else {
+            e.row = if up { e.row.saturating_sub(by) } else { std.num.min(e.row + by, e.lines.len() - 1) }
+            e.col = byte_at(e.lines[e.row], want)
+        }
+        e.want = .Some(want)
+    } else {
+        e.want = .None
+        match how {
+            "left" => if some && !keep { e.row = r0; e.col = c0 } else { e.step_left(false) }
+            "right" => if some && !keep { e.row = r1; e.col = c1 } else { e.step_right(false) }
+            "wleft" => e.step_left(true)
+            "wright" => e.step_right(true)
+            "home" => {
+                // To the first letter, then to the edge.
+                let line: str = e.lines[e.row].clone()
+                let ink: u64 = 0
+                while ink < line.len() && (line.byte(ink) == 32u8 || line.byte(ink) == 9u8) { ink += 1 }
+                e.col = if e.col == ink { 0 } else { ink }
+            }
+            "end" => e.col = e.lines[e.row].len()
+            "top" => { e.row = 0; e.col = 0 }
+            "bottom" => { e.row = e.lines.len() - 1; e.col = e.lines[e.row].len() }
+            _ => {}
+        }
+    }
+    if !keep { e.from_row = e.row; e.from_col = e.col }
+    // What is typed after a move is a step of its own.
+    if !e.past.is_empty() { let k: u64 = e.past.len() - 1; e.past[k].joins = false }
+}
+
+priv fn Editor.erase(mut e: Editor, how: str) {
+    let (r0, c0, r1, c1) = e.span()
+    if r0 == r1 && c0 == c1 { e.go(how, true) }
+    e.put("")
+}
+
+/// Goes to the next place with the words looked for, from the caret on and round again.
+pub fn Editor.find(mut e: Editor, back: bool, here: bool) {
+    if e.query.is_empty() { e.note = ""; return }
+    let q: str = e.query.lower()
+    let (r0, c0, r1, c1) = e.span()
+    let n: u64 = e.lines.len()
+    for k in 0..=n {
+        let r: u64 = if back { (r0 + n * 2 - k) % n } else { ((if here { r0 } else { r1 }) + k) % n }
+        let low: str = e.lines[r].lower()
+        // Letters whose small form has another length would point beside the word.
+        if low.len() != e.lines[r].len() { low = e.lines[r].clone() }
+        let hit: Option<u64> = .None
+        let at: u64 = 0
+        while (try std.text.find_from(low, q, at)).ok() is .Some(p) {
+            let good: bool = if k > 0 { true } else if back { p < c0 } else if here { p >= c0 } else { p >= c1 }
+            if good { hit = .Some(p); if !back { break } }
+            at = p + 1
+            while at < low.len() && !std.text.is_char_boundary(low, at) { at += 1 }
+            if at >= low.len() { break }
+        }
+        if hit is .Some(p) {
+            e.from_row = r
+            e.from_col = p
+            e.row = r
+            e.col = p + q.len()
+            e.note = ""
+            return
+        }
+    }
+    e.note = "Not found"
+}
+
+/// The lines that fit over the bottom line.
+pub fn Editor.view_rows(e: Editor) -> u64 { std.num.max(e.rows, 2) - 1 }
+priv fn Editor.gutter(e: Editor) -> u64 { "${e.lines.len()}".len() + 2 }
+
+/// The view follows the caret.
+priv fn Editor.follow(mut e: Editor) {
+    let h: u64 = e.view_rows()
+    if e.row < e.top { e.top = e.row }
+    if e.row >= e.top + h { e.top = e.row + 1 - h }
+    let w: u64 = std.num.max(e.cols.saturating_sub(e.gutter()), 4)
+    let x: u64 = width_at(e.lines[e.row], e.col)
+    if x < e.left { e.left = x.saturating_sub(8) }
+    if x >= e.left + w { e.left = (x + 9).saturating_sub(w) }
+}
+
+/// What the pane sends for keys, the mouse and pasted text. True when something is to be drawn.
+pub fn Editor.input(mut e: Editor, bytes: [u8]) -> bool {
+    let all: Vec<u8> = std.mem.take(mut e.held)
+    all.push_bytes(bytes)
+    let i: u64 = 0
+    let moved: bool = false
+    while i < all.len() {
+        let b: u8 = all[i]
+        if e.pasting {
+            // Up to the code that ends it.
+            if b == 27u8 {
+                if all.len() - i < 6 { break }
+                if all[i + 1] == 91u8 && all[i + 2] == 50u8 && all[i + 3] == 48u8 && all[i + 4] == 49u8 && all[i + 5] == 126u8 {
+                    e.pasting = false
+                    i += 6
+                    let raw: Vec<u8> = std.mem.take(mut e.pasted)
+                    let text: str = std.text.replace(std.text.replace(std.text.from_utf8_lossy(raw.view_of()), "\r\n", "\n"), "\r", "\n")
+                    if e.finding { e.query = "${e.query}${text.split("\n")[0]}"; e.find(false, true) } else { e.put(text) }
+                    moved = true
+                    continue
+                }
+            }
+            e.pasted.push(b)
+            i += 1
+            continue
+        }
+        if b == 27u8 {
+            if i + 1 >= all.len() { if e.finding { e.finding = false; e.note = ""; moved = true }; i += 1; continue }
+            let c: u8 = all[i + 1]
+            if c == 91u8 || c == 79u8 {
+                let k: u64 = i + 2
+                while k < all.len() && (all[k] < 64u8 || all[k] > 126u8) { k += 1 }
+                if k >= all.len() { break }
+                let args: str = std.text.from_utf8_lossy(all.view_range(i + 2, k))
+                if e.code(args, all[k]) { moved = true }
+                i = k + 1
+                continue
+            }
+            // ⌥ with a key.
+            match c {
+                98u8 => e.go("wleft", false)
+                102u8 => e.go("wright", false)
+                127u8 | 8u8 => e.erase("wleft")
+                100u8 => e.erase("wright")
+                _ => {}
+            }
+            moved = true
+            i += 2
+            continue
+        }
+        if b < 32u8 || b == 127u8 {
+            if e.finding {
+                if b == 13u8 { e.find(false, false) }
+                else if b == 127u8 && !e.query.is_empty() { e.query = e.query[0u64..std.text.prev_grapheme(e.query, e.query.len())].clone(); e.find(false, true) }
+            } else {
+                match b {
+                    13u8 | 10u8 => {
+                        // The next line starts under the last one's first letter.
+                        let line: str = e.lines[e.row].clone()
+                        let k: u64 = 0
+                        while k < e.col && k < line.len() && (line.byte(k) == 32u8 || line.byte(k) == 9u8) { k += 1 }
+                        e.put("\n${line[0u64..k]}")
+                    }
+                    9u8 => e.indent()
+                    127u8 | 8u8 => e.erase("left")
+                    4u8 => e.erase("right")
+                    1u8 => e.go("home", false)
+                    5u8 => e.go("end", false)
+                    21u8 => e.erase("home")
+                    11u8 => e.erase("end")
+                    _ => {}
+                }
+            }
+            moved = true
+            i += 1
+            continue
+        }
+        // A letter, all of its bytes at once.
+        let size: u64 = if b < 128u8 { 1 } else if b < 224u8 { 2 } else if b < 240u8 { 3 } else { 4 }
+        if i + size > all.len() { break }
+        let ch: str = std.text.from_utf8_lossy(all.view_range(i, i + size))
+        if e.finding { e.query = "${e.query}$ch"; e.find(false, true) } else { e.put(ch) }
+        moved = true
+        i += size
+    }
+    if i < all.len() { e.held.push_bytes(all.view_range(i, all.len())) }
+    moved
+}
+
+/// Tab: lines that are selected move right together; else spaces, or a tab where the file uses tabs.
+priv fn Editor.indent(mut e: Editor) {
+    let tabs: bool = false
+    let two: bool = false
+    for i in 0..std.num.min(e.lines.len(), 400) {
+        if e.lines[i].starts_with("\t") { tabs = true; break }
+        if e.lines[i].starts_with("  ") && !e.lines[i].starts_with("   ") { two = true }
+    }
+    let unit: str = if tabs { "\t" } else if two { "  " } else { "    " }
+    let (r0, _, r1, c1) = e.span()
+    if r0 == r1 { e.put(unit); return }
+    let last: u64 = if c1 == 0 { r1 - 1 } else { r1 }
+    e.shift(r0, last, unit, true)
+}
+
+/// Moves whole lines right or left, as one step.
+priv fn Editor.shift(mut e: Editor, r0: u64, r1: u64, unit: str, right: bool) {
+    let out: Vec<str> = []
+    for r in r0..=r1 {
+        let line: str = e.lines[r].clone()
+        if right { out.push(if line.is_empty() { line } else { "$unit$line" }) }
+        else {
+            let k: u64 = 0
+            if line.starts_with("\t") { k = 1 } else { while k < std.num.min(line.len(), 4) && line.byte(k) == 32u8 { k += 1 } }
+            out.push(line[k..line.len()].clone())
+        }
+    }
+    e.from_row = r0
+    e.from_col = 0
+    e.row = r1
+    e.col = e.lines[r1].len()
+    e.put(std.text.join(out, "\n"))
+    e.from_row = r0
+    e.from_col = 0
+}
+
+/// A code after ESC [ : arrows and their friends, the mouse, the start of pasted text.
+priv fn Editor.code(mut e: Editor, args: str, last: u8) -> bool {
+    if args.starts_with("<") { return e.mouse(args[1u64..args.len()].clone(), last == 77u8) }
+    let f = args.split(";")
+    let mods: u64 = if f.len() > 1 { (std.num.parse_u64(f[1].split(":")[0]) ?? 1).saturating_sub(1) } else { 0 }
+    let shift: bool = mods % 2 == 1
+    let word: bool = mods / 2 % 2 == 1 || mods / 4 % 2 == 1
+    match last {
+        65u8 => if e.finding { e.find(true, false) } else { e.go("up", shift) }
+        66u8 => if e.finding { e.find(false, false) } else { e.go("down", shift) }
+        67u8 => e.go(if word { "wright" } else { "right" }, shift)
+        68u8 => e.go(if word { "wleft" } else { "left" }, shift)
+        72u8 => e.go("home", shift)
+        70u8 => e.go("end", shift)
+        90u8 => { let (r0, _, r1, c1) = e.span(); e.shift(r0, if r1 > r0 && c1 == 0 { r1 - 1 } else { r1 }, "", false) }
+        126u8 => match f[0] {
+            "1" | "7" => e.go("home", shift)
+            "4" | "8" => e.go("end", shift)
+            "3" => e.erase("right")
+            "5" => e.go("pgup", shift)
+            "6" => e.go("pgdn", shift)
+            "200" => { e.pasting = true; e.pasted = [] }
+            _ => return false
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn Editor.mouse(mut e: Editor, args: str, down: bool) -> bool {
+    let f = args.split(";")
+    if f.len() < 3 { return false }
+    let b: u64 = std.num.parse_u64(f[0]) ?? 0
+    let x: u64 = (std.num.parse_u64(f[1]) ?? 1).saturating_sub(1)
+    let y: u64 = (std.num.parse_u64(f[2]) ?? 1).saturating_sub(1)
+    if b >= 64 {
+        let far: u64 = e.lines.len().saturating_sub(e.view_rows())
+        e.top = if b % 2 == 0 { e.top.saturating_sub(3) } else { std.num.min(e.top + 3, std.num.max(far, e.top)) }
+        return true
+    }
+    if !down || b % 4 != 0 { return false }
+    let drag: bool = b / 32 % 2 == 1
+    let keep: bool = drag || b / 4 % 2 == 1
+    // Dragged past an edge it goes on by a line.
+    let r: u64 = if drag && y == 0 { e.top.saturating_sub(1) } else { e.top + y }
+    e.row = std.num.min(r, e.lines.len() - 1)
+    e.col = byte_at(e.lines[e.row], e.left + x.saturating_sub(e.gutter()))
+    e.want = .None
+    if !keep { e.from_row = e.row; e.from_col = e.col }
+    if !e.past.is_empty() { let k: u64 = e.past.len() - 1; e.past[k].joins = false }
+    true
+}
+
+/// Two clicks take the word, three the line.
+pub fn Editor.widen(mut e: Editor, line: bool) {
+    if line { e.from_row = e.row; e.from_col = 0; e.col = e.lines[e.row].len(); return }
+    let text: str = e.lines[e.row].clone()
+    let a: u64 = e.col
+    let b: u64 = e.col
+    while a > 0 && is_word(text.byte(a - 1)) { a -= 1 }
+    while b < text.len() && is_word(text.byte(b)) { b += 1 }
+    e.from_row = e.row
+    e.from_col = a
+    e.col = b
+}
+
+priv fn keyword(w: str) -> bool {
+    match w {
+        "fn" | "let" | "const" | "var" | "if" | "else" | "for" | "while" | "loop" | "match" | "switch" | "case" | "return" | "break" | "continue" | "struct" | "enum" | "impl" | "trait" | "type" | "interface" | "class" | "extends" | "implements" | "new" | "pub" | "public" | "private" | "protected" | "static" | "function" | "def" | "import" | "from" | "export" | "default" | "use" | "mod" | "mut" | "async" | "await" | "try" | "catch" | "finally" | "throw" | "throws" | "in" | "of" | "as" | "is" | "not" | "and" | "or" | "None" | "null" | "nil" | "true" | "false" | "True" | "False" | "self" | "this" | "super" | "do" | "end" | "then" | "fi" | "done" | "echo" | "func" | "guard" | "where" | "package" | "namespace" | "namespaceof" | "void" | "undefined" | "typeof" | "with" | "yield" | "lambda" | "pass" | "raise" | "except" | "elif" | "foreach" | "abstract" | "final" | "override" | "SELECT" | "FROM" | "WHERE" | "INSERT" | "UPDATE" | "DELETE" | "CREATE" | "TABLE" => true
+        _ => false
+    }
+}
+
+/// How `#` is read: a comment in scripts and settings, a sign elsewhere.
+priv fn hashes(path: str) -> bool {
+    for end in [".py", ".sh", ".zsh", ".bash", ".rb", ".toml", ".yml", ".yaml", ".conf", ".ini", ".env", ".gitignore", "Makefile", "Dockerfile", ".pl", ".r"] { if path.ends_with(end) { return true } }
+    false
+}
+
+/// The colour of each byte of a line: 0 plain, 1 comment, 2 text in quotes, 3 number, 4 word of the language.
+pub fn paint_line(line: str, path: str) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.zeroed_u8(line.len())
+    let prose: bool = path.ends_with(".md") || path.ends_with(".txt")
+    if prose || line.len() > 4000 { return out }
+    let hash: bool = hashes(path)
+    let i: u64 = 0
+    while i < line.len() {
+        let b: u8 = line.byte(i)
+        let next: u8 = if i + 1 < line.len() { line.byte(i + 1) } else { 0u8 }
+        let before: u8 = if i > 0 { line.byte(i - 1) } else { 32u8 }
+        let dashes: bool = b == 45u8 && next == 45u8 && (path.ends_with(".sql") || path.ends_with(".lua"))
+        if (b == 47u8 && (next == 47u8 || next == 42u8) && before != 58u8) || (hash && b == 35u8 && (before == 32u8 || before == 9u8)) || dashes || (b == 42u8 && line[0u64..i].trim().is_empty()) {
+            let end: u64 = line.len()
+            if b == 47u8 && next == 42u8 { if (try std.text.find_from(line, "*/", i + 2)).ok() is .Some(p) { end = p + 2 } }
+            for k in i..end { out[k] = 1u8 }
+            i = end
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            let k: u64 = i + 1
+            while k < line.len() && line.byte(k) != b { k += if line.byte(k) == 92u8 { 2 } else { 1 } }
+            // One that never closes is an apostrophe.
+            if k < line.len() { for j in i..=k { out[j] = 2u8 }; i = k + 1; continue }
+            i += 1
+            continue
+        }
+        if is_word(b) {
+            let k: u64 = i
+            while k < line.len() && is_word(line.byte(k)) { k += 1 }
+            let kind: u8 = if b >= 48u8 && b <= 57u8 { 3u8 } else if keyword(line[i..k]) { 4u8 } else { 0u8 }
+            for j in i..k { out[j] = kind }
+            i = k
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// Everything on screen, as the codes that draw it.
+pub fn Editor.draw(mut e: Editor, follow: bool) -> str {
+    if follow { e.follow() }
+    let gut: u64 = e.gutter()
+    let wide: u64 = e.cols.saturating_sub(gut)
+    let (r0, c0, r1, c1) = e.span()
+    let ink: [str; 5] = if e.dark { ["39", "38;2;120;124;135", "38;2;152;195;121", "38;2;209;154;102", "38;2;198;140;230"] } else { ["39", "38;2;140;144;155", "38;2;50;130;60", "38;2;170;90;20", "38;2;140;50;170"] }
+    let sel: str = if e.dark { "48;2;52;66;96" } else { "48;2;200;218;250" }
+    let faint: str = if e.dark { "38;2;95;98;108" } else { "38;2;170;173;182" }
+    // Text pasted comes marked, the mouse is told while a button is down, and lines don't fold.
+    let out: Vec<u8> = []
+    out.push_str("\x1b[?25l\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?7l\x1b[6 q")
+    for y in 0..e.view_rows() {
+        let r: u64 = e.top + y
+        out.push_str("\x1b[${y + 1};1H\x1b[0m")
+        if r < e.lines.len() {
+            let num: str = "${r + 1}"
+            out.push_str("\x1b[${if r == e.row { "39" } else { faint }}m${std.text.repeat(" ", gut - 1 - num.len())}$num ")
+            let line = e.lines[r]
+            let kinds: Vec<u8> = paint_line(line, e.path)
+            let w: u64 = 0
+            let at: u64 = 0
+            let now: u8 = 255u8
+            let lit: bool = false
+            while at < line.len() && w < e.left + wide {
+                let next: u64 = std.text.next_grapheme(line, at)
+                let tab: bool = line.byte(at) == 9u8
+                let step: u64 = if tab { TAB - w % TAB } else { std.num.max(std.text.str_width_range(line, at, next), 1) }
+                if w >= e.left && w + step <= e.left + wide {
+                    let on: bool = (r > r0 || (r == r0 && at >= c0)) && (r < r1 || (r == r1 && at < c1))
+                    if kinds[at] != now || on != lit {
+                        out.push_str("\x1b[0;${ink[kinds[at].to_u64()]}m")
+                        if on { out.push_str("\x1b[${sel}m") }
+                        now = kinds[at]
+                        lit = on
+                    }
+                    // Signs that would steer the terminal show as a dot.
+                    if tab { out.push_str(std.text.repeat(" ", step)) } else if line.byte(at) < 32u8 || line.byte(at) == 127u8 { out.push_str("·") } else { out.push_str(line[at..next]) }
+                }
+                w += step
+                at = next
+            }
+            // An empty line in the selection shows that it is taken.
+            if r >= r0 && r < r1 && w >= e.left && w < e.left + wide { out.push_str("\x1b[0;${sel}m ") }
+        }
+        out.push_str("\x1b[0m\x1b[K")
+    }
+    out.push_str("\x1b[${e.rows};1H\x1b[0;${faint}m ")
+    let foot: str = if e.finding { "Find: ${e.query}" } else { "Line ${e.row + 1}, column ${std.text.char_count(e.lines[e.row][0u64..e.col]) + 1}" }
+    if !e.note.is_empty() { foot = "$foot  ·  ${e.note}" }
+    else if e.finding { foot = "$foot    ↩ next   ↑ previous   Esc close" }
+    else if e.changed() { foot = "$foot  ·  not saved   ⌘S save" }
+    out.push_str(foot)
+    out.push_str("\x1b[0m\x1b[K")
+    let x: u64 = width_at(e.lines[e.row], e.col)
+    if e.finding { out.push_str("\x1b[${e.rows};${8 + std.text.str_width(e.query)}H\x1b[?25h") }
+    else if e.row >= e.top && e.row < e.top + e.view_rows() && x >= e.left && x <= e.left + wide {
+        out.push_str("\x1b[${e.row - e.top + 1};${gut + x - e.left + 1}H\x1b[?25h")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

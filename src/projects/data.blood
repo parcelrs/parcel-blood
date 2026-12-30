@@ -1,0 +1,909 @@
+/// Workspaces and projects, taken from the Rust Parcel's `state.json`. Read only: nothing here writes to it.
+namespace parcel
+
+pub struct Project {
+    name: str
+    path: str
+    branch: str = ""
+    /// Its own picture, or the logo of what it is built with; empty shows a letter.
+    icon: str = ""
+    logo: bool = false
+    /// When it was last used, in seconds since 1970; 0 when unknown.
+    used: u64 = 0
+    /// Its Git worktrees, the main folder first; empty when it has only that one.
+    trees: Vec<Tree> = []
+    /// Its goal, when it has one.
+    goal: Option<Goal> = Option.None
+}
+
+/// A folder of the same repository with another branch in it.
+pub struct Tree { path: str, title: str, main: bool = false, branch: str = "" }
+
+/// What `.parcel/goal.md` says: its title and how many of its steps are done.
+pub struct Goal { title: str, done: u64 = 0, steps: u64 = 0, reached: bool = false, due: str = "" }
+
+/// A folder inside a project with something to build or run in it.
+pub struct App { path: str, name: str, kind: str, icon: str }
+
+/// `how` is its sort, by the other Parcel's names: "Manual" (as the folders were added, `base`), "Own" (as they were
+/// dragged, `own`), "RecentActivity" or "Name".
+pub struct Workspace { id: str = "", name: str, icon: str = "", projects: Vec<Project>, how: str = "Manual", base: Vec<str> = [], own: Vec<str> = [], folders: Vec<str> = [] }
+
+/// Puts the projects in the order the workspace is sorted by.
+pub fn Workspace.arrange(mut w: Workspace) {
+    let list: Vec<Project> = in_order(w.projects, w.base)
+    if w.how == "RecentActivity" { list = by_use(move list) }
+    else if w.how == "Name" { list.sort_by { a, b => std.text.cmp(a.name.lower(), b.name.lower()) } }
+    else if w.how == "Own" { list = in_order(list, w.own) }
+    w.projects = move list
+}
+
+priv fn paths_in(list: Vec<Project>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in list { out.push(p.path.clone()) }
+    out
+}
+
+/// What the other Parcel remembers about the window, taken over the first time this one opens.
+pub struct Look { mode: str = "system", left_w: f32 = 224.0, right_w: f32 = 279.0, dock_h: f32 = 260.0, last_new: str = "", prefs: Prefs = Prefs {}, routes: Map<str, str> = Map.new() }
+
+pub struct Change {
+    status: str
+    path: str
+    staged: bool
+    /// Where a renamed file was before.
+    from: str = ""
+    /// Both sides changed it and nobody chose yet.
+    conflict: bool = false
+    /// Lines added and removed, when git could count them.
+    added: u64 = 0
+    removed: u64 = 0
+}
+
+/// A tab the Rust Parcel saved: a conversation that can be opened again.
+pub struct SavedTab { project: str, cwd: str, title: str, agent: str, session: str, used: u64 = 0, waiting: bool = false }
+
+/// `at` is when it was made (seconds since 1970); `refs` are the branches and tags on it.
+pub struct Commit { hash: str, subject: str, when: str, unpushed: bool, at: u64 = 0, author: str = "", parents: Vec<str> = [], refs: Vec<str> = [], head: bool = false, day: str = "", whole: str = "", mail: str = "" }
+
+pub struct Git {
+    branch: str = ""
+    upstream: bool = false
+    remote: bool = false
+    ahead: u64 = 0
+    behind: u64 = 0
+    changes: Vec<Change>
+    commits: Vec<Commit>
+    /// On the remote and not pulled yet.
+    incoming: Vec<Commit> = []
+    /// Local midnight today, in seconds since 1970.
+    today: u64 = 0
+    /// The local ones first, then the remote ones without a local one; each the latest commit first.
+    branches: Vec<Branch> = []
+    /// The branch this one merges into, and its commits that aren't here.
+    base: str = ""
+    late: u64 = 0
+    /// Its own commits the base doesn't have, and whether the base already has everything of it and went on.
+    own: u64 = 0
+    merged: bool = false
+}
+
+/// A branch to switch to: how it stands against its remote, and the other folder that has it checked out.
+pub struct Branch { name: str, remote: bool = false, note: str = "", folder: str = "" }
+
+/// One row of the Files tree.
+pub struct FileRow { name: str, path: str, dir: bool, open: bool, depth: u64, icon: str }
+
+/// Parcel's file icon theme, asked by name.
+pub struct IconTheme {
+    dir: str, root: std.json.Value, on: bool = true
+    /// Whether the theme is on this Mac; without it the plain icons are used.
+    there: bool = true
+}
+
+/// The last part of a path, which is what a project is called.
+pub fn base_name(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let start: u64 = end
+    while start > 0u64 && path.byte(start - 1u64) != 47u8 { start -= 1u64 }
+    path[start..end].clone()
+}
+
+/// The branch a `HEAD` file names; a detached head gives the short commit.
+pub fn head_branch(head: str) -> str {
+    let line: str = head.trim()
+    if line.starts_with("ref: refs/heads/") {
+        return line[16u64..line.len()].clone()
+    }
+    if line.len() >= 7u64 && !line.contains(" ") { return line[0u64..7u64].clone() }
+    ""
+}
+
+/// A project's current branch, read from its files without starting git. Empty when it isn't a repository.
+pub fn read_branch(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_text("$path/.git/HEAD")).ok() is .Some(head) { return head_branch(head) }
+    // A worktree's `.git` is a file that points at its real folder.
+    if (try std.sys.Fs.read_text("$path/.git")).ok() is .Some(link) {
+        let line: str = link.trim()
+        if line.starts_with("gitdir: ") {
+            let dir: str = line[8u64..line.len()].clone()
+            let full: str = if dir.starts_with("/") { dir } else { "$path/$dir" }
+            if (try std.sys.Fs.read_text("$full/HEAD")).ok() is .Some(head) { return head_branch(head) }
+        }
+    }
+    ""
+}
+
+/// The workspaces in a `state.json`. A workspace that can't be read is left out rather than failing the rest.
+pub fn parse_workspaces(json: str) -> Vec<Workspace> {
+    let out: Vec<Workspace> = []
+    let .Some(root) = (try std.json.decode<std.json.Value>(json)).ok() else { return out }
+    let .Some(list) = (try root.get("workspaces")).ok() else { return out }
+    let i: u64 = 0
+    while true {
+        let .Some(w) = (try list.at(i)).ok() else { break }
+        i += 1
+        let name: str = match (try w.get("name")).ok() { .Some(.Str { value }) => value.clone(), _ => "" }
+        let projects: Vec<Project> = []
+        if (try w.get("folders")).ok() is .Some(folders) {
+            let k: u64 = 0
+            while true {
+                let .Some(f) = (try folders.at(k)).ok() else { break }
+                k += 1
+                match f {
+                    .Str { value } => projects.push(Project { name: base_name(value), path: value.clone() })
+                    _ => {}
+                }
+            }
+        }
+        out.push(Workspace { id: text_at(w, "id"), name, icon: text_at(w, "icon"), folders: paths_in(projects), projects: move projects })
+    }
+    out
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    match (try v.get(key)).ok() { .Some(.Str { value }) => value.clone(), _ => "" }
+}
+
+/// The keys of the user's own order for a workspace ("local:id", or "" for every folder) ("dir:/path"), as paths.
+/// The folders the other Parcel lists outside any workspace.
+pub fn parse_loose(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = (try root.get("projects")).ok() else { return out }
+    for i in 0..list.len() { if (try list.at(i)).ok() is .Some(.Str { value }) { out.push(value.clone()) } }
+    out
+}
+
+pub fn parse_order(root: std.json.Value, of: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(orders) = (try root.get("project_order")).ok() else { return out }
+    let .Some(list) = (try orders.get(of)).ok() else { return out }
+    for i in 0..list.len() {
+        let .Some(.Str { value }) = (try list.at(i)).ok() else { continue }
+        if value.starts_with("dir:") { out.push(value[4u64..value.len()].clone()) }
+    }
+    out
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> f64 {
+    let .Some(n) = (try v.get(key)).ok() else { return 0.0 }
+    // Asked as text, so whole numbers and ones with a fraction read the same.
+    std.num.parse_f64(std.json.encode(n)) ?? 0.0
+}
+
+/// A goal file's title, steps and dates. Anything else in it is left alone.
+pub fn parse_goal(text: str) -> Option<Goal> {
+    let g = Goal { title: "" }
+    let steps: bool = false
+    for raw in text.split("\n") {
+        let line: str = raw.trim()
+        if line.starts_with("# ") && g.title.is_empty() { g.title = line[2u64..line.len()].trim(); continue }
+        if line.starts_with("## ") { steps = line.lower().contains("step"); continue }
+        let low: str = line.lower()
+        if low.starts_with("due:") { g.due = line[4u64..line.len()].trim() }
+        if low.starts_with("reached:") { g.reached = !line[8u64..line.len()].trim().is_empty() }
+        if !steps { continue }
+        if low.starts_with("- [ ]") { g.steps += 1 }
+        if low.starts_with("- [x]") { g.steps += 1; g.done += 1 }
+    }
+    if g.title.is_empty() { return .None }
+    .Some(move g)
+}
+
+/// The worktrees of a repository, read from its files: each has a folder in `.git/worktrees` that says where it is.
+priv fn read_trees(path: str, labels: std.json.Value) -> Vec<Tree> needs { std.sys.Fs } {
+    let out: Vec<Tree> = []
+    let list = (try std.sys.Fs.list("$path/.git/worktrees")).ok() ?? []
+    for e in list {
+        let dir: str = "$path/.git/worktrees/${e.name}"
+        let at: str = ((try std.sys.Fs.read_text("$dir/gitdir")).ok() ?? "").trim()
+        if !at.ends_with("/.git") { continue }
+        let folder: str = at[0u64..(at.len() - 5u64)].clone()
+        if !is_there(folder) { continue }
+        let title: str = text_at(labels, folder)
+        let head: str = (try std.sys.Fs.read_text("$dir/HEAD")).ok() ?? ""
+        if title.is_empty() { title = head_branch(head) }
+        if title.is_empty() { title = base_name(folder) }
+        out.push(Tree { path: folder, title, branch: if head.starts_with("ref:") { head_branch(head) } else { "" } })
+    }
+    if out.is_empty() { return out }
+    out.sort_by { a, b => std.text.cmp(a.title, b.title) }
+    let branch: str = read_branch(path)
+    let all: Vec<Tree> = [Tree { path: path.clone(), title: if branch.is_empty() { base_name(path) } else { branch.clone() }, main: true, branch }]
+    all.append_move(move out)
+    all
+}
+
+/// Newest first, as Parcel's "last used" order; ones never used keep their places at the end.
+pub fn by_use(move list: Vec<Project>) -> Vec<Project> {
+    list.sort_by { a, b => if a.used > b.used { .Less } else if a.used < b.used { .Greater } else { std.text.cmp(a.name.lower(), b.name.lower()) } }
+    list
+}
+
+/// A folder as the sidebar shows it: the name the user gave it, its picture and its branch.
+priv fn project_of(path: str, names: std.json.Value, icons: std.json.Value, used: std.json.Value, labels: std.json.Value) -> Project needs { std.sys.Fs } {
+    let key: str = "dir:$path"
+    let name: str = text_at(names, key)
+    if name.is_empty() { name = base_name(path) }
+    let icon: str = ""
+    let logo: bool = false
+    if (try icons.get(key)).ok() is .Some(pair) {
+        for i in 0..2u64 {
+            if !icon.is_empty() { break }
+            if (try pair.at(i)).ok() is .Some(.Str { value }) { icon = value.clone(); logo = i == 1 }
+        }
+    }
+    let goal: Option<Goal> = match (try std.sys.Fs.read_text("$path/.parcel/goal.md")).ok() { .Some(text) => parse_goal(text), .None => .None }
+    Project { name, path: path.clone(), branch: read_branch(path), icon, logo, used: number_at(used, path).to_u64(), trees: read_trees(path, labels), goal: move goal }
+}
+
+/// One the other Parcel doesn't know.
+pub fn plain_project(path: str) -> Project needs { std.sys.Fs } { let n = std.json.Value.Null; project_of(path, n, n, n, n) }
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+/// Parcel's workspaces with the folders that still exist, each in the order chosen there. "All folders" comes first.
+/// Also gives how its window looks. `ours` are the workspaces made or changed here.
+pub fn load_workspaces(home: str, ours: Vec<OwnSpace>, moves: Vec<OwnPref>) -> (Vec<Workspace>, Look) needs { std.sys.Fs } {
+    let file: str = "$home/Library/Application Support/Parcel/state.json"
+    let text: str = (try std.sys.Fs.read_text(file)).ok() ?? ""
+    // The other Parcel may still have a folder under the name it had.
+    let gone: Vec<OwnPref> = []
+    for x in moves { if !is_there(x.key) && is_there(x.value) { gone.push(x.clone()) } }
+    text = moved_json(text, gone)
+    let nothing: std.json.Value = std.json.Value.from_u64(0)
+    let root: std.json.Value = (try std.json.Value.parse(text)).ok() ?? std.json.Value.from_u64(0)
+    let names: std.json.Value = (try root.get("project_names")).ok() ?? nothing
+    let icons: std.json.Value = (try root.get("project_icons")).ok() ?? nothing
+    let used: std.json.Value = (try root.get("activity")).ok() ?? nothing
+    let labels: std.json.Value = (try root.get("worktree_labels")).ok() ?? nothing
+    let sorts: std.json.Value = (try root.get("ws_sort")).ok() ?? nothing
+    let common: str = text_at(root, "sort")
+    if common.is_empty() { common = "Manual" }
+    let look = Look {}
+    if (try root.get("settings")).ok() is .Some(s) {
+        look.mode = text_at(s, "theme_mode")
+        look.last_new = text_at(s, "last_new_tab")
+        look.prefs.follow(s)
+    }
+    look.routes = routes_in(root)
+    let filter: str = text_at(root, "project_filter")
+    if !filter.is_empty() { look.prefs.base.insert("project_filter", filter) }
+    if (try root.get("layout")).ok() is .Some(l) {
+        let (a, b, c) = (number_at(l, "left_width").to_f32(), number_at(l, "right_width").to_f32(), number_at(l, "bottom_height").to_f32())
+        if a > 0.0 { look.left_w = a }
+        if b > 0.0 { look.right_w = b }
+        if c > 0.0 { look.dock_h = c }
+    }
+    let seen: Map<str, bool> = Map.new()
+    let every: Vec<Project> = []
+    for path in parse_order(root, "") {
+        if seen.contains(path) || !is_there(path) { continue }
+        seen.insert(path.clone(), true)
+        every.push(project_of(path, names, icons, used, labels))
+    }
+    let out: Vec<Workspace> = []
+    // Folders added by hand; the order kept above knows a new one only once it was moved.
+    for path in parse_loose(root) {
+        if seen.contains(path) || !is_there(path) { continue }
+        seen.insert(path.clone(), true)
+        every.push(project_of(path, names, icons, used, labels))
+    }
+    for w in with_spaces(parse_workspaces(text), ours) {
+        let projects: Vec<Project> = []
+        for p in w.projects {
+            if !is_there(p.path) { continue }
+            let pr = project_of(p.path, names, icons, used, labels)
+            if !seen.contains(p.path) {
+                seen.insert(p.path.clone(), true)
+                every.push(pr.clone())
+            }
+            projects.push(move pr)
+        }
+        let how: str = common.clone()
+        let own: Vec<str> = []
+        if !w.id.is_empty() {
+            let key: str = "local:${w.id}"
+            let chosen: str = text_at(sorts, key)
+            if !chosen.is_empty() { how = chosen }
+            own = parse_order(root, key)
+        }
+        let ws = Workspace { id: w.id.clone(), folders: w.folders.clone(), name: w.name.clone(), icon: w.icon.clone(), how, base: paths_in(projects), own: move own, projects: move projects }
+        ws.arrange()
+        out.push(move ws)
+    }
+    if every.is_empty() { every.push(Project { name: "Home", path: home.clone() }) }
+    let how: str = text_at(sorts, "")
+    let loose = Workspace { name: "All folders", how: if how.is_empty() { common } else { how }, base: paths_in(every), own: parse_order(root, ""), projects: move every }
+    loose.arrange()
+    let all: Vec<Workspace> = [move loose]
+    all.append_move(move out)
+    (move all, move look)
+}
+
+/// The files opened last in a project, by the other Parcel; the newest first.
+pub fn load_recent(home: str, project: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text: str = (try std.sys.Fs.read_text("$home/Library/Application Support/Parcel/state.json")).ok() ?? ""
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return out }
+    let .Some(all) = (try root.get("recent_files")).ok() else { return out }
+    let .Some(list) = (try all.get(project)).ok() else { return out }
+    for i in 0..list.len() {
+        let .Some(.Str { value }) = (try list.at(i)).ok() else { continue }
+        let full: str = if value.starts_with("/") { value.clone() } else { "$project/$value" }
+        if out.len() < 5 && is_there(full) { out.push(full) }
+    }
+    out
+}
+
+/// Prints the files that mark an app, three folders deep, leaving out what tools put there. `$$0` is not used.
+pub const APPS_SCRIPT: str = r#"find . -maxdepth 4 \( -type d \( -name '.?*' -o -name node_modules -o -name target -o -name vendor -o -name dist -o -name build -o -name scripts -o -name assets -o -name docs -o -name tests -o -name public -o -name storage -o -name backups -o -name migrations -o -name uploads -o -name '*.xcodeproj' -o -name '*.xcworkspace' \) -prune \) -o -type f \( -name Cargo.toml -o -name package.json -o -name go.mod -o -name artisan -o -name composer.json -o -name pubspec.yaml -o -name wrangler.toml -o -name wrangler.jsonc -o -name wrangler.json -o -name vercel.json -o -name netlify.toml -o -name firebase.json -o -name compose.yaml -o -name compose.yml -o -name docker-compose.yaml -o -name pyproject.toml -o -name requirements.txt -o -name Package.swift -o -name Dockerfile -o -name docker-compose.yml -o -name fly.toml -o -name 'run*.sh' -o -name 'build*.sh' -o -name 'deploy*.sh' -o -name 'start*.sh' -o -name 'dev*.sh' -o -name 'package*.sh' -o -name 'bundle*.sh' \) -print 2>/dev/null | head -400
+grep -q '^\[workspace\]' Cargo.toml 2>/dev/null && echo '#workspace'
+printf '\036'"#
+
+/// The apps in what `APPS_SCRIPT` printed: one for each folder, its strongest mark first.
+pub fn parse_apps(root: str, out: str) -> Vec<App> {
+    let found: Vec<App> = []
+    let ranks: Vec<u64> = []
+    let text: str = std.text.replace(out, "\r", "")
+    let one_cargo: bool = text.contains("#workspace")
+    for line in text.split("\n") {
+        if !line.starts_with("./") { continue }
+        let file: str = base_name(line)
+        // The project itself is its own row.
+        if line.split("/").len() < 3 { continue }
+        let rel: str = line[2u64..(line.len() - file.len() - 1u64)].clone()
+        let (rank, kind, icon) = match file {
+            "wrangler.toml" | "wrangler.jsonc" | "wrangler.json" => (0u64, "Cloudflare Workers", "cloudflare-workers")
+            "vercel.json" => (1u64, "Vercel", "vercel")
+            "netlify.toml" => (1u64, "Netlify", "netlify")
+            "firebase.json" => (1u64, "Firebase", "firebase")
+            "fly.toml" => (1u64, "Fly.io", "fly")
+            "artisan" => (2u64, "Laravel", "laravel")
+            "Cargo.toml" => (3u64, "Rust", "rust")
+            "pubspec.yaml" => (3u64, "Flutter", "flutter")
+            "package.json" => (4u64, "Node.js", "node")
+            "go.mod" => (4u64, "Go", "go")
+            "composer.json" => (4u64, "PHP", "php")
+            "Package.swift" => (4u64, "Xcode", "swift")
+            "pyproject.toml" | "requirements.txt" => (5u64, "Python", "python")
+            "Dockerfile" | "docker-compose.yml" | "docker-compose.yaml" | "compose.yml" | "compose.yaml" => (6u64, "Docker", "docker")
+            _ => (9u64, "", "")
+        }
+        // A member of the workspace above is run from there.
+        if one_cargo && rank == 3 && file == "Cargo.toml" { continue }
+        let at: Option<u64> = .None
+        for i in 0..found.len() { if found[i].path == "$root/$rel" { at = .Some(i) } }
+        match at {
+            .Some(i) => if rank < ranks[i] { ranks[i] = rank; found[i] = App { path: "$root/$rel", name: base_name(rel), kind, icon } }
+            .None => { ranks.push(rank); found.push(App { path: "$root/$rel", name: base_name(rel), kind, icon }) }
+        }
+    }
+    let kept: Vec<App> = []
+    for i in 0..found.len() {
+        // Scripts inside an app belong to that app.
+        let inside: bool = false
+        if ranks[i] == 9 { for k in 0..found.len() { if ranks[k] < 9 && found[i].path.starts_with("${found[k].path}/") { inside = true } } }
+        if !inside { kept.push(found[i].clone()) }
+    }
+    kept.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    kept
+}
+
+/// Lucide's icon for a file, as the Rust Parcel picks it.
+pub fn file_symbol(name: str, dir: bool, open: bool) -> str {
+    if dir { return if open { "folder-open" } else { "folder" } }
+    let low: str = name.lower()
+    match low {
+        "package.json" | "package-lock.json" | "composer.json" | "composer.lock" | "cargo.toml" | "cargo.lock" | "yarn.lock" | "pnpm-lock.yaml" | "bun.lockb" => return "package"
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitkeep" => return "git-branch"
+        "dockerfile" | "makefile" | ".editorconfig" | ".npmrc" | ".nvmrc" | ".prettierrc" | ".eslintrc" => return "file-cog"
+        "license" | "license.md" | "licence" => return "file-badge"
+        _ => {}
+    }
+    if low.starts_with("readme") { return "book-open" }
+    if low.starts_with(".env") { return "file-key" }
+    let parts = low.split(".")
+    if parts.len() < 2 { return "file" }
+    match parts[parts.len() - 1] {
+        "json" | "jsonc" | "json5" => "file-braces"
+        "md" | "markdown" | "txt" | "rst" => "file-text"
+        "rs" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "php" | "py" | "rb" | "go" | "java" | "kt" | "swift" | "c" | "h" | "cpp" | "cs" | "html" | "htm" | "css" | "scss" | "vue" | "svelte" | "astro" => "file-code"
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => "file-terminal"
+        "yml" | "yaml" | "toml" | "ini" | "conf" | "cfg" | "xml" | "plist" => "file-cog"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "avif" | "icns" => "file-image"
+        "zip" | "gz" | "tgz" | "tar" | "rar" | "7z" | "bz2" | "xz" => "file-archive"
+        "lock" => "file-lock"
+        "pem" | "key" | "crt" | "cer" | "p12" => "file-key"
+        "csv" | "xlsx" | "xls" | "ods" => "file-spreadsheet"
+        "sql" | "db" | "sqlite" => "file-stack"
+        "mp3" | "wav" | "flac" | "ogg" => "file-music"
+        "mp4" | "mov" | "webm" | "mkv" => "file-video-camera"
+        "ttf" | "otf" | "woff" | "woff2" => "file-type"
+        "diff" | "patch" => "file-diff"
+        _ => "file"
+    }
+}
+
+/// "12m", "3h", "2d": how long ago, in as few letters as the row has room for.
+pub fn ago(then: u64, now: u64) -> str {
+    let s: u64 = now.saturating_sub(then)
+    if s < 60 { return "now" }
+    if s < 3600 { return "${s / 60}m" }
+    if s < 86400 { return "${s / 3600}h" }
+    if s < 604800 { return "${s / 86400}d" }
+    if s < 31536000 { return "${s / 604800}w" }
+    "${s / 31536000}y"
+}
+
+/// What `GIT_SCRIPT` prints, in parts split by the record separator.
+pub const GIT_SCRIPT: str = "export GIT_OPTIONAL_LOCKS=0; g() { git -c core.quotePath=false --no-pager \"$$@\" 2>/dev/null; }; s() { printf '\\036'; }; g status --porcelain=v1 -b -uall | head -3000; s; g rev-list --abbrev-commit -200 '@{u}..HEAD'; s; g log -300 --format='%h%x1f%ct%x1f%s%x1f%an%x1f%p%x1f%D'; s; date '+%s %z'; s; defaults read -g AppleInterfaceStyle 2>/dev/null; s; g remote | head -1; s; g for-each-ref --sort=-committerdate --format='%(refname)%1f%(upstream:short)%1f%(upstream:track)%1f%(worktreepath)' refs/heads refs/remotes | head -500; s; g log -50 --format='%h%x1f%ct%x1f%s%x1f%an%x1f%p%x1f%D' 'HEAD..@{u}'; s; g diff --numstat --no-renames | head -3000 | tr '\\t' '\\037'; s; g diff --cached --numstat --no-renames | head -3000 | tr '\\t' '\\037'; s; g ls-files -o --exclude-standard -z | head -c 40000 | xargs -0 sh -c 'find \"$$@\" -maxdepth 0 -type f -size -4000k -print0' sh 2>/dev/null | xargs -0 wc -l 2>/dev/null | head -400; s; b=$$1; [ -n \"$$b\" ] || { b=$$(g symbolic-ref --short refs/remotes/origin/HEAD); b=$${b#origin/}; }; if [ -z \"$$b\" ]; then for x in main master; do if g rev-parse -q --verify \"refs/heads/$$x\" >/dev/null; then b=$$x; break; fi; done; fi; printf %s \"$$b\"; s; f=; for x in \"origin/$$b\" \"$$b\"; do if [ -n \"$$b\" ] && g rev-parse -q --verify \"$$x\" >/dev/null; then f=$$x; g rev-list --count \"HEAD..$$x\"; break; fi; done; s; [ -n \"$$f\" ] && g rev-list --no-merges --count \"$$f..HEAD\"; s; [ -n \"$$f\" ] && [ \"$$(g rev-parse HEAD)\" != \"$$(g rev-parse \"$$f\")\" ] && g merge-base --is-ancestor HEAD \"$$f\" && printf 1; s"
+
+priv fn count_after(line: str, word: str) -> u64 {
+    let parts = line.split(word)
+    if parts.len() < 2 { return 0 }
+    let n: u64 = 0
+    for b in std.bytes.of_str(parts[1]) {
+        if b < 48u8 || b > 57u8 { break }
+        n = n * 10 + (b - 48u8).to_u64()
+    }
+    n
+}
+
+/// A path as git prints it: one with a space or a sign in it comes in quotes, with a backslash before the signs.
+pub fn unquote(path: str) -> str {
+    if path.len() < 2 || !path.starts_with("\"") || !path.ends_with("\"") { return path.clone() }
+    let inner: str = path[1u64..(path.len() - 1u64)].clone()
+    let hold: str = "\x01"
+    inner = std.text.replace(inner, "\\\\", hold)
+    inner = std.text.replace(std.text.replace(std.text.replace(inner, "\\\"", "\""), "\\t", "\t"), "\\n", "\n")
+    std.text.replace(inner, hold, "\\")
+}
+
+pub fn parse_branches(text: str, current: str) -> Vec<Branch> {
+    let out: Vec<Branch> = []
+    let far: Vec<Branch> = []
+    let known: Map<str, bool> = Map.new()
+    for line in text.split("\n") {
+        let f = line.split("\x1f")
+        if f.len() < 4 { continue }
+        if f[0].starts_with("refs/heads/") {
+            let name: str = f[0][11u64..f[0].len()].clone()
+            let (ahead, behind) = (count_after(f[2], "ahead "), count_after(f[2], "behind "))
+            let note: str = if f[2].contains("gone") { "deleted on remote" } else if f[1].is_empty() { "local only" }
+                else if ahead > 0 && behind > 0 { "↑$ahead ↓$behind" } else if ahead > 0 { "↑$ahead" } else if behind > 0 { "↓$behind" } else { "" }
+            let folder: str = if name == current { "" } else { f[3].trim() }
+            known.insert(name.clone(), true)
+            out.push(Branch { name, note, folder })
+        } else if f[0].starts_with("refs/remotes/") && !f[0].ends_with("/HEAD") {
+            far.push(Branch { name: f[0][13u64..f[0].len()].clone(), remote: true, note: "remote" })
+        }
+    }
+    for b in far {
+        let short: str = b.name[(b.name.split("/")[0].len() + 1u64)..b.name.len()].clone()
+        if !known.contains(short) { out.push(b.clone()) }
+    }
+    out
+}
+
+/// A free name beside `name` for its copy: "a copy.txt", then "a copy 2.txt".
+pub fn copy_name(name: str, k: u64) -> str {
+    let parts = name.split(".")
+    // ".env" is all name.
+    let ext: str = if parts.len() > 1 && !(parts.len() == 2 && parts[0].is_empty()) { ".${parts[parts.len() - 1]}" } else { "" }
+    let stem: str = name[0u64..(name.len() - ext.len())].clone()
+    if k < 2 { "$stem copy$ext" } else { "$stem copy $k$ext" }
+}
+
+/// Why a name can't be given to a file; empty when it can.
+pub fn bad_name(name: str) -> str {
+    if name.is_empty() { return "Type a name" }
+    if name.starts_with("/") || name.ends_with("/") { return "A name can't start or end with /" }
+    for part in name.split("/") { if part == ".." || part == "." || part.trim().is_empty() { return "This name can't be used" } }
+    ""
+}
+
+/// Today's midnight where the clock is `zone` ("+0300") away from UTC.
+pub fn midnight(now: u64, zone: str) -> u64 {
+    let shift: u64 = 0
+    if zone.len() == 5 { shift = (std.num.parse_u64(zone[1u64..3u64]) ?? 0) * 3600 + (std.num.parse_u64(zone[3u64..5u64]) ?? 0) * 60 }
+    let west: bool = zone.starts_with("-")
+    let here: u64 = if west { now.saturating_sub(shift) } else { now + shift }
+    let day: u64 = here - here % 86400
+    if west { day + shift } else { day.saturating_sub(shift) }
+}
+
+priv fn parse_commits(text: str, waiting: Map<str, bool>, now: u64) -> Vec<Commit> {
+    let out: Vec<Commit> = []
+    for line in text.split("\n") {
+        let f = line.split("\x1f")
+        if f.len() < 3 { continue }
+        let at: u64 = std.num.parse_u64(f[1]) ?? now
+        let c = Commit { hash: f[0].clone(), subject: f[2].clone(), when: ago(at, now), unpushed: waiting.contains(f[0]), at }
+        if f.len() > 8 { c.day = f[6].clone(); c.whole = f[7].clone(); c.mail = f[8].trim() }
+        if f.len() > 5 {
+            c.author = f[3].clone()
+            for p in f[4].split(" ") { if !p.is_empty() { c.parents.push(p.clone()) } }
+            for r in f[5].split(", ") {
+                let name: str = r.trim()
+                if name.starts_with("HEAD") { c.head = true }
+                if name.starts_with("HEAD -> ") { name = name[8u64..name.len()].clone() }
+                if !name.is_empty() && name != "HEAD" && !name.ends_with("/HEAD") { c.refs.push(name) }
+            }
+        }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn count_lines(mut git: Git, text: str, staged: bool) {
+    for line in text.split("\n") {
+        let f = line.split("\x1f")
+        if f.len() < 3 { continue }
+        let path: str = unquote(f[2])
+        for c in mut git.changes {
+            if c.staged == staged && c.status != "U" && c.path == path { c.added = std.num.parse_u64(f[0]) ?? 0; c.removed = std.num.parse_u64(f[1]) ?? 0 }
+        }
+    }
+}
+
+/// The files of one commit: `--name-status`, then \x1d, then `--numstat`, both with \x1f for tabs.
+pub fn parse_commit_files(text: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let parts = text.split("\x1d")
+    for line in parts[0].split("\n") {
+        let f = line.split("\x1f")
+        if f.len() < 2 || f[0].is_empty() { continue }
+        out.push(Change { status: first_bytes(f[0], 1), path: unquote(f[1]), staged: false })
+    }
+    if parts.len() > 1 {
+        for line in parts[1].split("\n") {
+            let f = line.split("\x1f")
+            if f.len() < 3 { continue }
+            let path: str = unquote(f[2])
+            for c in mut out { if c.path == path { c.added = std.num.parse_u64(f[0]) ?? 0; c.removed = std.num.parse_u64(f[1]) ?? 0 } }
+        }
+    }
+    out
+}
+
+/// Reads the output of `GIT_SCRIPT`. The second part says whether the system is dark. None when it was cut short.
+pub fn parse_git(out: str) -> Option<(Git, bool)> {
+    let parts = std.text.replace(out, "\r", "").split("\x1e")
+    if parts.len() < 7 { return .None }
+    let git = Git { changes: [], commits: [] }
+    for line in parts[0].split("\n") {
+        if line.len() < 4 { continue }
+        if line.starts_with("## ") {
+            let head: str = line[3u64..line.len()].clone()
+            if head.starts_with("No commits yet on ") { head = head[18u64..head.len()].clone() }
+            let sides = head.split("...")
+            git.upstream = sides.len() > 1
+            git.branch = sides[0].split(" ")[0].clone()
+            git.ahead = count_after(head, "ahead ")
+            git.behind = count_after(head, "behind ")
+            continue
+        }
+        let path: str = line[3u64..line.len()].clone()
+        let moved = path.split(" -> ")
+        let from: str = ""
+        if moved.len() == 2 { from = unquote(moved[0]); path = unquote(moved[1]) } else { path = unquote(path) }
+        let x: str = line[0u64..1u64].clone()
+        let y: str = line[1u64..2u64].clone()
+        if x == "?" { git.changes.push(Change { status: "U", path, staged: false }); continue }
+        if x == "U" || y == "U" || (x == y && (x == "A" || x == "D")) {
+            git.changes.push(Change { status: "!", path, staged: false, conflict: true })
+            continue
+        }
+        if x != " " { git.changes.push(Change { status: x, path: path.clone(), staged: true, from }) }
+        if y != " " { git.changes.push(Change { status: y, path, staged: false }) }
+    }
+    git.remote = !parts[5].trim().is_empty()
+    let waiting: Map<str, bool> = Map.new()
+    for h in parts[1].split("\n") { if !h.is_empty() { waiting.insert(h.clone(), true) } }
+    let clock = parts[3].trim().split(" ")
+    let now: u64 = std.num.parse_u64(clock[0]) ?? 0
+    git.today = midnight(now, if clock.len() > 1 { clock[1].clone() } else { "" })
+    git.commits = parse_commits(parts[2], waiting, now)
+    if parts.len() > 11 {
+        git.incoming = parse_commits(parts[7], Map.new(), now)
+        count_lines(mut git, parts[8], false)
+        count_lines(mut git, parts[9], true)
+        if parts.len() > 12 { git.base = parts[11].trim(); git.late = std.num.parse_u64(parts[12].trim()) ?? 0 }
+        if parts.len() > 14 { git.own = std.num.parse_u64(parts[13].trim()) ?? 0; git.merged = parts[14].trim() == "1" }
+        // What git doesn't follow yet has only new lines.
+        for line in parts[10].split("\n") {
+            let l: str = line.trim()
+            if (try std.text.find(l, " ")).ok() is .Some(at) {
+                let path: str = l[(at + 1u64)..l.len()].clone()
+                for c in mut git.changes { if c.status == "U" && c.path == path { c.added = std.num.parse_u64(l[0u64..at]) ?? 0 } }
+            }
+        }
+    }
+    if parts.len() > 7 { git.branches = parse_branches(parts[6], git.branch) }
+    .Some((move git, parts[4].trim() == "Dark"))
+}
+
+/// It comes with the app; a bare program takes the other Parcel's.
+pub fn load_icon_theme(home: str, app: str, on: bool) -> IconTheme needs { std.sys.Fs } {
+    let dir: str = "$app/Contents/Resources/symbols"
+    if app.is_empty() || !is_there(dir) { dir = "$home/Library/Application Support/Parcel/icon-themes/symbols-311" }
+    let text: str = (try std.sys.Fs.read_text("$dir/symbol-icon-theme.json")).ok() ?? ""
+    IconTheme { dir, on, there: !text.is_empty(), root: (try std.json.Value.parse(text)).ok() ?? std.json.Value.from_u64(0) }
+}
+
+/// The picture of a logo the theme has under this name ("rust").
+pub fn IconTheme.logo(t: IconTheme, name: str) -> str { if name.is_empty() || !t.there { "" } else { "${t.dir}/icons/files/$name.svg" } }
+
+/// The picture for a file or folder name: Lucide's when the theme is off, else the theme's by its whole name first, then the longest ending the theme knows.
+pub fn IconTheme.icon_for(t: IconTheme, name: str, dir: bool) -> str {
+    if !t.on || !t.there { return "lu:${file_symbol(name, dir, false)}" }
+    let id: str = ""
+    if dir {
+        if (try t.root.get("folderNames")).ok() is .Some(m) { id = text_at(m, name) }
+        if id.is_empty() { id = "folder" }
+    } else {
+        if (try t.root.get("fileNames")).ok() is .Some(m) { id = text_at(m, name) }
+        if id.is_empty() && (try t.root.get("fileExtensions")).ok() is .Some(m) {
+            let parts = name.split(".")
+            for i in 1..parts.len() {
+                let end: str = parts[i].clone()
+                for k in (i + 1)..parts.len() { end = "$end.${parts[k]}" }
+                id = text_at(m, end)
+                if !id.is_empty() { break }
+            }
+        }
+        // Some kinds, PHP among them, the theme only names by language.
+        if id.is_empty() && (try t.root.get("languageIds")).ok() is .Some(m) {
+            let parts = name.split(".")
+            if parts.len() > 1 { id = text_at(m, parts[parts.len() - 1]) }
+        }
+        if id.is_empty() { id = "document" }
+    }
+    let .Some(defs) = (try t.root.get("iconDefinitions")).ok() else { return "" }
+    let .Some(def) = (try defs.get(id)).ok() else { return "" }
+    let rel: str = text_at(def, "iconPath")
+    if rel.starts_with("./") { "${t.dir}/${rel[2u64..rel.len()]}" } else { "" }
+}
+
+/// The tree under `root` with the folders in `open` unfolded: folders first, then by name.
+pub fn list_files(root: str, depth: u64, open: Map<str, bool>, icons: IconTheme, mut out: Vec<FileRow>) needs { std.sys.Fs } {
+    let list = (try std.sys.Fs.list(root)).ok() ?? []
+    list.sort_by { a, b =>
+        let (x, y) = (a.kind is .Dir, b.kind is .Dir)
+        if x != y { return if x { .Less } else { .Greater } }
+        std.text.cmp(a.name, b.name)
+    }
+    for e in list {
+        if e.name == ".git" || e.name == ".DS_Store" || out.len() >= 2000 { continue }
+        let dir: bool = e.kind is .Dir
+        let path: str = "$root/${e.name}"
+        let unfolded: bool = dir && open.contains(path)
+        out.push(FileRow { name: e.name.clone(), path: path.clone(), dir, open: unfolded, depth, icon: if !icons.on && unfolded { "lu:folder-open" } else { icons.icon_for(e.name, dir) } })
+        if unfolded { list_files(path, depth + 1, open, icons, mut out) }
+    }
+}
+
+/// A conversation's number, safe to put in a command: only letters, digits and dashes.
+pub fn is_session_id(id: str) -> bool {
+    if id.len() < 8 || id.starts_with("-") { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8) { return false }
+    }
+    true
+}
+
+/// The Claude and Codex conversations in a `state.json`, in the order of its tabs.
+pub fn parse_saved_tabs(json: str) -> Vec<SavedTab> {
+    let out: Vec<SavedTab> = []
+    let .Some(root) = (try std.json.Value.parse(json)).ok() else { return out }
+    let .Some(session) = (try root.get("session")).ok() else { return out }
+    let .Some(list) = (try session.get("tabs")).ok() else { return out }
+    for i in 0..list.len() {
+        let .Some(t) = (try list.at(i)).ok() else { continue }
+        let agent: str = text_at(t, "agent")
+        let id: str = text_at(t, "session")
+        let key: str = text_at(t, "project")
+        if text_at(t, "kind") != "terminal" || !(agent == "claude" || agent == "codex") || !is_session_id(id) || !key.starts_with("dir:") { continue }
+        let project: str = key[4u64..key.len()].clone()
+        let cwd: str = text_at(t, "cwd")
+        if cwd.is_empty() { cwd = project.clone() }
+        let waiting: bool = match (try t.get("waiting")).ok() { .Some(w) => std.json.encode(w) == "true", .None => false }
+        out.push(SavedTab { project, cwd, title: text_at(t, "name"), agent, session: id, used: number_at(t, "used").to_u64(), waiting })
+    }
+    out
+}
+
+pub fn load_saved_tabs(home: str) -> Vec<SavedTab> needs { std.sys.Fs } {
+    parse_saved_tabs((try std.sys.Fs.read_text("$home/Library/Application Support/Parcel/state.json")).ok() ?? "")
+}
+
+/// Changes a repository: `$$1` is what to do, `$$2` the commit message, the rest are paths. Nothing here is ever
+/// asked for on a terminal nobody sees: a missing password or key is an error to show.
+pub const OP_SCRIPT: str = r#"printf '\002'
+export GIT_TERMINAL_PROMPT=0 GIT_EDITOR=true TERM=dumb
+export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-$(git config core.sshCommand || echo ssh)} -oBatchMode=yes"
+g() { git --literal-pathspecs -c color.ui=never "$@"; }
+kind=$1; msg=$2; shift 2
+# Git names files from the repository's top, wherever the project's folder is in it.
+top=$(git rev-parse --show-toplevel 2>/dev/null) && cd "$top"
+# What the last commit has goes back to it; a file it doesn't have goes to the Trash, not away for good.
+discard() {
+  rc=0
+  for f in "$@"; do
+    if git cat-file -e "HEAD:$f" 2>/dev/null; then g reset -q HEAD -- "$f"; g checkout -q -f HEAD -- "$f" || rc=1
+    else
+      g rm -r -q -f --cached --ignore-unmatch -- "$f"
+      if [ -e "$f" ] || [ -L "$f" ]; then /usr/bin/trash "$top/$f" || rc=1; fi
+    fi
+  done
+  return $rc
+}
+push() {
+  if git rev-parse -q --verify '@{u}' >/dev/null 2>&1; then g push --no-progress; else g push --no-progress -u "$(git remote | head -1)" HEAD; fi
+}
+case $kind in
+  stage) g add -A -- "$@" ;;
+  unstage) g reset -q -- "$@" ;;
+  commit|commit-push)
+    { [ $# -eq 0 ] || g add -A -- "$@"; } && g commit -q -m "$msg" && printf '\035' && { [ $kind = commit ] || push; } ;;
+  push) push ;;
+  pull) g pull --ff-only --no-progress ;;
+  pull-push) g pull --ff-only --no-progress && push ;;
+  update) case $msg in -*) false ;; *) g fetch -q origin "$msg" >/dev/null 2>&1
+    from=$msg; if git rev-parse -q --verify "refs/remotes/origin/$msg" >/dev/null; then from=origin/$msg; fi
+    g merge -q --no-edit "$from" || { [ -z "$(git ls-files -u | head -1)" ] && false; } ;; esac ;;
+  fetch) g fetch --all --prune --no-progress ;;
+  revert) if git rev-parse -q --verify "$msg^2" >/dev/null; then g revert --no-edit -m 1 "$msg"; else g revert --no-edit "$msg"; fi || { rc=$?; g revert --abort 2>/dev/null; (exit $rc); } ;;
+  undo) if [ "$(git rev-parse HEAD)" = "$(git rev-parse "$msg")" ]; then g reset -q --soft HEAD~1; else echo "There is a newer commit now"; false; fi ;;
+  reset) g reset -q --soft "$msg" ;;
+  tag) case $msg in -*) echo "This name can't be used"; false ;; *) g tag "$msg" "$1" ;; esac ;;
+  branch-at) case $msg in -*) echo "A branch name can't start with -"; false ;; *) g switch -q -c "$msg" "$1" ;; esac ;;
+  switch) case $msg in -*) echo "This name can't be used"; false ;; *) if git rev-parse -q --verify "refs/heads/$msg" >/dev/null; then g switch -q "$msg"; else g switch -q --track "$msg"; fi ;; esac ;;
+  branch) case $msg in -*) echo "A branch name can't start with -"; false ;; *) g switch -q -c "$msg" ;; esac ;;
+  discard) discard "$@" ;;
+  # GitHub's own steps, through its command-line tool.
+  pr-*)
+    PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1
+    if ! command -v gh >/dev/null 2>&1; then echo "The gh CLI isn't installed (brew install gh)."; false
+    else case $kind in
+      pr-create) f=$(mktemp) && printf '%s\n' "$2" >"$f" && push && u=$(gh pr create --base "$1" --title "$msg" --body-file "$f" $3 </dev/null); rc=$?; rm -f "$f"
+        if [ $rc = 0 ] && [ -z "$PARCEL_BLOOD_SECS$4" ]; then case $u in *http*) /usr/bin/open "http${u##*http}" ;; esac; fi; (exit $rc) ;;
+      pr-ready) gh pr ready "$1" </dev/null ;;
+      pr-merge) gh pr merge "$1" "--$msg" </dev/null ;;
+    esac; fi ;;
+  drop-branch) case $msg in -*|"$1") echo "Nothing to delete"; false ;; *) g switch -q "$1" && { g pull --ff-only -q >/dev/null 2>&1; g branch -q -D "$msg"; } ;; esac ;;
+  # Git itself refuses when something in the folder isn't committed.
+  drop-tree) main=$(git worktree list --porcelain | sed -n '1s/^worktree //p'); cd "$main" && [ "$main" != "$msg" ] && g worktree remove "$msg" && g branch -q -D "$1" ;;
+  # The next free name when there is such a branch already.
+  rename-branch) cd "$msg" && old=$(git symbolic-ref -q --short HEAD) || { echo "No branch is checked out here"; exit 1; }
+    new=$1; n=2; while [ "$new" != "$old" ] && git rev-parse -q --verify "refs/heads/$new" >/dev/null; do new=$1-$n; n=$((n + 1)); done
+    if [ "$new" = "$old" ]; then true; elif git check-ref-format --branch "$new" >/dev/null 2>&1; then g branch -m "$old" "$new"; else echo "$new isn't a valid branch name"; false; fi ;;
+  # Only the folder: its branch and commits stay.
+  drop-folder) main=$(git worktree list --porcelain | sed -n '1s/^worktree //p'); cd "$main" && [ "$main" != "$msg" ] && g worktree remove "$msg" ;;
+  # One change of a file, found again by its first line, so what moved since is never touched.
+  hunk-*)
+    case $kind in hunk-unstage) from=--cached ;; hunk-revert-all) from=HEAD ;; *) from=-- ;; esac
+    case $kind in hunk-stage) how=--cached ;; hunk-unstage) how='--cached --reverse' ;; *) how=--reverse ;; esac
+    part=$(H=$msg; export H; g diff --no-color --no-ext-diff --no-textconv -U3 --no-renames $from -- "$1" | awk 'BEGIN { h = ENVIRON["H"] } /^@@/ { n = 1; p = ($0 == h) } !n || p'; printf x)
+    case $part in *"
+@@"*) printf %s "${part%x}" | git apply --whitespace=nowarn $how - || { echo "That change no longer fits, so nothing was changed"; false; } ;; *) echo "The file has changed since; look at its new changes and try again"; false ;; esac ;;
+  undo-file) g diff --binary "$msg^" "$msg" -- "$1" | git apply --reverse - || { echo "It has changed since in the same places, so nothing was changed"; false; } ;;
+esac
+printf '\036%s\036' $?"#
+
+/// One commit of the repository `$$1`: its message, then its files, then how many lines each gained and lost.
+pub const COMMIT_SCRIPT: str = r#"t() { tr '\t' '\037'; }
+g() { git -C "$1" --no-pager -c core.quotePath=false show --first-parent --no-renames --format= "$3" "$2" 2>/dev/null; }
+git -C "$1" --no-pager show -s --format=%B "$2" 2>/dev/null; printf '\035'
+g "$1" "$2" --name-status | head -500 | t; printf '\035'
+g "$1" "$2" --numstat | head -500 | t; printf '\036'"#
+
+/// Opens the commit `$$2` where the remote shows it: git@host:a/b.git and https://host/a/b.git both do.
+pub const WEB_SCRIPT: str = r#"u=$(git -C "$1" remote get-url "$(git -C "$1" remote | head -1)" 2>/dev/null | sed -E 's#^ssh://##; s#^[a-z]+@([^:/]+)[:/]#https://\1/#; s#^(https?://)[^/@]*@#\1#; s#\.git$##')
+case $u in http*) /usr/bin/open "$u/commit/$2" ;; esac
+printf '\036'"#
+
+/// How a git command ended: whether it worked, whether a commit was made, and the lines worth showing when it didn't.
+pub struct Outcome { ok: bool, committed: bool, lines: Vec<str> }
+
+pub fn parse_outcome(out: str) -> Outcome {
+    let text: str = std.text.replace(out, "\r", "\n")
+    // A login shell may greet before the script starts.
+    let started = text.split("\x02")
+    let body: str = if started.len() > 1 { started[started.len() - 1].clone() } else { text }
+    let parts = body.split("\x1e")
+    let ok: bool = parts.len() >= 3 && parts[1] == "0"
+    let committed: bool = parts[0].contains("\x1d")
+    let all: Vec<str> = []
+    for line in std.text.replace(parts[0], "\x1d", "").split("\n") {
+        let l: str = line.trim()
+        if !l.is_empty() && !l.starts_with("hint:") { all.push(l) }
+    }
+    let lines: Vec<str> = []
+    if !ok {
+        let from: u64 = all.len().saturating_sub(4)
+        for i in from..all.len() { lines.push(all[i].clone()) }
+        if lines.is_empty() { lines.push("Git stopped without saying why") }
+    }
+    Outcome { ok, committed, lines: move lines }
+}
+
+/// How much of a plan's window is used, and when it starts over (seconds since 1970).
+/// `window` is how long it lasts, 0 when unknown.
+pub struct Limit { label: str, used: f64, resets: i64 = 0, window: i64 = 0 }
+
+/// "$1,234.50".
+pub fn money(much: f64) -> str {
+    let cents: u64 = (std.num.max(much, 0.0) * 100.0 + 0.5).to_u64()
+    let whole: str = "${cents / 100}"
+    let out: str = ""
+    for i in 0..whole.len() {
+        if i > 0 && (whole.len() - i) % 3 == 0 { out = "$out," }
+        out = "$out${whole[i..(i + 1)]}"
+    }
+    let rest: u64 = cents % 100
+    "$$$out.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// Codex's limits, as it wrote them last.
+pub fn codex_limits(text: str) -> Vec<Limit> {
+    let out: Vec<Limit> = []
+    for line in text.split("\n") {
+        if !line.contains("\"rate_limits\"") { continue }
+        let .Some(v) = (try std.json.Value.parse(line)).ok() else { continue }
+        let .Some(p) = v.get_view("payload") else { continue }
+        let .Some(r) = p.get_view("rate_limits") else { continue }
+        let now_out: Vec<Limit> = []
+        for key in ["primary", "secondary"] {
+            let .Some(w) = r.get_view(key) else { continue }
+            let used: Option<f64> = match w.get_view("used_percent") { .Some(u) => u.as_f64(), .None => .None }
+            let mins: i64 = match w.get_view("window_minutes") { .Some(u) => u.as_i64() ?? 0, .None => 0 }
+            let resets: i64 = match w.get_view("resets_at") { .Some(u) => u.as_i64() ?? 0, .None => 0 }
+            if used is .Some(u) { now_out.push(Limit { label: if mins == 10080 { "Weekly" } else if mins > 0 && mins % 1440 == 0 { "${mins / 1440}-day" } else if mins > 0 { "${mins / 60}-hour" } else { key.clone() }, used: u, resets, window: mins * 60 }) }
+        }
+        if !now_out.is_empty() { out = move now_out }
+    }
+    out
+}
+
+/// The day of a moment, in UTC, as "2026-12-29".
+pub fn day_of(secs: i64) -> str {
+    let z: i64 = std.num.max(secs, 0) / 86400 + 719468
+    let era: i64 = z / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let day: i64 = doy - (153 * mp + 2) / 5 + 1
+    let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    "$year-${if month < 10 { "0" } else { "" }}$month-${if day < 10 { "0" } else { "" }}$day"
+}
+
+/// "2h 10m", "3d 4h", "5m".
+pub fn until(secs: i64) -> str {
+    let m: i64 = std.num.max(secs, 0) / 60
+    if m >= 1440 { "${m / 1440}d ${m / 60 % 24}h" } else if m >= 60 { "${m / 60}h ${m % 60}m" } else { "${std.num.max(m, 1)}m" }
+}

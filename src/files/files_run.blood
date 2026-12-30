@@ -1,0 +1,82 @@
+/// The Files page and the search over names.
+namespace parcel
+
+/// The files whose path has every word of the search in it; names before folders.
+priv fn search_files(mut m: Model, side: Side) { m.found = files_like(m, side, m.answer.value, 200) }
+
+/// The same for the search over everything.
+priv fn find_files(mut m: Model, side: Side) { m.finds = if m.query.value.trim().is_empty() { [] } else { files_like(m, side, m.query.value, 60) } }
+
+priv fn files_like(m: Model, side: Side, asked: str, most: u64) -> Vec<FileRow> {
+    let out: Vec<FileRow> = []
+    if side.index_path != m.path { return out }
+    let words: Vec<str> = asked.lower().trim().split(" ")
+    let later: Vec<FileRow> = []
+    for rel in side.index {
+        let low: str = rel.lower()
+        let all: bool = true
+        let named: bool = true
+        let name: str = base_name(low)
+        for w in words { if w.is_empty() { continue }
+            if !low.contains(w) { all = false; break }
+            if !name.contains(w) { named = false } }
+        if !all { continue }
+        let row = FileRow { name: base_name(rel), path: "${m.path}/$rel", dir: false, open: false, depth: 0, icon: side.icons.icon_for(base_name(rel), false) }
+        if named { out.push(move row) } else if later.len() < most { later.push(move row) }
+        if out.len() >= most { break }
+    }
+    for r in later { if out.len() < most { out.push(r.clone()) } }
+    out
+}
+
+/// A new file or folder in the project's own folder. Never over one that is there.
+priv fn make_new(mut m: Model, mut side: Side) needs { std.sys.Fs } {
+    let name: str = m.answer.value.trim()
+    m.note = bad_name(name)
+    m.dirty = true
+    if !m.note.is_empty() { return }
+    let was: str = m.target.clone()
+    let dir: str = if m.asking == 4 { was[0u64..(was.len() - base_name(was).len() - 1u64)].clone() } else if was.is_empty() { m.path.clone() } else { was.clone() }
+    let path: str = "$dir/$name"
+    if path == was { m.queue.push(.Ask(0)); return }
+    // The disk may take "Readme" and "README" for the same file; that is a new name all the same.
+    let recased: bool = m.asking == 4 && path.lower() == was.lower()
+    if !recased && ((try std.sys.Fs.exists(path)).ok() ?? true) { m.note = "“$name” is already there"; return }
+    let folder: bool = m.asking == 2
+    let parent: str = path[0u64..(path.len() - base_name(path).len() - 1u64)].clone()
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(if folder { path } else { parent })?
+        if m.asking == 4 { std.sys.Fs.rename(was, path)? } else if !folder { std.sys.Fs.write(path, [])? }
+    }
+    if res is .Err(e) { m.note = "Didn't work: $e"; return }
+    if m.asking == 4 && m.recent.remove(m.path) is .Some(old) {
+        let list: Vec<str> = []
+        for o in old { list.push(if o == was { path.clone() } else if o.starts_with("$was/") { "$path${o[was.len()..o.len()]}" } else { o.clone() }) }
+        m.recent.insert(m.path.clone(), move list)
+    }
+    // What was made shows, however deep it is.
+    let at: str = parent
+    while at.len() > m.path.len() { side.open.insert(at.clone(), true); at = at[0u64..(at.len() - base_name(at).len() - 1u64)].clone() }
+    side.index_path = ""
+    m.queue.push(.Ask(0))
+    side.stale = true
+    refresh_files(mut m, mut side)
+}
+
+priv fn refresh_files(mut m: Model, mut side: Side) needs { std.sys.Fs } {
+    let rows: Vec<FileRow> = []
+    list_files(m.path, 0, side.open, side.icons, mut rows)
+    m.tree_open = false
+    for f in rows { if f.open { m.tree_open = true } }
+    for f in rows { if !f.icon.starts_with("lu:") { want_in(mut side, f.icon) } }
+    m.files = move rows
+    m.dirty = true
+}
+
+/// A file opened now comes first among the recent ones.
+priv fn note_recent(mut m: Model, path: str) {
+    if !path.starts_with("${m.path}/") { return }
+    let list: Vec<str> = [path.clone()]
+    if m.recent.get_view(m.path) is .Some(old) { for o in old { if o != path && list.len() < 5 { list.push(o.clone()) } } }
+    m.recent.insert(m.path.clone(), move list)
+}

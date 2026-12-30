@@ -1,0 +1,253 @@
+/// The command-line agents besides Claude Code and Codex: their names, how each starts and goes on with a conversation, and
+/// what Copilot, OpenCode and Antigravity wrote down of it. They don't say what they do, so their screens and files are read.
+namespace parcel
+
+/// Everything Parcel can start, in the New menu's order.
+pub const SMART: [Agent; 11] = [Agent.Claude, Agent.Codex, Agent.OpenCode, Agent.Copilot, Agent.Cursor, Agent.Droid, Agent.Qwen, Agent.Kimi, Agent.Grok, Agent.Agy, Agent.Kiro]
+
+/// An agent, not a terminal or a file.
+pub fn Agent.smart(a: Agent) -> bool { a != .Shell && a != .Viewer }
+/// One that says nothing about itself.
+pub fn Agent.quiet(a: Agent) -> bool { a.smart() && a != .Claude && a != .Codex }
+
+/// Its command, which is also how it is remembered.
+pub fn agent_name(a: Agent) -> str {
+    match a { .Claude => "claude", .Codex => "codex", .Shell => "shell", .Viewer => "viewer", .OpenCode => "opencode", .Copilot => "copilot", .Cursor => "cursor-agent", .Droid => "droid", .Qwen => "qwen", .Kimi => "kimi", .Grok => "grok", .Agy => "agy", .Kiro => "kiro-cli" }
+}
+pub fn kind_named(name: str) -> Agent { for a in SMART { if agent_name(a) == name { return a } }; .Shell }
+
+/// How it is started: a new conversation, or `id` again.
+pub fn quiet_command(a: Agent, id: str) -> str {
+    let run: str = agent_name(a)
+    if id.is_empty() { return run }
+    match a {
+        .Cursor | .Qwen | .Droid => "$run --resume $id"
+        .Copilot => "$run --resume=$id"
+        .OpenCode | .Kimi => "$run --session $id"
+        .Agy => "$run --conversation $id"
+        _ => run
+    }
+}
+
+/// The same without its questions about permission, in its own words. Grok has none for it.
+pub fn quiet_bypass(run: str) -> str {
+    let word: str = run.split(" ")[0].clone()
+    let rest: str = run[word.len()..run.len()].clone()
+    match word {
+        "agy" => "agy --dangerously-skip-permissions$rest"
+        "cursor-agent" => "cursor-agent --force$rest"
+        "copilot" => "copilot --allow-all-tools$rest"
+        "opencode" => "OPENCODE_PERMISSION='{\"*\":\"allow\"}' opencode --auto$rest"
+        "qwen" | "kimi" => "$word --yolo$rest"
+        "droid" => "droid --skip-permissions-unsafe$rest"
+        "kiro-cli" => if rest.is_empty() { "kiro-cli chat --trust-all-tools" } else { "kiro-cli$rest --trust-all-tools" }
+        _ => run.clone()
+    }
+}
+
+/// Looks for each command, leaving out the other Parcel's own stand-ins; the names found come one on a line.
+pub const KINDS_SCRIPT: str = r##"PATH="$(printf '%s' "$PATH" | awk -v RS=: -v ORS=: '$0 != ENVIRON["HOME"]"/.parcel/bin"' | sed 's/:$//')"; export PATH
+for a in claude codex opencode copilot cursor-agent droid qwen kimi grok agy kiro-cli; do command -v "$a" >/dev/null 2>&1 && printf '\035%s\n' "$a"; done; printf '\036'"##
+
+pub fn parse_kinds(text: str) -> Vec<Agent> {
+    let out: Vec<Agent> = []
+    let had: Vec<str> = []
+    for line in text.split("\n") { let l: str = line.trim(); if l.contains("\x1d") { had.push(l.split("\x1d")[1].clone()) } }
+    for a in SMART { if had.contains(agent_name(a)) { out.push(a) } }
+    out
+}
+
+/// `find <agent> <folder> <since>` prints the agent's conversations in a folder written after a moment (seconds since 1970),
+/// newest first. `read <agent> <id> <stamp>` prints when the conversation was last written and, when that isn't the stamp
+/// given, its last steps: number, kind and content as hex.
+pub const BOOKS_SCRIPT: str = r##"op=$1; who=$2; a=$3; b=$4
+db=${OPENCODE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db}
+q=$(printf '%s' "$a" | sed "s/'/''/g")
+newer() { while IFS= read -r f; do [ -e "$f" ] && stat -f '%m %N' "$f"; done | awk -v s="$b" '$1 + 0 >= s + 0' | sort -rn | head -40 | cut -d' ' -f2-; }
+said() { head -c 262144 "$1" | head -1; }
+hash() { printf '%s' "$a" | md5 -q; }
+# The folder as JSON writes it, so it can be looked for in a line.
+j=$(printf '%s' "$a" | sed 's/\\/\\\\/g; s/"/\\"/g')
+has() { said "$1" | grep -qE "\"cwd\" *: *\"" && said "$1" | sed 's/" *: *"/":"/g' | grep -qF "\"cwd\":\"$j\""; }
+case $op-$who in
+find-agy) for r in antigravity-cli antigravity; do f=$HOME/.gemini/$r/cache/last_conversations.json; [ -f "$f" ] && { cat "$f"; printf '\035'; }; done ;;
+find-copilot) for f in "${COPILOT_HOME:-$HOME/.copilot}"/session-state/*/events.jsonl; do echo "$f"; done | newer | while IFS= read -r f; do has "$f" && basename "$(dirname "$f")"; done ;;
+find-opencode) [ -f "$db" ] && sqlite3 -readonly -cmd '.timeout 300' "$db" "SELECT id FROM session_v2 WHERE directory='$q' AND parent_id IS NULL AND time_updated >= $((b * 1000)) ORDER BY time_updated DESC LIMIT 20" 2>/dev/null ;;
+find-cursor-agent) for f in "$HOME/.cursor/chats/$(hash)"/*/meta.json; do echo "$f"; done | newer | while IFS= read -r f; do grep -q '"hasConversation" *: *false' "$f" || basename "$(dirname "$f")"; done ;;
+find-kimi) for f in "$HOME/.kimi/sessions/$(hash)"/*/*.jsonl; do echo "$f"; done | newer | while IFS= read -r f; do basename "$(dirname "$f")"; done | awk '!s[$0]++' ;;
+find-qwen) for f in "$HOME"/.qwen/projects/*/chats/*.jsonl; do echo "$f"; done | newer | while IFS= read -r f; do has "$f" && basename "$f" .jsonl; done ;;
+find-droid) for f in "$HOME"/.factory/sessions/*.jsonl "$HOME"/.factory/sessions/*/*.jsonl; do echo "$f"; done | newer | while IFS= read -r f; do has "$f" && ! said "$f" | grep -qE '"callingSessionId" *: *"' && basename "$f" .jsonl; done ;;
+read-agy)
+  for r in antigravity-cli antigravity; do f=$HOME/.gemini/$r/conversations/$a.db; [ -f "$f" ] && break; done
+  [ -f "$f" ] || { printf '0\036'; exit; }
+  s=$(stat -f '%m' "$f" "$f-wal" 2>/dev/null | sort -rn | head -1)-$(stat -f '%z' "$f" "$f-wal" 2>/dev/null | tr '\n' '-'); echo "$s"
+  [ "$s" = "$b" ] || sqlite3 -readonly -separator '|' -cmd '.timeout 300' "$f" "SELECT * FROM (SELECT idx, step_type, hex(step_payload) FROM steps WHERE step_type IN (14,15) AND length(step_payload) < 400000 ORDER BY idx DESC LIMIT 180) ORDER BY 1" 2>/dev/null ;;
+read-opencode)
+  [ -f "$db" ] || { printf '0\036'; exit; }
+  s=$(sqlite3 -readonly -cmd '.timeout 300' "$db" "SELECT max(time_updated) FROM session_message WHERE session_id='$q'" 2>/dev/null); echo "$s"
+  [ "$s" = "$b" ] || sqlite3 -readonly -separator '|' -cmd '.timeout 300' "$db" "SELECT id, type, hex(data) FROM (SELECT seq, id, type, data FROM session_message WHERE session_id='$q' AND type IN ('user','assistant') AND length(data) < 400000 ORDER BY seq DESC LIMIT 120) ORDER BY seq" 2>/dev/null ;;
+esac
+printf '\036'"##
+
+/// The conversations `find` printed, newest first.
+pub fn parse_found(a: Agent, folder: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if a == .Agy {
+        for part in text.split("\x1d") {
+            let .Some(v) = (try std.json.Value.parse(part.trim())).ok() else { continue }
+            let id: str = word_at(v, folder)
+            if is_session_id(id) && !out.contains(id) { out.push(id) }
+        }
+        return out
+    }
+    for line in text.split("\n") { let id: str = line.trim(); if is_session_id(id) && !out.contains(id) { out.push(id) } }
+    out
+}
+
+/// Which of a folder's conversations is a tab's: the one it has while it is still there, else the newest nobody else has.
+pub fn pick_found(found: Vec<str>, own: str, taken: Vec<str>, alone: bool) -> str {
+    for id in found {
+        if taken.contains(id) { continue }
+        // Two of a kind in one folder can't be told apart; each keeps what it has.
+        if !own.is_empty() && !alone { return own.clone() }
+        return id.clone()
+    }
+    own.clone()
+}
+
+/// The first number at `at` in the packed form Antigravity writes, and where it ends.
+priv fn varint(b: [u8], at: u64) -> Option<(u64, u64)> {
+    let n: u64 = 0
+    let shift: u32 = 0u32
+    let i: u64 = at
+    while i < b.len() && shift < 63u32 {
+        let c: u64 = b[i].to_u64()
+        n = n | ((c & 127) << shift)
+        i += 1
+        if c < 128 { return .Some((n, i)) }
+        shift += 7u32
+    }
+    .None
+}
+
+/// Every part numbered `num` in a packed message, as where it starts and ends.
+pub fn packed(b: [u8], from: u64, to: u64, num: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = from
+    while i < to {
+        let .Some((key, at)) = varint(b, i) else { break }
+        match key % 8 {
+            0 => { let .Some((_, next)) = varint(b, at) else { break }; i = next }
+            1 => i = at + 8
+            5 => i = at + 4
+            2 => {
+                let .Some((len, start)) = varint(b, at) else { break }
+                if len > to || start + len > to { break }
+                if key / 8 == num { out.push((start, start + len)) }
+                i = start + len
+            }
+            _ => break
+        }
+    }
+    out
+}
+
+priv fn packed_text(b: [u8], from: u64, to: u64, num: u64) -> str {
+    let all = packed(b, from, to, num)
+    if all.is_empty() { return "" }
+    std.text.from_utf8_lossy(b[all[0].0..all[0].1])
+}
+
+/// A tool's use in one line: its name and what it worked on.
+priv fn quiet_tool(name: str, v: std.json.Value) -> str {
+    for k in ["toolSummary", "command", "CommandLine", "description", "file_path", "filePath", "AbsolutePath", "TargetFile", "path", "Path", "pattern", "Query", "query", "Url", "url"] {
+        let w: str = word_at(v, k).trim()
+        if !w.is_empty() { return one_line("$name ${w.split("\n")[0]}", 140) }
+    }
+    name.clone()
+}
+
+priv fn line_json(text: str) -> std.json.Value { (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null }
+
+/// Takes in the steps `read` printed; what was there before goes.
+pub fn Chat.steps(mut c: Chat, a: Agent, rows: Vec<str>) {
+    c.turns = []
+    c.count = 0
+    for row in rows {
+        let part: Vec<str> = row.trim().split("|")
+        if part.len() != 3 { continue }
+        let raw = (try std.text.from_hex(part[2])).ok()
+        let .Some(data) = raw else { continue }
+        let b = data.view_of()
+        if a == .Agy {
+            if part[1] == "14" { for at in packed(b, 0, b.len(), 19) { c.say(.User, packed_text(b, at.0, at.1, 2), ""); break }; continue }
+            let body = packed(b, 0, b.len(), 20)
+            if body.is_empty() { continue }
+            let (from, to) = body[0]
+            c.say(.Thought, packed_text(b, from, to, 3), "")
+            c.say(.Agent, packed_text(b, from, to, 1), "")
+            for call in packed(b, from, to, 7) {
+                let name: str = packed_text(b, call.0, call.1, 2)
+                if !name.is_empty() { c.say(.Tool, quiet_tool(name, line_json(packed_text(b, call.0, call.1, 3))), "") }
+            }
+            continue
+        }
+        let v = line_json(std.text.from_utf8_lossy(b))
+        if part[1] == "user" { c.say(.User, word_at(v, "text"), ""); continue }
+        let null = std.json.Value.Null
+        match v.get_view("content") {
+            .Some(.List { items }) => for at in 0..items.len() { let x = items[at]
+                match word_at(x, "type") {
+                    "reasoning" => c.say(.Thought, word_at(x, "text"), "")
+                    "text" => c.say(.Agent, word_at(x, "text"), "")
+                    "tool" => { let state = x.get_view("state") ?? null; let input = state.get_view("input") ?? null; if !word_at(x, "name").is_empty() { c.say(.Tool, quiet_tool(word_at(x, "name"), input), "") } }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Chat.say(mut c: Chat, who: Who, text: str, id: str) { if !text.trim().is_empty() { let _ = c.add(who, text.trim(), id) } }
+
+/// Lines added to Copilot's log. What its helpers say among themselves stays out.
+pub fn Chat.feed_copilot(mut c: Chat, text: str) {
+    let null = std.json.Value.Null
+    for line in text.split("\n") {
+        if !line.contains("\"user.message\"") && !line.contains("\"assistant.") { continue }
+        let v = line_json(line)
+        let d = v.get_view("data") ?? null
+        if !word_at(d, "parentToolCallId").is_empty() { continue }
+        match word_at(v, "type") {
+            "user.message" => c.say(.User, word_at(d, "content"), "")
+            "assistant.reasoning" => c.say(.Thought, word_at(d, "content"), "")
+            "assistant.message" => {
+                c.say(.Thought, word_at(d, "reasoningText"), "")
+                c.say(.Agent, word_at(d, "content"), "")
+                match d.get_view("toolRequests") {
+                    .Some(.List { items }) => for at in 0..items.len() { let x = items[at]
+                        let name: str = word_at(x, "name")
+                        if name.is_empty() { continue }
+                        let args: str = word_at(x, "arguments")
+                        c.say(.Tool, if args.is_empty() { quiet_tool(name, x.get_view("arguments") ?? null) } else { quiet_tool(name, line_json(args)) }, "")
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a screen asks something, where Return would be the answer. Only the end of it counts.
+pub fn asks_on_screen(foot: str) -> bool {
+    let low: str = foot.lower()
+    for w in ["❯ 1.", "› 1.", "> 1.", "● 1.", "1. yes", "(y/n)", "[y/n]", "y/n)", "allow once", "allow always", "yes, allow", "do you want", "would you like to run", "run this command?", "approve", "permission required", "press enter to confirm", "trust this folder", "do you trust"] { if low.contains(w) { return true } }
+    false
+}
+
+pub fn agent_names(all: Vec<Agent>) -> Vec<str> { let out: Vec<str> = []; for a in all { out.push(agent_name(a)) }; out }
+
+/// What the New menu offers: the agents found here; the two best known until they were looked for.
+pub fn Model.kinds(m: Model) -> Vec<Agent> { if m.here.is_empty() { [.Claude, .Codex] } else { m.here.clone() } }

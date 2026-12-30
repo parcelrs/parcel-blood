@@ -1,0 +1,36 @@
+namespace parcel
+
+test "a sideways swipe switches once and its momentum does nothing" {
+    let s = Swipe {}
+    let ms: u64 = 1_000_000
+    let _ = s.feed(0.0, 0.0, .Start, 1000 * ms)
+    assert s.feed(-6.0, 1.0, .Move, 1008 * ms).0
+    assert s.feed(-30.0, 4.0, .Move, 1016 * ms) == (true, 0)
+    assert s.live(1016 * ms) == -36.0
+    assert s.feed(-40.0, 0.0, .Move, 1024 * ms) == (true, 1)
+    assert s.feed(-90.0, 0.0, .Move, 1032 * ms) == (true, 0)
+    assert s.feed(0.0, 0.0, .End, 1040 * ms) == (true, 0)
+    assert s.feed(-50.0, 0.0, .Glide, 1048 * ms) == (true, 0)
+}
+
+test "a scroll stays a scroll" {
+    let s = Swipe {}
+    let ms: u64 = 1_000_000
+    let _ = s.feed(0.0, 0.0, .Start, 1000 * ms)
+    assert !s.feed(2.0, 20.0, .Move, 1008 * ms).0
+    assert s.feed(200.0, 3.0, .Move, 1016 * ms) == (false, 0)
+    assert s.feed(0.0, 0.0, .End, 1024 * ms) == (false, 0)
+    assert s.feed(0.0, 9.0, .Glide, 1032 * ms) == (false, 0)
+}
+
+test "one let go early eases back, past half the way it switches" {
+    let s = Swipe {}
+    let ms: u64 = 1_000_000
+    let _ = s.feed(0.0, 0.0, .Start, 1000 * ms)
+    let _ = s.feed(20.0, 0.0, .Move, 1008 * ms)
+    assert s.feed(0.0, 0.0, .End, 1016 * ms) == (true, 0)
+    assert s.live(1016 * ms) == 20.0 && s.live(1100 * ms) < 5.0 && s.live(1300 * ms) == 0.0
+    let _ = s.feed(0.0, 0.0, .Start, 2000 * ms)
+    let _ = s.feed(40.0, 0.0, .Move, 2008 * ms)
+    assert s.feed(0.0, 0.0, .End, 2016 * ms) == (true, -1)
+}

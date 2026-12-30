@@ -1,0 +1,324 @@
+/// A project's own picture, found from what the project itself says, after the Rust Parcel (appicon.rs, stack.rs): icons its
+/// configs, build scripts and web pages name, then Xcode's, then the usual places, then files whose name says so. A project
+/// without one gets the logo of what it is built with.
+namespace parcel
+
+/// Lists the files that may matter, without dependencies and build output. The rest is decided from their names.
+pub const FACE_SCRIPT: str = r#"cd "$1" 2>/dev/null || exit 0
+find . -maxdepth 7 \( -type d \( -name '.?*' -o -name node_modules -o -name target -o -name vendor -o -name Pods -o -name build -o -name DerivedData -o -name out -o -name coverage -o -name tmp -o -name temp -o -name cache -o -name storage -o -name venv -o -name __pycache__ -o -name bower_components -o -name Carthage -o -name xcuserdata -o -name screenshots -o -name test -o -name tests -o -name fixtures -o -name docs -o -name 'dist*' -o -name '*.app' -o -name '*.xcarchive' \) -prune \) -o -type f \( -iname '*.png' -o -iname '*.svg' -o -iname '*.ico' -o -iname '*.icns' -o -name manifest.json -o -name '*.webmanifest' -o -name index.html \) -print 2>/dev/null | head -4000
+printf '\036'"#
+
+/// `$$1` the picture, `$$2` where a small PNG of it goes.
+pub const FACE_SMALL: str = r#"mkdir -p "$(dirname "$2")"; /usr/bin/sips -s format png -Z 128 "$1" --out "$2.new" >/dev/null 2>&1 && mv "$2.new" "$2"; printf '\036'"#
+
+pub fn flat_name(s: str) -> str {
+    let out: str = ""
+    for c in s.lower().chars() { let n: u32 = c; if n >= 48u32 && n <= 57u32 || n >= 97u32 && n <= 122u32 || n > 127u32 { out.push_char(c) } }
+    out
+}
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+priv fn is_digits(s: str) -> bool { if s.is_empty() { return false }; for b in std.bytes.of_str(s).view_of() { if b < 48u8 || b > 57u8 { return false } }; true }
+
+/// An icon's name without sizes and variants: "Parcel-1024@2x" is "parcel".
+pub fn icon_stem(stem: str) -> str {
+    let s: str = stem.lower()
+    for x in ["-", "@", ".", " "] { s = std.text.replace(s, x, "_") }
+    let out: str = ""
+    for t in s.split("_") {
+        if t.is_empty() || is_digits(t) { continue }
+        match t { "dark" | "light" | "tinted" | "maskable" | "mac" | "macos" | "ios" | "android" | "round" | "rounded" | "square" | "foreground" | "background" | "source" | "src" | "large" | "small" | "default" | "precomposed" => continue, _ => {} }
+        let sizes = t.split("x")
+        if sizes.len() == 2 && is_digits(sizes[0]) && (sizes[1].is_empty() || is_digits(sizes[1])) { continue }
+        out = "$out$t"
+    }
+    out
+}
+
+/// How surely a file's name says it is the project's icon; 0 when it says something else.
+pub fn icon_rank(stem: str, names: Vec<str>) -> u64 {
+    let b: str = icon_stem(stem)
+    if b.is_empty() { return 0 }
+    for n in names { if b == n || b == "${n}icon" || b == "${n}appicon" || b == "${n}logo" { return 60 } }
+    match b {
+        "appicon" | "applicationicon" | "iclauncher" | "launchericon" | "iconapp" => 55
+        "icon" | "brandicon" | "appicons" | "icons" | "iconsource" => 50
+        "appletouchicon" | "appleicon" => 45
+        "favicon" => 40
+        "logo" | "applogo" | "brandmark" | "logomark" | "mark" => 30
+        _ => 0
+    }
+}
+
+/// What the project goes by: its folder and the names in its configs.
+priv fn names_of(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = [base_name(dir)]
+    let cargo: str = text_of("$dir/Cargo.toml")
+    all.push(toml_at(cargo, "package", "name"))
+    all.push(toml_at(cargo, "package.metadata.bundle", "name"))
+    let py: str = text_of("$dir/pyproject.toml")
+    all.push(toml_at(py, "project", "name"))
+    all.push(toml_at(py, "tool.poetry", "name"))
+    let pkg = json_of("$dir/package.json")
+    all.push(word_at(pkg, "name"))
+    all.push(word_at(pkg, "productName"))
+    all.push(word_at(below(pkg, "build"), "productName"))
+    let out: Vec<str> = []
+    for n in all {
+        let f: str = flat_name(base_name(n))
+        if f.len() < 3 || out.contains(f) { continue }
+        match f { "www" | "app" | "web" | "src" | "site" | "public" | "html" => {}, _ => out.push(f) }
+    }
+    out
+}
+
+/// Joins a path and takes "." and ".." out of it.
+pub fn path_in(base: str, rel: str) -> str {
+    let out: Vec<str> = []
+    for part in "$base/$rel".split("/") { if part.is_empty() || part == "." { continue }; if part == ".." { let _ = try out.pop(); continue }; out.push(part.clone()) }
+    let s: str = ""
+    for p in out { s = "$s/$p" }
+    s
+}
+
+/// The value of `name` in a tag.
+priv fn link_attr(tag: str, name: str) -> str {
+    let parts = tag.split("$name=")
+    if parts.len() < 2 { return "" }
+    let rest: str = parts[1].clone()
+    if rest.starts_with("\"") { return rest.split("\"")[1].clone() }
+    if rest.starts_with("'") { return rest.split("'")[1].clone() }
+    rest.split(" ")[0].split(">")[0].clone()
+}
+
+/// A page's path to a file: from the page, or from the site's root, which may be the page's folder, `public` or `static`.
+priv fn from_page(dir: str, base: str, href: str) -> str needs { std.sys.Fs } {
+    let h: str = href.split("?")[0].split("#")[0].clone()
+    if !h.starts_with("/") { return path_in(base, h) }
+    for r in [base.clone(), "$base/public", "$base/static", "$dir/public", "$dir/static"] { if there(path_in(r, h)) { return path_in(r, h) } }
+    ""
+}
+
+/// The size a PNG says it has; (0, 0) for what isn't one.
+priv fn png_size(path: str) -> (u64, u64) needs { std.sys.Fs } {
+    let got = std.bytes.Bytes.with_capacity(32)
+    if (try std.sys.Fs.open(path, .Read)).ok() is .Some(fd) { let _ = try std.sys.Fs.read_at(fd, 0, 24, mut got); let _ = try std.sys.Fs.close(move fd) }
+    let b = got.view_of()
+    if b.len() < 24 || b[1] != 80u8 || b[2] != 78u8 || b[3] != 71u8 { return (0, 0) }
+    let (w, h): (u64, u64) = (0, 0)
+    for k in 0..4u64 { w = w * 256 + b[16 + k].to_u64(); h = h * 256 + b[20 + k].to_u64() }
+    (w, h)
+}
+
+/// How good a picture is: its smaller side, or nothing when it isn't there, is tiny or isn't square.
+priv fn picture_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    match (try std.sys.Fs.stat(path)).ok() { .Some(s) => if !(s.kind is .File) || s.len == 0 || s.len > 20_000_000 { return .None }, .None => return .None }
+    let low: str = path.lower()
+    if low.ends_with(".svg") || low.ends_with(".icns") { return .Some(1024) }
+    if low.ends_with(".ico") { return .Some(32) }
+    if !low.ends_with(".png") { return .None }
+    let (w, h) = png_size(path)
+    let (least, most) = (std.num.min(w, h), std.num.max(w, h))
+    if least < 32 || most * 10 > least * 11 { .None } else { .Some(least) }
+}
+
+/// Paths a config gives for its icon; one without an ending is tried with the usual ones.
+priv fn with_ends(base: str, rel: str) -> Vec<str> {
+    let p: str = path_in(base, rel)
+    if base_name(p).contains(".") { return [p] }
+    let out: Vec<str> = []
+    for e in ["icns", "png", "svg", "ico"] { out.push("$p.$e") }
+    out
+}
+
+priv fn listed_icons(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for conf in ["src-tauri/tauri.conf.json", "tauri.conf.json"] {
+        let v = json_of("$dir/$conf")
+        for list in [below(below(v, "bundle"), "icon"), below(below(below(v, "tauri"), "bundle"), "icon")] {
+            for x in items_of(list) { out.append_move(with_ends(parent_of("$dir/$conf"), x.as_str() ?? "")) }
+        }
+    }
+    for x in toml_list(text_of("$dir/Cargo.toml"), "package.metadata.bundle", "icon") { out.append_move(with_ends(dir, x)) }
+    let pkg = json_of("$dir/package.json")
+    let build = below(pkg, "build")
+    let said: Vec<str> = [word_at(build, "icon"), word_at(below(build, "mac"), "icon"), word_at(below(build, "win"), "icon"), word_at(below(build, "linux"), "icon"), word_at(pkg, "icon")]
+    for conf in ["app.json", "app.config.json"] {
+        let v = json_of("$dir/$conf")
+        for w in [word_at(below(v, "expo"), "icon"), word_at(below(below(v, "expo"), "ios"), "icon"), word_at(v, "icon")] { said.push(w.clone()) }
+    }
+    for w in said { if !w.is_empty() { out.append_move(with_ends(dir, w)) } }
+    out
+}
+
+/// Icon files that build and packaging scripts name.
+priv fn scripted_icons(dir: str, names: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for sub in [".", "scripts", "packaging", "fastlane", "build", "tools"] {
+        let base: str = path_in(dir, sub)
+        let looked: u64 = 0
+        for n in names_in(base) {
+            let low: str = n.lower()
+            let parts = low.split(".")
+            let script: bool = match parts[parts.len() - 1] { "sh" | "yml" | "yaml" | "spec" | "toml" | "ps1" | "iss" | "nsi" | "mk" | "py" => parts.len() > 1, "makefile" | "justfile" | "fastfile" | "appfile" | "taskfile" => parts.len() == 1, _ => false }
+            if !script { continue }
+            looked += 1
+            if looked > 40 { break }
+            let text: str = text_of("$base/$n")
+            if text.len() > 256_000 || !(text.contains(".icns") || text.contains(".png") || text.contains(".ico") || text.contains(".svg")) { continue }
+            for x in ["\n", "\t", "\"", "'", "=", "(", ")", ",", "[", "]", "{", "}", "`"] { text = std.text.replace(text, x, " ") }
+            for token in text.split(" ") {
+                let t: str = token.lower()
+                if !(t.ends_with(".icns") || t.ends_with(".png") || t.ends_with(".ico") || t.ends_with(".svg")) { continue }
+                let file: str = flat_name(base_name(t))
+                if !file.contains("icon") && !names.any({ x => file.starts_with(x) }) { continue }
+                let bits = token.split("/")
+                for from in 0..bits.len() {
+                    let rel: str = ""
+                    for k in from..bits.len() { rel = if rel.is_empty() { bits[k].clone() } else { "$rel/${bits[k]}" } }
+                    if rel.is_empty() || rel.contains("$$") { continue }
+                    if there(path_in(dir, rel)) { out.push(path_in(dir, rel)); break }
+                    if there(path_in(base, rel)) { out.push(path_in(base, rel)); break }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The light, largest image of an Xcode icon set.
+priv fn xcode_icon(set: str) -> str needs { std.sys.Fs } {
+    let best: (f64, str) = (-1.0, "")
+    for i in items_of(below(json_of("$set/Contents.json"), "images")) {
+        let file: str = word_at(i, "filename")
+        if file.is_empty() || has_key(i, "appearances") || !there("$set/$file") { continue }
+        let size: f64 = (std.num.parse_f64(word_at(i, "size").split("x")[0]) ?? 0.0) * (std.num.parse_f64(std.text.replace(word_at(i, "scale"), "x", "")) ?? 1.0)
+        if size > best.0 { best = (size, "$set/$file") }
+    }
+    best.1
+}
+
+/// The best picture of the project in `dir`; `files` is what `FACE_SCRIPT` printed. Empty when it has none.
+pub fn icon_in(dir: str, files: Vec<str>) -> str needs { std.sys.Fs } {
+    let names = names_of(dir)
+    // How sure, how deep, how big, where.
+    let found: Vec<(u64, u64, u64, str)> = []
+    let maybe: Vec<(u64, str)> = []
+    for p in listed_icons(dir) { maybe.push((100, p.clone())) }
+    for p in scripted_icons(dir, names) { maybe.push((95, p.clone())) }
+    let (pages, sets): (u64, Vec<str>) = (0, [])
+    for f in files {
+        let (name, deep): (str, u64) = (base_name(f), f.split("/").len())
+        if f.contains("/AppIcon.appiconset/") { let set: str = parent_of("$dir/$f"); if !sets.contains(set) { sets.push(set) }; continue }
+        if deep > 4 || pages > 30 || !(name == "index.html" || name == "manifest.json" || name.ends_with(".webmanifest")) { continue }
+        pages += 1
+        let base: str = parent_of(path_in(dir, f))
+        if name == "index.html" {
+            for tag in text_of("$dir/$f").split("<") {
+                if !tag.starts_with("link") { continue }
+                let (rel, href): (str, str) = (link_attr(tag, "rel").lower(), link_attr(tag, "href"))
+                if !rel.contains("icon") || href.is_empty() || href.contains("://") || href.starts_with("data:") || href.contains("{{") || href.contains("<?") { continue }
+                maybe.push((if rel.contains("apple-touch") { 85 } else { 80 }, from_page(dir, base, href)))
+            }
+        } else {
+            for i in items_of(below(json_of("$dir/$f"), "icons")) {
+                let what: str = word_at(i, "purpose")
+                if what.contains("maskable") && !what.contains("any") { continue }
+                let src: str = word_at(i, "src")
+                if !src.is_empty() { maybe.push((90, from_page(dir, base, src))) }
+            }
+        }
+    }
+    for s in sets { maybe.push((70, xcode_icon(s))) }
+    for c in ["app/icon.svg", "src/app/icon.svg", "app/icon.png", "src/app/icon.png", "app/apple-icon.png", "src/app/apple-icon.png", "src-tauri/icons/icon.png", "src-tauri/icons/128x128@2x.png", "src-tauri/icons/icon.icns"
+        "public/apple-touch-icon.png", "static/apple-touch-icon.png", "public/icon.svg", "public/favicon.svg", "static/favicon.svg", "public/icon.png", "public/favicon.png", "static/favicon.png", "icon.png", "icon.svg"
+        "app/favicon.ico", "src/app/favicon.ico", "public/favicon.ico", "static/favicon.ico", "favicon.ico"] { maybe.push((65, "$dir/$c")) }
+    for x in maybe { if picture_size(x.1) is .Some(n) { found.push((x.0, x.1.split("/").len(), n, x.1.clone())) } }
+    if found.is_empty() {
+        for f in files {
+            if f.split("/").len() > 6 { continue }
+            let name: str = base_name(f)
+            let end: str = name.split(".")[name.split(".").len() - 1].clone()
+            if end == "json" || end == "html" || end == "webmanifest" { continue }
+            let rank: u64 = icon_rank(name[0u64..(name.len() - end.len() - 1u64)].clone(), names)
+            if rank == 0 { continue }
+            if picture_size("$dir/$f") is .Some(n) { found.push((rank, f.split("/").len(), n, path_in(dir, f))) }
+        }
+    }
+    let best: Option<(u64, u64, u64, str)> = .None
+    for f in found {
+        let better: bool = match best { .None => true, .Some(b) => if f.0 != b.0 { f.0 > b.0 } else if f.1 != b.1 { f.1 < b.1 } else { f.2 > b.2 } }
+        if better { best = .Some(f.clone()) }
+    }
+    match best { .Some(b) => b.3, .None => "" }
+}
+
+/// The logo, in the icon theme's words, of what the folder is built with.
+pub fn stack_logo(dir: str) -> str needs { std.sys.Fs } {
+    let names = names_in(dir)
+    let pkg = json_of("$dir/package.json")
+    let deps: Vec<str> = []
+    for k in ["dependencies", "devDependencies", "peerDependencies"] { deps.append_move(keys_of(below(pkg, k))) }
+    let shell: bool = deps.contains("@capacitor/core") || names.contains("capacitor.config.ts") || names.contains("capacitor.config.json")
+    if deps.contains("expo") || !shell && below(json_of("$dir/app.json"), "expo") is .Object { .. } { return "expo" }
+    if names.contains("tauri.conf.json") || there("$dir/src-tauri/tauri.conf.json") { return "tauri" }
+    if deps.contains("electron") || deps.contains("electron-builder") { return "electron" }
+    if shell { return "capacitor" }
+    if names.contains("artisan") || text_of("$dir/composer.json").contains("\"laravel/framework\"") { return "laravel" }
+    for x in [("next", "next"), ("nuxt", "nuxt"), ("astro", "astro"), ("svelte", "svelte"), ("@angular/core", "angular"), ("gatsby", "gatsby"), ("@remix-run/react", "remix"), ("@react-router/dev", "react-router"), ("solid-js", "solid"), ("@builder.io/qwik", "qwik"), ("@11ty/eleventy", "eleventy")
+        ("@docusaurus/core", "docusaurus"), ("vitepress", "vitepress"), ("@nestjs/core", "nest"), ("hono", "hono"), ("express", "express"), ("fastify", "fastify"), ("vue", "vue"), ("react", "react"), ("wrangler", "cloudflare-workers")] {
+        if deps.contains(x.0) || names.any({ n => n.starts_with("${x.0}.config.") }) { return x.1.clone() }
+    }
+    for x in [("wrangler.toml", "cloudflare-workers"), ("wrangler.jsonc", "cloudflare-workers"), ("wrangler.json", "cloudflare-workers"), ("Cargo.toml", "rust"), ("go.mod", "go"), ("deno.json", "deno"), ("deno.jsonc", "deno"), ("bun.lock", "bun"), ("bun.lockb", "bun"), ("package.json", "node"), ("manage.py", "django")] { if names.contains(x.0) { return x.1.clone() } }
+    let py: str = "${text_of("$dir/pyproject.toml")}${text_of("$dir/requirements.txt")}${text_of("$dir/Pipfile")}".lower()
+    if !py.is_empty() { return if py.contains("django") { "django" } else if py.contains("fastapi") { "fastapi" } else if py.contains("flask") { "flask" } else { "python" } }
+    if names.contains("Gemfile") { return "ruby" }
+    if names.contains("mix.exs") { return if text_of("$dir/mix.exs").contains("{:phoenix,") { "phoenix" } else { "elixir" } }
+    if names.contains("pubspec.yaml") { return if text_of("$dir/pubspec.yaml").contains("sdk: flutter") { "flutter" } else { "dart" } }
+    if names.contains("Package.swift") || names.any({ n => n.ends_with(".xcodeproj") }) { return "swift" }
+    if names.any({ n => n.starts_with("build.gradle") || n.starts_with("settings.gradle") }) { return if there("$dir/app/src/main/AndroidManifest.xml") { "android" } else { "gradle" } }
+    if names.contains("pom.xml") { return "java" }
+    if names.contains("composer.json") || names.contains("index.php") { return "php" }
+    if names.contains("Dockerfile") { return "docker" }
+    ""
+}
+
+/// An icon as it stands in a list: its empty or white margin cut away, and the corners rounded when it fills them.
+pub fn tidy_icon(img: image.Image) -> image.Image {
+    let (w, h): (u64, u64) = (img.w.to_u64(), img.h.to_u64())
+    if w < 8 || h < 8 || img.pixels.len() < w * h * 4 { return image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() } }
+    let (x0, y0, x1, y1): (u64, u64, u64, u64) = (w, h, 0, 0)
+    for y in 0..h { for x in 0..w {
+        let k: u64 = (y * w + x) * 4
+        let blank: bool = img.pixels[k + 3] < 12u8 || img.pixels[k] > 249u8 && img.pixels[k + 1] > 249u8 && img.pixels[k + 2] > 249u8
+        if !blank { x0 = std.num.min(x0, x); y0 = std.num.min(y0, y); x1 = std.num.max(x1, x + 1); y1 = std.num.max(y1, y + 1) }
+    } }
+    let side: u64 = if x1 > x0 { std.num.max(x1 - x0, y1 - y0) } else { 0 }
+    // Mostly margin means a drawing on white, which stays as it is.
+    let (left, top): (i64, i64) = if side * 10 >= std.num.max(w, h) * 6 { ((x0 + x1).to_i64() / 2 - side.to_i64() / 2, (y0 + y1).to_i64() / 2 - side.to_i64() / 2) } else { side = std.num.min(w, h); ((w - side).to_i64() / 2, (h - side).to_i64() / 2) }
+    let out: Vec<u8> = Vec.filled(side * side * 4, 0u8)
+    let r: f32 = side.to_f32() * 0.225
+    for y in 0..side { for x in 0..side {
+        let (sx, sy): (i64, i64) = (left + x.to_i64(), top + y.to_i64())
+        if sx < 0 || sy < 0 || sx >= w.to_i64() || sy >= h.to_i64() { continue }
+        let (from, to): (u64, u64) = ((sy.to_u64() * w + sx.to_u64()) * 4, (y * side + x) * 4)
+        for c in 0..4u64 { out[to + c] = img.pixels[from + c] }
+    } }
+    let filled: bool = true
+    for at in [0u64, side - 1, (side - 1) * side, side * side - 1] { if out[at * 4 + 3] < 200u8 { filled = false } }
+    if filled {
+        for y in 0..side { for x in 0..side {
+            let (px, py): (f32, f32) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let (dx, dy): (f32, f32) = (std.num.max(std.num.max(r - px, px - (side.to_f32() - r)), 0.0), std.num.max(std.num.max(r - py, py - (side.to_f32() - r)), 0.0))
+            let over: f32 = std.f32.sqrt(dx * dx + dy * dy) - r + 0.5
+            if over > 0.0 && dx > 0.0 && dy > 0.0 { let k: u64 = (y * side + x) * 4 + 3; out[k] = (out[k].to_f32() * std.num.clamp(1.0 - over, 0.0, 1.0)).to_u8() }
+        } }
+    }
+    image.Image { w: side.to_u32(), h: side.to_u32(), pixels: move out }
+}

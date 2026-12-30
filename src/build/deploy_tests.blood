@@ -1,0 +1,108 @@
+/// What is found in folders, against small projects made for it.
+namespace parcel
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.make_dir_all(parent_of(path)); let _ = try std.sys.Fs.write(path, std.bytes.of_str(text)) }
+priv fn line_of(list: Vec<Target>, kind: str, label: str) -> str { for t in list { if t.kind == kind { for c in t.cmds { if c.label == label { return c.line.clone() } } } }; "" }
+priv fn risky_in(list: Vec<Target>, kind: str, label: str) -> bool { for t in list { if t.kind == kind { for c in t.cmds { if c.label == label { return c.risky } } } }; false }
+
+test "a web app with a platform" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let d: str = "/tmp/parcel-blood-t1"
+        put_file("$d/package.json", "{\"name\":\"web\",\"scripts\":{\"dev\":\"vite\",\"build\":\"vite build\",\"prebuild\":\"x\",\"deploy\":\"wrangler deploy\",\"db:reset\":\"x\"},\"devDependencies\":{\"wrangler\":\"4\"}}")
+        put_file("$d/pnpm-lock.yaml", "")
+        put_file("$d/wrangler.jsonc", "{ // the worker\n \"name\": \"api\", \"env\": { \"staging\": {}, \"production\": {} } }")
+        let l = detect_dir(d, d, [])
+        assert l.len() == 2 && l[0].kind == "Cloudflare Workers" && l[0].name == "api" && l[0].envs.len() == 2
+        assert line_of(l, "package.json", "dev") == "pnpm install && pnpm run dev"
+        // Its deploy script is the platform's own command, and prebuild runs by itself.
+        assert line_of(l, "package.json", "deploy").is_empty() && line_of(l, "package.json", "prebuild").is_empty()
+        assert risky_in(l, "package.json", "db:reset") && risky_in(l, "Cloudflare Workers", "Deploy")
+        assert line_of(l, "Cloudflare Workers", "Dev").is_empty()
+        let run = run_pick(l, d)
+        assert run is .Some(r) && l[r.0].kind == "package.json" && l[r.0].cmds[r.1].label == "dev"
+        let ship = deploy_pick(l, d)
+        assert ship is .Some(s) && l[s.0].cmds[s.1].line == "pnpm install && pnpm exec wrangler deploy"
+        let st = l[0].for_env("staging")
+        assert line_of([st.clone()], "Cloudflare Workers", "Deploy").ends_with("wrangler deploy --env staging") && !st.cmds[0].risky
+    }
+}
+
+test "a cargo workspace keeps its members" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let d: str = "/tmp/parcel-blood-t2"
+        put_file("$d/Cargo.toml", "[workspace]\nmembers = [\n  \"crates/*\",\n  \"tool\"\n]\n")
+        put_file("$d/crates/a/Cargo.toml", "[package]\nname = \"a-lib\"\n")
+        put_file("$d/tool/Cargo.toml", "[package]\nname = \"tool\"\n")
+        put_file("$d/tool/src/main.rs", "fn main() {}")
+        let l = detect_dir(d, d, [])
+        assert line_of(l, "Cargo", "Run tool") == "cargo run -p tool" && line_of(l, "Cargo", "Test") == "cargo test --workspace"
+        assert detect_dir(d, "$d/tool", l).is_empty()
+    }
+}
+
+test "laravel, scripts and make" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let d: str = "/tmp/parcel-blood-t3"
+        put_file("$d/artisan", "")
+        put_file("$d/composer.json", "{\"name\":\"laravel/laravel\",\"scripts\":{\"dev\":\"x\",\"post-install-cmd\":\"y\"},\"require\":{\"php\":\"^8.2\"}}")
+        put_file("$d/scripts/deploy-all.sh", "echo")
+        put_file("$d/Makefile", "VERSION := 1\nbuild: x\n\tgo\n.PHONY: build\n%.o: y\n")
+        let l = detect_dir(d, d, [])
+        assert l.len() == 1 && l[0].name == "parcel-blood-t3"
+        assert line_of(l, "Laravel", "Dev") == "composer run-script dev" && risky_in(l, "Laravel", "Migrate")
+        assert line_of(l, "Laravel", "Deploy all") == "./scripts/deploy-all.sh" && risky_in(l, "Laravel", "Deploy all")
+        assert line_of(l, "Laravel", "Build (make)") == "make build"
+    }
+}
+
+test "commands go where they belong" {
+    assert safe("dev", "x").group() == 0 && safe("Release build", "x").group() == 1 && asks("Anything", "x").group() == 2 && safe("Clear cache", "x").group() == 3
+    assert safe("Tail logs", "x").group() == 0 && safe("Test", "x").group() == 1 && safe("Deploy preview", "x").group() == 2
+    assert humanize("bundle-macos") == "Bundle macos" && is_risky("release") && !is_risky("deploy:staging")
+    assert toml_at("app = \"x\" # c\n[build]\ncommand = 'npm run b'", "build", "command") == "npm run b"
+}
+
+test "heroku, convex and symfony" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let d: str = "/tmp/parcel-blood-t21"
+        put_file("$d/Procfile", "web: node index.js")
+        put_file("$d/app.json", "{\"name\":\"shop\"}")
+        put_file("$d/convex/_generated/api.d.ts", "")
+        put_file("$d/.git/config", "[remote \"heroku\"]\n\turl = https://git.heroku.com/shop-1.git\n")
+        let l = detect_dir(d, d, [])
+        assert risky_in(l, "Heroku", "Deploy") && risky_in(l, "Convex", "Deploy") && l.any({ t => t.kind == "Heroku" && t.name == "shop-1" })
+        // An Expo app's app.json is not Heroku's.
+        let e: str = "/tmp/parcel-blood-t22"
+        put_file("$e/Procfile", "web: x")
+        put_file("$e/app.json", "{\"expo\":{\"name\":\"x\"}}")
+        assert !detect_dir(e, e, []).any({ t => t.kind == "Heroku" })
+        let s: str = "/tmp/parcel-blood-t23"
+        put_file("$s/composer.json", "{\"require\":{\"php\":\"8.3\",\"symfony/framework-bundle\":\"7\"}}")
+        put_file("$s/bin/console", "")
+        let f = detect_dir(s, s, [])
+        assert line_of(f, "Symfony", "Clear cache") == "php bin/console cache:clear" && risky_in(f, "Symfony", "Migrate") && line_of(f, "Symfony", "Test") == "vendor/bin/phpunit"
+        assert !f.any({ t => t.kind == "PHP" })
+    }
+}
+
+test "elixir, deno and the game engines" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let d: str = "/tmp/parcel-blood-t24"
+        put_file("$d/mix.exs", "defmodule Shop.MixProject do\n def project do\n [\n  app: :shop,\n  deps: [{:phoenix, \"1\"}]] end end")
+        assert detect_dir(d, d, []).any({ t => t.kind == "Elixir" && t.name == "shop" })
+        let e: str = "/tmp/parcel-blood-t25"
+        put_file("$e/deno.json", "{}")
+        put_file("$e/main.ts", "")
+        assert line_of(detect_dir(e, e, []), "Deno", "Run") == "deno run -A main.ts"
+        let u: str = "/tmp/parcel-blood-t26"
+        put_file("$u/ProjectSettings/ProjectVersion.txt", "m_EditorVersion: 6000.0.1f1\n")
+        put_file("$u/Assets/x.cs", "")
+        assert line_of(detect_dir(u, u, []), "Unity", "Open Unity Hub") == "open -a 'Unity Hub'"
+        let g: str = "/tmp/parcel-blood-t27"
+        put_file("$g/project.godot", "[application]\nconfig/name=\"Jump\"\n")
+        assert detect_dir(g, g, []).any({ t => t.kind == "Godot" && t.name == "Jump" })
+        let r: str = "/tmp/parcel-blood-t28"
+        put_file("$r/Race.uproject", "{\"EngineAssociation\":\"5.4\"}")
+        assert detect_dir(r, r, []).any({ t => t.kind == "Unreal Engine" && t.name == "Race" })
+    }
+}

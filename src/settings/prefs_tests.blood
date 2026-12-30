@@ -1,0 +1,30 @@
+namespace parcel
+
+test "a setting follows the other Parcel until it is changed here" {
+    let p = Prefs {}
+    assert p.on("notify_done") && !p.on("bypass_permissions") && p.number("max_open_goals") == 3.0
+    let v = (try std.json.Value.parse("{\"notify_done\":false,\"bypass_permissions\":true,\"max_open_goals\":5,\"terminal_font_size\":13.0,\"shell\":\"/bin/bash\",\"relay_url\":\"x\"}")).ok() ?? std.json.Value.from_u64(0)
+    p.follow(v)
+    assert !p.on("notify_done") && p.on("bypass_permissions") && p.text("max_open_goals") == "5"
+    assert p.text("terminal_font_size") == "13" && p.text("shell") == "/bin/bash" && p.text("relay_url") == "x"
+    assert p.kept().is_empty()
+    p.put("shell", "")
+    p.put("max_open_goals", "4")
+    assert p.text("shell") == "" && p.number("max_open_goals") == 4.0
+    let kept = p.kept()
+    assert kept.len() == 2 && kept[0].key == "max_open_goals" && kept[1].value == ""
+}
+
+test "agents start without prompts only when asked" {
+    let id: str = "0827e5d2-aa9e-4edb-af00-f42a4642ee7b"
+    assert without_prompts(agent_command(.Claude, id, "", true)) == "claude --dangerously-skip-permissions --resume $id"
+    assert without_prompts(agent_command(.Codex, id, "", true)) == "codex -c check_for_update_on_startup=false --dangerously-bypass-approvals-and-sandbox resume $id"
+    assert without_prompts("") == ""
+}
+
+test "Claude is told to leave its credits out only when they are hidden" {
+    let v = (try std.json.Value.parse(live_settings("/a/say.sh", true))).ok()
+    let .Some(s) = v else { assert false; return }
+    assert s.get_view("attribution") is .Some(_) && s.get_view("hooks") is .Some(_)
+    assert !live_settings("/a/say.sh", false).contains("attribution")
+}

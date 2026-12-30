@@ -1,0 +1,171 @@
+/// What an agent did, in words anyone understands: a tool's use as the log has it ("Bash: cd app && cargo test 2>&1")
+/// becomes "Ran the tests", several in a row one sentence, and what a command printed loses its codes and its bulk.
+/// Worked out once, when it comes in. The phone has the same file.
+namespace parcel
+
+@derive(Copy, Eq) pub enum Did { Read, Edit, Run, Test, Build, Search, Web, Git, Other }
+
+/// `say` is the sentence, `raw` the command or the file it is about; one of them may be empty.
+pub struct Deed { did: Did = .Other, say: str = "", raw: str = "" }
+
+priv fn starts_any(t: str, words: Vec<str>) -> bool { for w in words { if t == w.trim() || t.starts_with(w) { return true } }; false }
+
+priv fn one_of(t: str, words: Vec<str>) -> bool { words.contains(t) }
+
+priv fn last_part(path: str) -> str {
+    let p: Vec<str> = path.trim().split("/")
+    let out: str = ""
+    for s in p { if !s.is_empty() { out = s.clone() } }
+    if out.is_empty() { path.trim() } else { out }
+}
+
+/// A command without what only sets the scene: the folder it goes to, variables, how long it may take, where its words go.
+pub fn bare_command(text: str) -> str {
+    let t: str = text.trim()
+    for _k in 0..6u64 {
+        let was: u64 = t.len()
+        if starts_any(t, ["cd ", "set -", "export ", "source ", "mkdir -p "]) {
+            let a: Option<u64> = std.text.find_sub_in(t, 0, t.len(), "&& ")
+            let b: Option<u64> = std.text.find_sub_in(t, 0, t.len(), "; ")
+            let cut: u64 = std.num.min(match a { .Some(i) => i + 3, .None => t.len() }, match b { .Some(i) => i + 2, .None => t.len() })
+            if cut < t.len() { t = t[cut..t.len()].trim() }
+        }
+        if starts_any(t, ["sudo ", "time ", "env ", "nohup ", "caffeinate "]) { if std.text.find_sub_in(t, 0, t.len(), " ") is .Some(i) { t = t[i..t.len()].trim() } }
+        if t.starts_with("timeout ") { let w: Vec<str> = t.split_whitespace(); if w.len() > 2 { let n: u64 = 9 + w[1].len(); t = t[std.num.min(n, t.len())..t.len()].trim() } }
+        // NAME=value before the program.
+        if std.text.find_sub_in(t, 0, t.len(), " ") is .Some(i) {
+            let head: str = t[0u64..i].clone()
+            if head.contains("=") && !head.starts_with("-") && !head.contains("\"") && !head.contains("'") && !head.contains("$$(") { t = t[i..t.len()].trim() }
+        }
+        if t.len() == was { break }
+    }
+    for tail in [" 2>&1", " 2>/dev/null", " >/dev/null"] { if std.text.find_sub_in(t, 0, t.len(), tail) is .Some(i) { if i > 0 { t = t[0u64..i].trim() } } }
+    // What only shortens the output.
+    for tail in ["| tail", "| head", "| cat", "|| true"] { if std.text.find_sub_in(t, 0, t.len(), tail) is .Some(i) { if i > 0 { t = t[0u64..i].trim() } } }
+    if t.is_empty() { text.trim() } else { t }
+}
+
+/// Of a command, what kind of work it is and the sentence for it when there is a plain one.
+priv fn ran(cmd: str) -> (Did, str) {
+    let t: str = cmd.lower()
+    let words: Vec<str> = t.split_whitespace()
+    if words.is_empty() { return (.Run, "") }
+    let first: str = last_part(words[0])
+    let second: str = if words.len() > 1 { words[1].clone() } else { "" }
+    let third: str = if words.len() > 2 { words[2].clone() } else { "" }
+    let runs: str = if second == "run" { third } else { second }
+    if one_of(first, ["pytest", "jest", "vitest", "phpunit", "rspec"]) || first.starts_with("test") && first.ends_with(".sh") || one_of(first, ["cargo", "npm", "pnpm", "yarn", "bun", "go", "blood", "swift", "make", "dotnet", "mix", "deno", "flutter", "php"]) && (runs == "test" || runs == "nextest" || runs.starts_with("test:")) { return (.Test, "Ran the tests") }
+    if one_of(first, ["cargo", "npm", "pnpm", "yarn", "bun", "go", "blood", "swift", "make", "dotnet", "xcodebuild", "gradle", "vite", "tsc", "docker"]) && (one_of(runs, ["build", "check", "bundle", "compile"]) || one_of(first, ["xcodebuild", "tsc", "make"])) || first.starts_with("build") || first.starts_with("bundle") { return (.Build, if runs == "check" || first == "tsc" { "Checked the code" } else { "Built it" }) }
+    if first == "git" || first == "gh" {
+        return (.Git, match second {
+            "status" => "Looked at the changes", "diff" => "Looked at the changes", "log" => "Looked at the history", "show" => "Looked at a commit", "blame" => "Looked at the history"
+            "commit" => "Committed", "push" => "Pushed", "pull" => "Pulled", "fetch" => "Fetched", "add" => if t.contains("commit") { "Committed" } else { "Staged changes" }
+            "checkout" | "switch" => "Switched the branch", "merge" => "Merged", "rebase" => "Rebased", "stash" => "Put changes aside", "clone" => "Cloned a repository", _ => ""
+        })
+    }
+    if one_of(first, ["rg", "grep", "find", "fd", "ag"]) { return (.Search, "Searched the files") }
+    if one_of(first, ["ls", "cat", "head", "tail", "sed", "wc", "less", "tree", "file", "stat", "bat"]) && !(first == "sed" && t.contains(" -i")) {
+        if first == "ls" || first == "tree" { return (.Read, "Listed files") }
+        let last: str = words[words.len() - 1].clone()
+        return (.Read, if last.contains(".") && !last.contains("|") && !last.contains("*") && !last.contains("$$") && words.len() > 1 { "Read ${last_part(cmd.split_whitespace()[words.len() - 1])}" } else { "Read files" })
+    }
+    if one_of(first, ["curl", "wget"]) { return (.Web, "Asked a web address") }
+    if one_of(first, ["npm", "pnpm", "yarn", "bun", "pip", "pip3", "brew", "cargo"]) && one_of(second, ["install", "add", "i", "ci"]) { return (.Run, "Installed packages") }
+    if one_of(first, ["rm", "trash"]) { return (.Run, "Deleted files") }
+    (.Run, "")
+}
+
+/// A line of the log, "Read src/x.rs" or "Bash: cargo check", as a deed; `note` is what the agent itself said the command is for.
+pub fn deed_of(line: str, note: str) -> Deed {
+    let t: str = line.trim()
+    let cut: u64 = t.len()
+    for i in 0..t.len() { let b: u8 = t.byte(i); if b == 32u8 || b == 58u8 { cut = i; break } }
+    let name: str = t[0u64..cut].clone()
+    let rest: str = t[cut..t.len()].trim()
+    if rest.starts_with(":") { rest = rest[1u64..rest.len()].trim() }
+    match name.lower() {
+        "bash" | "shell" | "exec" | "exec_command" | "run_command" | "run_shell_command" | "terminal" => {
+            if rest.is_empty() { return Deed { did: .Run, say: if note.is_empty() { "Ran a command" } else { note.clone() } } }
+            let bare: str = bare_command(rest)
+            let (did, say) = ran(bare)
+            Deed { did, say: if !note.is_empty() { note.clone() } else { say }, raw: bare }
+        }
+        "read" | "view" | "read_file" | "view_file" | "notebookread" => Deed { did: .Read, say: "Read ${if rest.is_empty() { "a file" } else { last_part(rest) }}", raw: if rest.contains("/") { rest } else { "" } }
+        "edit" | "multiedit" | "write" | "apply_patch" | "write_file" | "replace" | "notebookedit" | "write_to_file" => Deed { did: .Edit, say: if rest.is_empty() || rest == "(patch)" { "Edited files" } else { "${if name.lower().starts_with("write") { "Wrote" } else { "Edited" }} ${last_part(rest)}" }, raw: if rest.contains("/") { rest } else { "" } }
+        "grep" | "glob" | "search" | "find" | "grep_search" | "codebase_search" | "toolsearch" => Deed { did: .Search, say: if name.lower() == "toolsearch" { "Looked for a tool" } else { "Searched for" }, raw: rest }
+        "webfetch" | "fetch" | "web_fetch" => Deed { did: .Web, say: "Read a web page", raw: rest }
+        "websearch" | "web_search" | "google_web_search" => Deed { did: .Web, say: "Searched the web for", raw: rest }
+        "todowrite" | "taskcreate" | "taskupdate" | "tasklist" | "update_plan" => Deed { did: .Other, say: "Updated its plan" }
+        "skill" => Deed { did: .Other, say: "Used the skill", raw: rest }
+        "bashoutput" | "taskoutput" | "write_stdin" | "monitor" | "wait" => Deed { did: .Run, say: "Waited for a command" }
+        "killshell" | "taskstop" => Deed { did: .Run, say: "Stopped a command" }
+        "sendmessage" => Deed { did: .Other, say: "Wrote to another agent" }
+        _ => Deed { did: .Other, say: if note.is_empty() { "Used ${std.text.replace(name, "_", " ")}" } else { note.clone() }, raw: rest }
+    }
+}
+
+priv fn count_words(n: u64, one: str, more: str) -> str { if n == 1 { one } else { std.text.replace(more, "#", "$n") } }
+
+/// Several in a row as one sentence: "Read 3 files, edited 2 files, ran the tests".
+pub fn deeds_line(all: Vec<Did>) -> str {
+    let n: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let kinds: [Did; 9] = [.Read, .Search, .Web, .Edit, .Build, .Test, .Run, .Git, .Other]
+    for d in all { for k in 0..9u64 { if d == kinds[k] { n[k] += 1 } } }
+    let out: str = ""
+    for k in 0..9u64 {
+        if n[k] == 0 { continue }
+        let part: str = match kinds[k] {
+            .Read => count_words(n[k], "read a file", "read # files"), .Search => "searched", .Web => count_words(n[k], "looked on the web", "looked on the web # times"), .Edit => count_words(n[k], "made an edit", "made # edits")
+            .Build => count_words(n[k], "built it", "built it # times"), .Test => count_words(n[k], "ran the tests", "ran the tests # times"), .Run => count_words(n[k], "ran a command", "ran # commands"), .Git => "used git", .Other => count_words(n[k], "1 other step", "# other steps")
+        }
+        if out.is_empty() { out = "${part[0u64..1u64].upper()}${part[1u64..part.len()]}" } else { out = "$out, $part" }
+    }
+    out
+}
+
+/// What a command printed, fit to be read: no colour codes, of a line written over itself only the last state, no more
+/// empty lines than one, and of a long one its beginning and its end.
+pub const SAID_HEAD: u64 = 4
+pub const SAID_TAIL: u64 = 14
+pub const SAID_WIDE: u64 = 220
+
+pub fn plain_output(text: str) -> str {
+    // Only its ends are ever shown, so only they are cleaned.
+    let whole: str = text.clone()
+    if whole.len() > 24_000 {
+        let a: u64 = std.text.floor_char_boundary(whole, 6_000)
+        let b: u64 = std.text.floor_char_boundary(whole, whole.len() - 16_000)
+        whole = "${whole[0u64..a]}\n${whole[b..whole.len()]}"
+    }
+    let out: Vec<str> = []
+    for raw in whole.split("\n") {
+        let line: Vec<u8> = []
+        let b = std.bytes.of_str(raw)
+        let i: u64 = 0
+        while i < b.len() {
+            let c: u8 = b[i]
+            if c == 27u8 {
+                i += 1
+                if i < b.len() && b[i] == 91u8 { i += 1; while i < b.len() && !(b[i] >= 64u8 && b[i] <= 126u8) { i += 1 }; i += 1 }
+                else if i < b.len() && b[i] == 93u8 { while i < b.len() && b[i] != 7u8 && b[i] != 27u8 { i += 1 }; i += if i < b.len() && b[i] == 27u8 { 2 } else { 1 } }
+                else { i += 1 }
+                continue
+            }
+            if c == 13u8 { if i + 1 < b.len() { line.clear() } } else if c == 9u8 { line.push(32u8); line.push(32u8) } else if c >= 32u8 { line.push(c) }
+            i += 1
+        }
+        let l: str = std.text.from_utf8_lossy(line.view_of()).trim_end()
+        if l.len() > SAID_WIDE { l = "${l[0u64..std.text.floor_char_boundary(l, SAID_WIDE)]}…" }
+        if l.is_empty() && (out.is_empty() || out[out.len() - 1].is_empty()) { continue }
+        out.push(l)
+    }
+    while !out.is_empty() && out[out.len() - 1].is_empty() { let _ = out.try_remove(out.len() - 1) }
+    let all: str = ""
+    let n: u64 = out.len()
+    for i in 0..n {
+        if n > SAID_HEAD + SAID_TAIL + 1 && i >= SAID_HEAD && i < n - SAID_TAIL { if i == SAID_HEAD { all.push("\n⋯ ${n - SAID_HEAD - SAID_TAIL} more lines") }; continue }
+        if i > 0 { all.push("\n") }
+        all.push(out[i])
+    }
+    all
+}

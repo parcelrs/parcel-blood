@@ -1,0 +1,90 @@
+/// A trackpad swipe over a panel: the first pixels decide whether it scrolls or goes sideways, and it stays that way
+/// until the fingers lift and their momentum ends.
+namespace parcel
+
+/// How far a swipe goes before it switches.
+pub const SWIPE_FAR: f32 = 70.0
+/// A pause this long ends a swipe where nothing says that the fingers lifted.
+priv const PAUSE_NS: u64 = 200_000_000
+/// One let go too early eases back in this time.
+priv const BACK_NS: u64 = 180_000_000
+/// What comes in after a switch slides in for this long.
+pub const COME_NS: u64 = 240_000_000
+
+pub enum Stage { Start, Move, End, Glide }
+
+/// `axis`: 0 undecided, 1 sideways, 2 a scroll. `coast` is that of the swipe whose momentum still comes in.
+pub struct Swipe {
+    x: f32 = 0.0, y: f32 = 0.0, axis: u64 = 0, fired: bool = false, coast: u64 = 0, phased: bool = false, last_ns: u64 = 0
+    back_x: f32 = 0.0, back_ns: u64 = 0
+    /// The content that came in last: from which side, and when.
+    come: f32 = 0.0, come_ns: u64 = 0
+}
+
+priv fn size(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+
+priv fn Swipe.begin(mut s: Swipe) { s.x = 0.0; s.y = 0.0; s.axis = 0; s.fired = false; s.coast = 0 }
+
+/// Takes one event in: whether it belongs to a swipe (and must not scroll), and the way it switches, 1 to the next.
+pub fn Swipe.feed(mut s: Swipe, dx: f32, dy: f32, stage: Stage, now: u64) -> (bool, i64) {
+    let paused: bool = now.saturating_sub(s.last_ns) > PAUSE_NS
+    match stage {
+        .Start => { s.begin(); s.phased = true; s.back_ns = 0 }
+        .Glide => if s.coast != 0 { s.last_ns = now; return (s.coast == 1, 0) }
+        .Move => if !s.phased && paused { let x: f32 = s.live(now); s.begin(); s.back_x = x; s.back_ns = if x != 0.0 { now } else { 0 } }
+        .End => {}
+    }
+    s.last_ns = now
+    let mine: bool = false
+    let way: i64 = 0
+    if s.axis == 0 {
+        s.x += dx
+        s.y += dy
+        if size(s.x) + size(s.y) > 8.0 { s.axis = if size(s.x) > size(s.y) * 1.5 { 1 } else { 2 } }
+        // Held back from the list until it is known what it is.
+        mine = s.axis == 1 || s.axis == 0 && size(dx) > size(dy) * 0.5
+    } else if s.axis == 1 { s.x += dx; mine = true }
+    let far: f32 = if stage is .End { SWIPE_FAR * 0.45 } else { SWIPE_FAR }
+    if s.axis == 1 && !s.fired && size(s.x) > far { s.fired = true; way = if s.x < 0.0 { 1 } else { -1 } }
+    if stage is .End {
+        let (x, axis, fired) = (s.x, s.axis, s.fired)
+        s.begin()
+        s.coast = if axis == 0 { 3 } else { axis }
+        if axis == 1 && !fired { s.back_x = x; s.back_ns = now }
+        mine = axis == 1
+    }
+    (mine, way)
+}
+
+/// How far the content is moved now, by the fingers or easing back.
+pub fn Swipe.live(s: Swipe, now: u64) -> f32 {
+    if s.axis == 1 && !s.fired && s.x != 0.0 {
+        if s.phased || now.saturating_sub(s.last_ns) <= PAUSE_NS { return s.x }
+        return eased(s.x, now.saturating_sub(s.last_ns + PAUSE_NS))
+    }
+    if s.back_ns == 0 { 0.0 } else { eased(s.back_x, now.saturating_sub(s.back_ns)) }
+}
+
+priv fn eased(x: f32, past: u64) -> f32 {
+    if past >= BACK_NS { return 0.0 }
+    let left: f32 = 1.0 - past.to_f32() / BACK_NS.to_f32()
+    x * left * left * left
+}
+
+/// Something else came in, from the right (1) or the left (-1).
+pub fn Swipe.came(mut s: Swipe, way: f32, now: u64) { s.come = way; s.come_ns = now; s.back_ns = 0 }
+
+/// Where the content stands and how much of it shows. `give` is how far it follows the fingers.
+pub fn Swipe.place(s: Swipe, give: f32, now: u64) -> (f32, f32) {
+    if s.come_ns > 0 && now.saturating_sub(s.come_ns) < COME_NS {
+        let left: f32 = 1.0 - now.saturating_sub(s.come_ns).to_f32() / COME_NS.to_f32()
+        let rest: f32 = left * left * left
+        return (s.come * 40.0 * rest, 1.0 - 0.65 * rest)
+    }
+    let x: f32 = std.num.clamp(s.live(now), -SWIPE_FAR, SWIPE_FAR)
+    (x * give, 1.0 - size(x) / SWIPE_FAR * give)
+}
+
+pub fn Swipe.moves(s: Swipe, now: u64) -> bool {
+    s.live(now) != 0.0 || (s.come_ns > 0 && now.saturating_sub(s.come_ns) < COME_NS + 20_000_000) || (s.back_ns > 0 && now.saturating_sub(s.back_ns) < BACK_NS + 20_000_000)
+}

@@ -1,0 +1,126 @@
+/// A few drops of blood running down from the window's top edge. Now and then one swells, lets go and lands on the card
+/// below. The system moves it (`Dress.drip`), so the app draws nothing for it; `step` does the same frame by frame for a picture without a
+/// window. None while the window is behind or motion is reduced.
+namespace parcel
+
+/// Where each one hangs, how wide it is and how far it has run.
+const DROPS: [(f32, f32, f32); 7] = [(0.0, 3.0, 7.0), (9.0, 5.0, 19.0), (19.0, 3.0, 5.0), (27.0, 4.0, 12.0), (38.0, 6.0, 25.0), (50.0, 3.0, 9.0), (58.0, 4.0, 5.0)]
+/// Those that drip, in turn, and how long each waits before.
+const TURNS: [(u64, u64); 5] = [(4, 1_400), (1, 2_600), (4, 3_400), (3, 1_900), (1, 3_100)]
+const FILM: f32 = 2.0
+/// How long one swells, falls by how much more each second, and leaves a splash, in seconds and points.
+const SWELL: f32 = 1.1
+const PULL: f32 = 420.0
+const SPLASH: f32 = 0.4
+/// How much longer a drip is as its drop lets go, and where the drop lands.
+const MORE: f32 = 5.0
+const FLOOR: f32 = TITLE_H + 1.0
+
+/// Which turn it is, since when it moves (0 while it waits), when it was drawn last, and when the next one begins.
+@derive(Copy) pub struct Drip { turn: u64 = 0, since_ns: u64 = 0, drawn_ns: u64 = 0, next_ns: u64 = 0 }
+
+/// How it looks: how much longer the drip is, the drop's lower end (0 for none), and how much of the splash is left.
+@derive(Copy) pub struct Fall { more: f32, low: f32, splash: f32 }
+
+fn drip_ends(far: f32) -> f32 { SWELL + std.f32.sqrt(2.0 * (FLOOR - far - MORE) / PULL) + SPLASH }
+
+pub fn fall_at(far: f32, t: f32) -> Fall {
+    if t < SWELL { let part: f32 = t / SWELL; return Fall { more: MORE * part * part, low: 0.0, splash: 0.0 } }
+    let s: f32 = t - SWELL
+    // What is left of it springs back up.
+    let more: f32 = MORE * std.num.max(1.0 - s / 0.25, 0.0)
+    let low: f32 = far + MORE + PULL * s * s / 2.0
+    if low < FLOOR { return Fall { more, low, splash: 0.0 } }
+    Fall { more, low: 0.0, splash: std.num.clamp((drip_ends(far) - t) / SPLASH, 0.0, 1.0) }
+}
+
+/// Goes on with it. `still` is asked only as one begins. True when a frame is due.
+pub fn Drip.step(mut d: Drip, now: u64, awake: bool, still: bool) -> bool {
+    let (which, wait) = TURNS[d.turn % TURNS.len()]
+    if d.since_ns == 0 {
+        if d.next_ns == 0 || !awake { d.next_ns = now + wait * 1_000_000; return false }
+        if now < d.next_ns { return false }
+        if still { d.next_ns = now + 10_000_000_000; return false }
+        d.since_ns = now
+        d.drawn_ns = now
+        return true
+    }
+    let t: f32 = now.saturating_sub(d.since_ns).to_f32() / 1.0e9
+    if !awake || t >= drip_ends(DROPS[which].2) {
+        d.since_ns = 0
+        d.turn += 1
+        d.next_ns = now + TURNS[d.turn % TURNS.len()].1 * 1_000_000
+        return true
+    }
+    if now < d.due(awake) { return false }
+    d.drawn_ns = now
+    true
+}
+
+/// In a window the system moves them: which one lets go now, once for each turn.
+pub fn Drip.let_go(mut d: Drip, now: u64, awake: bool, still: bool) -> Option<u64> {
+    let (which, wait) = TURNS[d.turn % TURNS.len()]
+    if d.next_ns == 0 || !awake { d.next_ns = now + wait * 1_000_000; return .None }
+    if now < d.next_ns { return .None }
+    if still { d.next_ns = now + 10_000_000_000; return .None }
+    d.turn += 1
+    d.next_ns = now + (drip_ends(DROPS[which].2) * 1.0e9).to_u64() + TURNS[d.turn % TURNS.len()].1 * 1_000_000
+    .Some(which)
+}
+
+pub fn drops_at(x: f32, w: f32) -> f32 { x + w * 0.62 }
+
+fn hand_drop(m: Model, which: u64) needs { Dress } {
+    let (at, wide, far) = DROPS[which]
+    let (x, _, cw, _) = m.card()
+    let falls: f32 = drip_ends(far) - SWELL - SPLASH
+    Dress.drip((drops_at(x, cw) + at + 6.0).to_f64(), wide.to_f64(), far.to_f64(), MORE.to_f64(), FLOOR.to_f64(), SWELL.to_f64(), falls.to_f64(), SPLASH.to_f64(), m.drawn.to_f64(), if m.dark { 0xc4162au32 } else { 0xd0142bu32 })
+}
+
+/// When it wants to be looked at again. Swelling is slow, so half the frames do.
+pub fn Drip.due(d: Drip, awake: bool) -> u64 {
+    if !awake && d.since_ns == 0 { return std.u64.MAX }
+    if d.since_ns == 0 { return d.next_ns }
+    d.drawn_ns + if d.drawn_ns.saturating_sub(d.since_ns).to_f32() < SWELL * 1.0e9 { 33_000_000 } else { 8_000_000 }
+}
+
+/// The drop that moves now, and how. None while all of them hang.
+fn moving(m: Model) -> Option<(u64, Fall)> {
+    if m.drip.since_ns == 0 { return .None }
+    let which: u64 = TURNS[m.drip.turn % TURNS.len()].0
+    .Some((which, fall_at(DROPS[which].2, m.drip.drawn_ns.saturating_sub(m.drip.since_ns).to_f32() / 1.0e9)))
+}
+
+pub fn draw_drops(m: Model, x: f32, mut v: ui.View<Msg>) {
+    let from: ui.Color = if m.dark { ui.Color.srgb(0x7au8, 0x0au8, 0x16u8, 1.0) } else { ui.Color.srgb(0x9cu8, 0x0du8, 0x1cu8, 1.0) }
+    let to: ui.Color = if m.dark { ui.Color.srgb(0xc4u8, 0x16u8, 0x2au8, 1.0) } else { ui.Color.srgb(0xd0u8, 0x14u8, 0x2bu8, 1.0) }
+    let run: ui.StyleId = v.style(ui.Style { corners: .Capsule, gradient: .Some(ui.Gradient { from, to, vertical: true }) })
+    let shine: ui.StyleId = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.with_alpha(ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0), 0.45)) })
+    let now: Option<(u64, Fall)> = moving(m)
+    v.stack("blood", ui.Box { h: fixed(TITLE_H + 4.0), pad: ui.Insets { left: x } }) { mut v =>
+        // Wet along the edge, thinning out to both sides.
+        let dry: ui.Color = ui.Color.with_alpha(from, 0.0)
+        v.row("film", ui.Box { h: fixed(FILM) }) { mut v =>
+            v.rect("a", ui.Box { w: fixed(24.0), h: fixed(FILM), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: dry, to: from }) }) })
+            v.rect("b", ui.Box { w: fixed(26.0), h: fixed(FILM), style: v.style(ui.Style { bg: .Some(from) }) })
+            v.rect("c", ui.Box { w: fixed(24.0), h: fixed(FILM), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from, to: dry }) }) })
+        }
+        for i in 0..DROPS.len() {
+            let (at, wide, own) = DROPS[i]
+            let fall: Fall = match now { .Some(n) if n.0 == i => n.1, _ => Fall { more: 0.0, low: 0.0, splash: 0.0 } }
+            let far: f32 = own + fall.more
+            // It begins above the edge, so only its lower end is round.
+            v.row_ix(i, ui.Box { h: fixed(far), pad: ui.Insets { left: at + 6.0 } }) { mut v => v.rect("d", ui.Box { w: fixed(wide), h: fixed(far), style: run }) }
+            // Light catches on the long ones.
+            if wide >= 5.0 { v.col("s$i", ui.Box { pad: ui.Insets { left: at + 7.4, top: far - 7.0 } }) { mut v => v.rect("d", ui.Box { w: fixed(1.2), h: fixed(3.5), style: shine }) } }
+            // The drop gathers at the end before it goes.
+            let size: f32 = wide + 1.0
+            let low: f32 = if fall.low > 0.0 { fall.low } else if fall.more > 0.0 && fall.splash == 0.0 { far + 0.5 } else { 0.0 }
+            if low > 0.0 { v.col("f$i", ui.Box { pad: ui.Insets { left: at + 5.5, top: low - size - 1.0 } }) { mut v => v.rect("d", ui.Box { w: fixed(size), h: fixed(size + 1.0), style: run }) } }
+            if fall.splash > 0.0 {
+                let w: f32 = size + 9.0 * (1.0 - fall.splash)
+                v.col("p$i", ui.Box { pad: ui.Insets { left: at + 6.0 + (wide - w) / 2.0, top: FLOOR - 3.0 } }) { mut v => v.rect("d", ui.Box { w: fixed(w), h: fixed(1.0 + 1.5 * fall.splash), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.with_alpha(to, fall.splash)) }) }) }
+            }
+        }
+    }
+}

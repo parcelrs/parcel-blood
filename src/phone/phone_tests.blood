@@ -1,0 +1,59 @@
+/// Tests of what is said between this app and the phone's.
+namespace parcel
+
+test "what is sealed opens only with the key and unchanged" {
+    let key: Vec<u8> = Vec.filled(32, 7u8)
+    let other: Vec<u8> = Vec.filled(32, 8u8)
+    let nonce: Vec<u8> = Vec.filled(12, 1u8)
+    let frame: Vec<u8> = sealed(key.view_of(), nonce.view_of(), std.bytes.of_str("merhaba ş").view_of())
+    assert frame.len() == 12 + 10 + 16
+    assert unsealed(key.view_of(), frame.view_of()) == Option.Some("merhaba ş")
+    assert unsealed(other.view_of(), frame.view_of()) is .None
+    frame[14] = frame[14] ^ 1u8
+    assert unsealed(key.view_of(), frame.view_of()) is .None
+    assert unsealed(key.view_of(), frame.view_of()[0u64..20u64]) is .None
+}
+
+test "the relay's address makes the socket and the link" {
+    let key: Vec<u8> = Vec.filled(32, 0u8)
+    // The hash of 32 zero bytes, half of it.
+    assert room_of(key.view_of()) == "66687aadf862bd776c8fc18b8e9f8e20"
+    assert socket_of("wss://relay.example.com/", key.view_of()) == "wss://relay.example.com/ws?room=66687aadf862bd776c8fc18b8e9f8e20&role=mac"
+    assert socket_of("https://relay.example.com", key.view_of()).starts_with("wss://relay.example.com/ws?")
+    assert socket_of("relay.example.com", key.view_of()).starts_with("wss://relay.example.com/ws?")
+    assert socket_of("ws://127.0.0.1:8787", key.view_of()).starts_with("ws://127.0.0.1:8787/ws?")
+    assert socket_of("", key.view_of()) == "" && socket_of("ftp://x", key.view_of()) == "" && socket_of("a b", key.view_of()) == ""
+    let link: str = pair_link("wss://relay.example.com/", key.view_of())
+    assert link.starts_with("https://relay.example.com/#AAAA")
+    let part = link.split("#")
+    assert key_from(part[1]) == key && key_from("short").is_empty() && key_from("").is_empty()
+}
+
+test "titles stand still and screens lose their frames" {
+    assert still_title("✳ Fix login") == "Fix login" && still_title("⠐ Şema") == "Şema" && still_title("✳") == "✳"
+    let l: Vec<str> = bare_lines("╭───╮\r\n│ hi │\r\n\r\n> two\r\n", 60)
+    assert l.len() == 2 && l[0] == "hi" && l[1] == "> two"
+    assert bare_lines("a\nb\nc", 2) == ["b", "c"]
+}
+
+test "only known keys and safe names" {
+    assert key_named("enter") == "\r" && key_named("1") == "1" && key_named("ş") == "ş" && key_named("rm -rf") == "" && key_named("\x1b") == "" && key_named("") == ""
+    assert safe_file("../../etc/passwd") == "passwd" && safe_file("a\\b.png") == "b.png" && safe_file("..") == "file" && safe_file("") == "file" && safe_file(".zshrc") == "file"
+    assert is_picture_name("A.PNG") && !is_picture_name("a.txt")
+}
+
+priv fn op_kind(r: Result<(str, str, Vec<str>), str>) -> str { match r { .Ok(o) => o.0.clone(), .Err(_) => "" } }
+
+test "what the phone may do to a project" {
+    let files: Vec<str> = ["a"]
+    assert op_kind(phone_op("commit", "fix", "main", "x", files)) == "commit" && op_kind(phone_op("commit", "  ", "main", "x", files)) == ""
+    assert op_kind(phone_op("discard_all", "", "", "", [])) == "" && op_kind(phone_op("discard_all", "", "", "", files)) == "discard"
+    assert op_kind(phone_op("merge", "12|squash", "", "", files)) == "pr-merge" && op_kind(phone_op("merge", "12|--admin", "", "", files)) == "" && op_kind(phone_op("merge", "x|squash", "", "", files)) == ""
+    assert op_kind(phone_op("ready_pr", "--repo", "", "", files)) == "" && op_kind(phone_op("switch_branch", "-f", "", "", files)) == ""
+    assert op_kind(phone_op("create_pr", "", "main", "main", files)) == "" && op_kind(phone_op("create_pr", "T", "main", "x", files)) == "pr-create" && op_kind(phone_op("rm", "", "", "", files)) == ""
+}
+
+test "the folders of a repository" {
+    let t: Vec<PhTree> = parse_trees("worktree /a/main\nHEAD 1\nbranch refs/heads/main\n\nworktree /a/wt\nHEAD 2\nbranch refs/heads/fix/x\n\nworktree /a/gone\nHEAD 3\nprunable gone\n", "/a/wt")
+    assert t.len() == 2 && t[0].main && t[0].name == "main" && !t[1].main && t[1].branch == "fix/x" && t[1].current && !t[0].current
+}

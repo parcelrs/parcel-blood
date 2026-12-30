@@ -1,0 +1,90 @@
+/// The work behind the project import: the script is asked, what it found is listed, what was ticked comes in.
+namespace parcel
+
+priv fn ask_origins(mut m: Model, mut side: Side, what: str) {
+    for t in side.tasks { if t.0 == "bring" && t.1 == what { return } }
+    if what == "all" { m.bring.reading = true }
+    next_task(mut side, "bring", what)
+}
+
+priv fn space_names(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in m.workspaces { out.push(w.name.clone()) }
+    for s in m.spaces { if !s.gone { out.push(s.name.clone()) } }
+    out
+}
+
+priv fn do_bring(mut m: Model, mut side: Side, msg: BringDo, now: u64) needs { std.sys.Fs } {
+    match msg {
+        .Read => ask_origins(mut m, mut side, "all")
+        .Scan => ask_origins(mut m, mut side, "scan")
+        .Show => { m.bring_shown = !m.bring_shown; if m.bring_shown && !m.bring.read { ask_origins(mut m, mut side, "all") } }
+        .Fold(key) => if m.bring.open.remove(key) is .None { m.bring.open.insert(key.clone(), true) }
+        .Tick(key) => if m.bring.picked.remove(key) is .None { m.bring.picked.insert(key.clone(), true) }
+        .All { key, on } => for o in m.bring.origins {
+            if o.key != key { continue }
+            for s in o.sets { for f in s.folders { if on { m.bring.picked.insert(tick_key(key, f.1), true) } else { let _ = m.bring.picked.remove(tick_key(key, f.1)) } } }
+        }
+        .Take => {
+            let folders: u64 = m.bring.picked.len()
+            let made: u64 = 0
+            let grown: u64 = 0
+            let first: bool = m.workspaces[0].projects.is_empty()
+            for o in m.bring.origins {
+                let any: bool = false
+                for s in o.sets { for f in s.folders { if m.bring.picked.contains(tick_key(o.key, f.1)) { any = true } } }
+                if !any { continue }
+                let (a, b) = take_origin(mut m.spaces, mut m.brought, space_names(m), o, m.bring.picked)
+                made += a
+                grown += b
+            }
+            m.bring.picked = Map.new()
+            brought_here(mut m, mut side)
+            // Nothing was shown yet: the first of them comes up.
+            if first && made > 0 && m.workspaces.len() > 1 { m.queue.push(.WorkspacePick(m.workspaces.len() - made)) }
+            say(mut m, brought_words(folders, made, grown), false, now)
+        }
+    }
+    m.dirty = true
+}
+
+priv fn brought_here(mut m: Model, mut side: Side) needs { std.sys.Fs } {
+    reload(mut m)
+    for w in m.workspaces { for pr in w.projects { want_in(mut side, pr.icon) } }
+}
+
+priv fn origins_came(mut m: Model, mut side: Side, what: str, text: str, now: u64) needs { std.sys.Fs } {
+    let found: Vec<Origin> = parse_origins(text)
+    if what == "sync" {
+        let changed: bool = false
+        for o in found { if follow(mut m.spaces, mut m.brought, space_names(m), o) { changed = true } }
+        if changed { brought_here(mut m, mut side) }
+        return
+    }
+    if what == "all" {
+        // The folders that were scanned stay in the list.
+        let list: Vec<Origin> = move found
+        for o in m.bring.origins { if o.key.starts_with("folder:") { list.push(o.clone()) } }
+        m.bring.origins = move list
+        m.bring.reading = false
+        m.bring.read = true
+        return
+    }
+    if text.contains("E\x1f") { say(mut m, "No git repositories in that folder (three levels deep)", false, now) }
+    for o in found {
+        // All of it is ticked: the folder was chosen on purpose.
+        for s in o.sets { for f in s.folders { m.bring.picked.insert(tick_key(o.key, f.1), true) } }
+        m.bring.open.insert(o.key.clone(), true)
+        m.bring.origins.retain { x => x.key != o.key }
+        m.bring.origins.push(o.clone())
+    }
+}
+
+/// Every five minutes, when that was asked for and there is something to follow.
+priv const FOLLOW_NS: u64 = 300_000_000_000
+
+priv fn keep_following(mut m: Model, mut side: Side, now: u64) {
+    if now < side.follow_ns { return }
+    side.follow_ns = now + FOLLOW_NS
+    if m.prefs.on("sync_workspaces") && can_follow(m.brought) { ask_origins(mut m, mut side, "sync") }
+}

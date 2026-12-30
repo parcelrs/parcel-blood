@@ -1,0 +1,267 @@
+/// The work behind GitHub's steps: reading what it has now and then, and doing what the buttons say.
+namespace parcel
+
+/// How often a project is read again, and how often while its checks run.
+priv const HUB_NS: u64 = 120_000_000_000
+priv const HUB_SOON_NS: u64 = 20_000_000_000
+/// An agent that writes a pull request has this long.
+priv const WRITE_NS: u64 = 90_000_000_000
+
+/// A hidden command of its own, so nothing else waits for it.
+pub struct Quiet { run: Vec<Session> = [], out: std.bytes.Bytes, path: str = "", what: str = "", since_ns: u64 = 0 }
+
+pub fn Quiet.start(mut q: Quiet, sh: ui.Window, script: str, args: Vec<str>, path: str, what: str, now: u64) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let argv: Vec<str> = ["-c", script.clone(), "sh"]
+    for a in args { argv.push(a.clone()) }
+    let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(1600.0, 600.0)
+    let env: Vec<(str, str)> = []
+    let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try { ui.terminal.LocalSession.spawn_with_env("/bin/sh", argv.view_of(), path, size, env.view_of(), .None, [])? }
+    q.out.clear()
+    match move res {
+        .Ok(local) => {
+            let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() { .Some(fd) => sh.watch_fd(fd, EV_PTY), .None => .None }
+            q.run.push(Session { id: 0, local: move local, wake: move wake })
+            q.path = path.clone()
+            q.what = what.clone()
+            q.since_ns = now
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Reads GitHub when it is due and takes in what came; what was read before stays until then.
+priv fn look_at_hub(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    read_draft(mut m, mut side, mut rx, now)
+    if side.hub.run.is_empty() {
+        let .Some(g) = m.git.get_view(m.path) else { return }
+        if !g.remote || g.branch.is_empty() { return }
+        let branch: str = g.branch.clone()
+        let soon: bool = m.checks(g) is .Some(c) && c.state == .Pending
+        let key: str = "${m.path}\x1f$branch"
+        if side.hub_at.lookup(key) is .Some(at) { if now.saturating_sub(at) < (if soon { HUB_SOON_NS } else { HUB_NS }) { return } }
+        side.hub_at.insert(key, now)
+        let _ = side.hub.start(sh, HUB_SCRIPT, [branch.clone(), side.hub_me.clone()], m.path, branch, now)
+        return
+    }
+    if !drain(mut side.hub.run, mut side.hub.out, mut rx) { return }
+    end_session(mut side.hub.run, 0, false)
+    let path: str = side.hub.path.clone()
+    let .Some(h) = parse_hub(std.text.from_utf8_lossy(side.hub.out.view_of()), side.hub.what) else { let _ = m.hubs.remove(path); m.dirty = true; return }
+    if !h.me.is_empty() { side.hub_me = h.me.clone() }
+    if m.hubs.get_view(path) is .Some(old) {
+        let news = hub_news(old, h)
+        // A read that failed leaves what was known.
+        if !h.error.is_empty() && old.error.is_empty() { return }
+        if !news.is_empty() {
+            let body: str = ""
+            for n in news { body = if body.is_empty() { n.clone() } else { "$body · $n" } }
+            if m.focused { say(mut m, body, false, now) }
+            else if m.prefs.on("notify_github") { let _ = side.notes.add(Note { tab: std.u64.MAX, done: true, title: name_of(m, path), body, kind: 4 }, now) }
+        }
+    }
+    m.hubs.insert(path, move h)
+    m.dirty = true
+}
+
+/// GitHub is read again at once: something was pushed, merged or asked for.
+priv fn hub_due(mut side: Side, path: str) { let gone: Vec<str> = []; for k in side.hub_at.keys() { if k.starts_with("$path\x1f") { gone.push(k.clone()) } }; for k in gone { let _ = side.hub_at.remove(k) } }
+
+priv fn open_pull_form(mut m: Model, mut side: Side, sh: ui.Window, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let .Some(g) = m.git.get_view(m.path) else { return }
+    let (branch, base): (str, str) = (g.branch.clone(), if g.base.is_empty() { "main" } else { g.base.clone() })
+    if branch == base { say(mut m, "You're on $base. Switch to a branch to open a pull request from it.", false, now); return }
+    let s = new_sheet(m, 8, "Pull request")
+    s.text = "$branch into $base. It's pushed first when it needs to be."
+    s.yes = "Create pull request"
+    s.id = base
+    s.project = m.path.clone()
+    s.left = false
+    m.sheet = .Some(move s)
+    m.sheet_given = false
+    write_pull(mut m, mut side, sh, false, now)
+}
+
+/// Has the agent write both; what the person typed stays unless they asked for it again.
+priv fn write_pull(mut m: Model, mut side: Side, sh: ui.Window, again: bool, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if !side.pen.run.is_empty() { end_session(mut side.pen.run, 0, true) }
+    let writer: str = m.prefs.text("commit_agent")
+    let codex: bool = writer == "codex"
+    if writer == "off" { return }
+    let .Some(s) = std.mem.take(mut m.sheet) else { return }
+    if s.what == 8 {
+        let args: Vec<str> = [s.id.clone(), if codex || writer == "opencode" { writer.clone() } else { "claude" }]
+        if side.pen.start(sh, DRAFT_SCRIPT, args, s.project, if again { "again" } else { "" }, now) { s.say = "Writing the pull request with ${writer_name(writer)}…"; s.error = "" }
+    }
+    m.sheet = .Some(move s)
+}
+
+priv fn read_draft(mut m: Model, mut side: Side, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if side.pen.run.is_empty() { return }
+    let wanted: bool = match m.sheet { .Some(s) => s.has_pad() && s.project == side.pen.path, .None => false }
+    let late: bool = now.saturating_sub(side.pen.since_ns) > WRITE_NS
+    let ended: bool = drain(mut side.pen.run, mut side.pen.out, mut rx)
+    if !ended && !late && wanted { return }
+    end_session(mut side.pen.run, 0, !ended)
+    if !wanted { return }
+    let .Some(s) = std.mem.take(mut m.sheet) else { return }
+    s.say = ""
+    let who: str = writer_name(m.prefs.text("commit_agent"))
+    if s.what == 13 {
+        match parse_message(if late { "" } else { std.text.from_utf8_lossy(side.pen.out.view_of()) }, who) {
+            .Ok(text) => if side.pen.what == "again" || s.pad.field.value.trim().is_empty() { s.pad.field.set(to_field(text)) }
+            .Err(e) => s.error = e
+        }
+        m.sheet = .Some(move s)
+        m.dirty = true
+        return
+    }
+    match parse_draft(if late { "" } else { std.text.from_utf8_lossy(side.pen.out.view_of()) }, who) {
+        .Ok((title, body)) => {
+            let again: bool = side.pen.what == "again"
+            if again || s.fields[0].value.trim().is_empty() { s.fields[0].set(title) }
+            if again || s.pad.field.value.trim().is_empty() { s.pad.field.set(to_field(body)) }
+        }
+        .Err(e) => s.error = e
+    }
+    m.sheet = .Some(move s)
+    m.dirty = true
+}
+
+/// One of GitHub's own commands, with what is said once it worked.
+priv fn hub_op(mut m: Model, mut side: Side, sh: ui.Window, label: str, kind: str, message: str, args: Vec<str>, said: str)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env }
+{
+    if !side.op.is_empty() { return }
+    run_op(mut m, mut side, sh, label, kind, message, args)
+    m.doing_said = said.clone()
+}
+
+/// The message box in the panel is laid out as one in a conversation is.
+priv fn lay_pad(mut m: Model, sh: ui.Window, focused: bool, now: u64) needs { ui.WindowHost } {
+    let .Some(s) = std.mem.take(mut m.sheet) else { return }
+    if s.has_pad() {
+        let (changed, caret) = lay_chat(mut s.pad, sh, std.num.min(if s.what == 13 { 420.0 } else { 480.0 }, m.win_w - 32.0) - 34.0 - 22.0)
+        if changed { m.dirty = true }
+        if s.pad_at != caret { s.pad_at = caret; m.caret_ns = now }
+        let past: u64 = now.saturating_sub(m.caret_ns)
+        let show: bool = focused && (past > 8_000_000_000 || (past / 530_000_000) % 2 == 0)
+        if show != m.pad_on { m.pad_on = show; m.dirty = true }
+    }
+    m.sheet = .Some(move s)
+}
+
+priv fn do_gh(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, what: Gh, now: u64)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Process }
+{
+    let none = Git { changes: [], commits: [] }
+    let git: Git = (m.git.get_view(m.path) ?? none).to_owned()
+    match what {
+        .Go => match m.next_step(git) {
+            .None => {}
+            .Resolve => m.queue.push(.Gh(.Resolve))
+            .CreatePr => if m.route("create_pr").mode(m.with_cmd) == "dialog" { open_pull_form(mut m, mut side, sh, now) } else { ask_agent(mut m, mut side, mut ss, sh, fonts, mut next, "create_pr", "open the pull request", pull_words(if git.base.is_empty() { "main" } else { git.base }), now) }
+            .FixCi(_) => m.queue.push(.Gh(.FixCi))
+            .FixComments(n) => m.queue.push(.Gh(.FixComments(n)))
+            .Update(_) => m.queue.push(.UpdateBranch)
+            .Ready(n) => m.queue.push(.Gh(.Ready(n)))
+            .Investigate(n) => ask_agent(mut m, mut side, mut ss, sh, fonts, mut next, "fix_merge_blocked", "investigate the merge blocker", blocked_words(n), now)
+            .Merge(n) => { let way: str = m.merge_way(); hub_op(mut m, mut side, sh, "Merging…", "pr-merge", way, ["$n"], "Merged #$n") }
+            .Deploy { id, .. } => {
+                let line: str = m.ship_line(id)
+                m.ships.insert("merged:${m.path}:${git.branch}", "deployed")
+                m.queue.push(.Act(.Run { id, line }))
+            }
+            .Drop(b) => { ask_sheet(mut m, 9, "Delete $b?", "Its pull request is merged. Parcel switches to ${git.base}, brings it up to date and deletes $b here.", "Delete", true, b, []); right_sheet(mut m) }
+            .DropTree(b) => { ask_sheet(mut m, 9, "Delete this worktree?", "$b was merged. Its folder is removed from disk with the branch, and its open tabs close. Git refuses while something in it isn't committed.", "Delete", true, b, []); right_sheet(mut m) }
+        }
+        .Sure => {
+            let tree: bool = m.in_tree()
+            let b: str = git.branch.clone()
+            let path: str = m.path.clone()
+            // Asked again: it may have changed while the question stood there.
+            match m.next_step(git) { .Drop(_) | .DropTree(_) => {}, _ => { say(mut m, "The branch has changed since, so nothing was deleted", true, now); return } }
+            if tree { hub_op(mut m, mut side, sh, "Deleting…", "drop-tree", path, [b.clone()], "Deleted the worktree of $b"); m.doing_tree = true }
+            else { hub_op(mut m, mut side, sh, "Deleting…", "drop-branch", b, [git.base.clone()], "Deleted $b; on ${git.base} now") }
+        }
+        .Form => open_pull_form(mut m, mut side, sh, now)
+        .Write => write_pull(mut m, mut side, sh, true, now)
+        .Break => if std.mem.take(mut m.sheet) is .Some(s) { let _ = s.pad.field.commit(BREAK, now); m.sheet = .Some(move s) }
+        .Climb { step, keep } => if std.mem.take(mut m.sheet) is .Some(s) { let _ = climb(mut s.pad, step, keep); m.sheet = .Some(move s) }
+        .Create(draft) => {
+            let .Some(s) = std.mem.take(mut m.sheet) else { return }
+            let title: str = s.fields[0].value.trim()
+            if title.is_empty() || !side.op.is_empty() || s.project != m.path { m.sheet = .Some(move s); return }
+            let args: Vec<str> = [s.id.clone(), from_field(s.pad.field.value)]
+            if draft { args.push("--draft") }
+            hub_op(mut m, mut side, sh, "Creating…", "pr-create", title, args, if draft { "Draft pull request opened" } else { "Pull request opened" })
+        }
+        .Way(way) => {
+            m.ships.insert("way:${m.path}", way.clone())
+            if m.next_step(git) is .Merge(_) { m.queue.push(.Gh(.Go)) }
+        }
+        .Skip => m.ships.insert("merged:${m.path}:${git.branch}", "skipped")
+        .Resolve => ask_agent(mut m, mut side, mut ss, sh, fonts, mut next, "resolve_conflicts", "resolve the conflicts", RESOLVE_WORDS, now)
+        .FixCi => { let c = m.checks(git) ?? Checks { state: .Failing, total: 0 }; ask_agent(mut m, mut side, mut ss, sh, fonts, mut next, "fix_ci", "fix CI", ci_words(c.name, c.url), now) }
+        .FixComments(n) => ask_agent(mut m, mut side, mut ss, sh, fonts, mut next, "fix_comments", "fix the review comments", comments_words(n), now)
+        .Ready(n) => hub_op(mut m, mut side, sh, "Marking ready…", "pr-ready", "", ["$n"], "#$n is ready for review")
+        .Tests => { m.page = 3; if m.peek_r.open == 0.0 { m.right_hidden = false } }
+        .Ask(i) => if m.hub() is .Some(h) { if i < h.issues.len() {
+            let x = h.issues[i]
+            m.queue.push(.Act(.Ask { text: "Work on GitHub issue #${x.number}: ${x.title}\n${x.url}", agent: if m.last_new.smart() { m.last_new } else { m.kinds()[0] } }))
+        } }
+        .Pull(i) => if m.hub() is .Some(h) { if i < h.issues.len() {
+            let file: str = "${m.path}/.parcel/goal.md"
+            let .Some(text) = (try std.sys.Fs.read_text(file)).ok() else { return }
+            let more: str = add_step(text, "#${h.issues[i].number} ${h.issues[i].title}")
+            let kept: Result<(), std.sys.IoError> = try { std.sys.Fs.write(file, std.bytes.of_str(more))? }
+            if kept is .Ok(_) { reload(mut m); say(mut m, "Added to the goal", false, now) } else { say(mut m, "Couldn't write the goal", true, now) }
+        } }
+        .Pad(_) => {}
+    }
+    m.dirty = true
+}
+
+/// It opens on the side the button is on.
+priv fn right_sheet(mut m: Model) { if std.mem.take(mut m.sheet) is .Some(s) { s.left = false; m.sheet = .Some(move s) } }
+
+/// The panel a commit is written in; what was typed before is still there.
+priv fn open_commit(mut m: Model, mut side: Side, sh: ui.Window, push: bool, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let none = Git { changes: [], commits: [] }
+    let git: Git = (m.git.get_view(m.path) ?? none).to_owned()
+    if !m.doing.is_empty() { say(mut m, "Git is still busy with the last action; try again in a moment", true, now); return }
+    let staged: u64 = paths_of(git, true).len()
+    let n: u64 = if staged > 0 { staged } else { git.changes.len() }
+    if n == 0 { return }
+    let s = new_sheet(m, 13, if push && git.remote { "Commit and push" } else { "Commit changes" })
+    s.text = if staged > 0 { "${plural(n, "staged file")} will be committed." } else { "All ${plural(n, "changed file")} will be staged and committed." }
+    s.yes = if push && git.remote { "Commit and push" } else { "Commit" }
+    s.id = if push && git.remote { "push" } else { "" }
+    s.project = m.path.clone()
+    s.left = false
+    let had: str = match m.drafts.get_view(m.path) { .Some(f) => f.value.clone(), .None => "" }
+    s.pad.field.set(had)
+    m.sheet = .Some(move s)
+    m.sheet_given = false
+    if had.trim().is_empty() { write_message(mut m, mut side, sh, false, now) }
+}
+
+/// Has the agent write the message, or make one of what is in the box when it was asked to.
+priv fn write_message(mut m: Model, mut side: Side, sh: ui.Window, again: bool, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let who: str = m.prefs.text("commit_agent")
+    if who == "off" { return }
+    if !side.pen.run.is_empty() { end_session(mut side.pen.run, 0, true) }
+    let args: Vec<str> = [who.clone(), if m.prefs.text("commit_style") == "conventional" { "conventional" } else { "repo" }]
+    let .Some(s) = std.mem.take(mut m.sheet) else { return }
+    let own: str = if again { from_field(s.pad.field.value).trim() } else { "" }
+    args.push(own.clone())
+    if m.git.get_view(m.path) is .Some(g) { if paths_of(g, true).is_empty() { for f in paths_of(g, false) { args.push(f.clone()) } } }
+    if side.pen.start(sh, MESSAGE_SCRIPT, args, s.project, if again { "again" } else { "" }, now) { s.say = "${if own.is_empty() { "Writing a message" } else { "Polishing your message" }} with ${writer_name(who)}…"; s.error = "" }
+    m.sheet = .Some(move s)
+}
+
+/// What stands in the commit panel stays with the project until it is committed.
+priv fn keep_message(mut m: Model) {
+    let words: Option<(str, str)> = match m.sheet { .Some(s) => if s.what == 13 { .Some((s.project.clone(), s.pad.field.value.clone())) } else { .None }, .None => .None }
+    if words is .Some(w) { let f = ui.TextField {}; f.set(w.1); m.drafts.insert(w.0.clone(), move f) }
+}

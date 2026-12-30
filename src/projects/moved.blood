@@ -1,0 +1,156 @@
+/// A project's folder renamed or moved outside Parcel stays the same project: the disk knows it by a number that
+/// doesn't change with its name.
+namespace parcel
+
+/// `text` with the folder `from` taken over to `to`, when it names that folder or something in it: a path, or the key of
+/// a project or of its terminal below.
+pub fn moved_text(text: str, from: str, to: str) -> str {
+    for mark in ["", "dir:", "dock:"] {
+        let old: str = "$mark$from"
+        if text == old { return "$mark$to" }
+        if text.starts_with("$old/") { return "$mark$to${text[old.len()..text.len()]}" }
+    }
+    text.clone()
+}
+
+/// The same in a whole kept file, which is JSON.
+pub fn moved_json(text: str, moves: Vec<OwnPref>) -> str {
+    let out: str = text.clone()
+    for x in moves {
+        let (from, to): (str, str) = (std.json.encode(x.key), std.json.encode(x.value))
+        let (a, b): (str, str) = (from[1u64..(from.len() - 1u64)].clone(), to[1u64..(to.len() - 1u64)].clone())
+        for mark in ["", "dir:", "dock:"] {
+            out = std.text.replace(out, "\"$mark$a\"", "\"$mark$b\"")
+            out = std.text.replace(out, "\"$mark$a/", "\"$mark$b/")
+        }
+    }
+    out
+}
+
+/// Remembers that `from` is `to` now. What went there before goes on to the new place, and one that came back is forgotten.
+pub fn note_move(mut moves: Vec<OwnPref>, from: str, to: str) {
+    for x in mut moves { x.value = moved_text(x.value, from, to) }
+    moves.retain { x => x.key != from && x.key != x.value && x.key != to }
+    moves.push(OwnPref { key: from.clone(), value: to.clone() })
+}
+
+/// What the disk knows a folder by, or nothing when it isn't there.
+priv fn folder_id(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(s) { if s.kind == .Dir && s.inode > 0 { return "${s.inode}" } }
+    ""
+}
+
+/// Folders that are gone and are somewhere else now, the ones above first.
+priv fn gone_places(ids: Vec<OwnPref>) -> Vec<OwnPref> needs { Dress, std.sys.Fs } {
+    let out: Vec<OwnPref> = []
+    for x in ids {
+        if is_there(x.key) { continue }
+        let room: Vec<u8> = Vec.filled(1024, 0u8)
+        let n: u64 = Dress.where_now(std.bytes.of_str(x.key).view_of(), std.num.parse_u64(x.value) ?? 0, mut room)
+        if n == 0 || n > 1024 { continue }
+        let to: str = std.text.from_utf8_lossy(room.view_of()[0u64..n])
+        if to != x.key && !to.contains("/.Trash") { out.push(OwnPref { key: x.key.clone(), value: to }) }
+    }
+    out.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    out
+}
+
+/// The kept file as it reads now that some folders are elsewhere.
+priv fn own_followed(text: str) -> str needs { Dress, std.sys.Fs } {
+    let .Some(o) = parse_own(text) else { return text.clone() }
+    let found = gone_places(o.ids)
+    if found.is_empty() { return text.clone() }
+    let .Some(n) = parse_own(moved_json(text, found)) else { return text.clone() }
+    n.moves = o.moves.clone()
+    for x in found { note_move(mut n.moves, x.key, x.value) }
+    encode_own(n)
+}
+
+priv fn rekey<T>(mut map: Map<str, T>, from: str, to: str) {
+    let names: Vec<str> = []
+    for k in map.keys() { names.push(k.clone()) }
+    for k in names {
+        let new: str = moved_text(k, from, to)
+        if new == k { continue }
+        if map.remove(k) is .Some(v) { if !map.contains(new) { map.insert(new, move v) } }
+    }
+}
+
+priv fn move_all(mut list: Vec<str>, from: str, to: str) {
+    let out: Vec<str> = []
+    for x in list { let n: str = moved_text(x, from, to); if !out.contains(n) { out.push(n) } }
+    list = move out
+}
+
+/// Every few seconds: which project's folder has another name now. Its tabs, terminals and settings go with it.
+priv fn follow_folders(mut m: Model, mut side: Side, now: u64) needs { Dress, std.sys.Fs } {
+    if now < side.moved_ns { return }
+    side.moved_ns = now + 3_000_000_000
+    for w in m.workspaces { for p in w.projects {
+        let id: str = folder_id(p.path)
+        if id.is_empty() { continue }
+        let known: bool = false
+        for x in mut m.ids { if x.key == p.path { known = true; x.value = id.clone() } }
+        if !known { m.ids.push(OwnPref { key: p.path.clone(), value: id }) }
+    } }
+    let found = gone_places(m.ids)
+    if found.is_empty() { return }
+    for x in found {
+        let (a, b): (str, str) = (x.key.clone(), x.value.clone())
+        note_move(mut m.moves, a, b)
+        m.ids.retain { y => y.key != b }
+        for y in mut m.ids { y.key = moved_text(y.key, a, b) }
+        for t in mut m.tabs {
+            t.path = moved_text(t.path, a, b)
+            t.cwd = moved_text(t.cwd, a, b)
+            t.later = moved_text(t.later, a, b)
+            t.sight = moved_text(t.sight, a, b)
+            let e = std.mem.replace(mut t.edit, .None)
+            t.edit = match move e { .Some(x) => { x.path = moved_text(x.path, a, b); .Some(move x) }, .None => .None }
+        }
+        m.path = moved_text(m.path, a, b)
+        move_all(mut m.added, a, b)
+        move_all(mut m.unfolded, a, b)
+        move_all(mut m.docks, a, b)
+        for s in mut m.spaces { move_all(mut s.folders, a, b) }
+        for w in mut m.workspaces { move_all(mut w.own, a, b) }
+        rekey(mut m.front, a, b)
+        rekey(mut m.names, a, b)
+        rekey(mut m.labels, a, b)
+        rekey(mut m.used_here, a, b)
+        rekey(mut m.bases, a, b)
+        rekey(mut m.ships, a, b)
+        rekey(mut m.envs, a, b)
+        rekey(mut m.drafts, a, b)
+        rekey(mut m.recent, a, b)
+        rekey(mut side.open, a, b)
+        for f in mut side.faces.book { f.path = moved_text(f.path, a, b) }
+    }
+    m.queue.push(.Reload)
+    m.dirty = true
+}
+
+/// The folder Claude Code keeps a project's conversations in is named after its path, one dash for each UTF-16 unit that
+/// is no plain letter or digit.
+pub fn claude_folder(path: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(path).view_of() {
+        let plain: bool = b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8
+        if plain { out.push(b) } else if b < 128u8 || b >= 192u8 { out.push(45u8); if b >= 240u8 { out.push(45u8) } }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// It continues a conversation only from the folder it is kept for, so after a rename the conversation goes along.
+priv fn bring_talk(m: Model, session: str, cwd: str) needs { std.sys.Fs } {
+    if !m.moves.any({ x => cwd == x.value || cwd.starts_with("${x.value}/") }) { return }
+    let file: str = claude_file(m.home, session)
+    if file.is_empty() { return }
+    let to: str = "${m.home}/.claude/projects/${claude_folder(cwd)}"
+    if parent_of(file) == to || is_there("$to/$session.jsonl") { return }
+    let _ = try std.sys.Fs.make_dir_all(to)
+    let _ = try std.sys.Fs.rename(file, "$to/$session.jsonl")
+    // What its helpers said is beside it.
+    let beside: str = "${parent_of(file)}/$session"
+    if is_there(beside) && !is_there("$to/$session") { let _ = try std.sys.Fs.rename(beside, "$to/$session") }
+}

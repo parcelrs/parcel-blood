@@ -1,0 +1,159 @@
+/// The work behind the Disk page: folders looked through a few at a time, one hidden command at once that measures or
+/// cleans, and what it says taken in.
+namespace parcel
+
+pub struct DiskWork { run: Vec<Session> = [], out: std.bytes.Bytes, what: str = "", key: str = "", jobs: Vec<(str, str)> = [], look: Vec<(str, str, str, u64)> = [], caches: bool = false }
+
+/// The folders nothing outside of may be deleted from, besides home.
+priv fn disk_roots(m: Model, temp: str) -> Vec<str> {
+    let out: Vec<str> = [temp.clone()]
+    for w in m.workspaces { for pr in w.projects { if !out.contains(pr.path) { out.push(pr.path.clone()) } } }
+    out
+}
+
+priv fn disk_scan(mut m: Model, mut side: Side) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if m.disk.cleaning() { return }
+    end_session(mut side.disk.run, 0, true)
+    side.disk.out.clear()
+    side.disk.what = ""
+    side.disk.key = ""
+    side.disk.jobs = [("disk", "")]
+    side.disk.look = []
+    side.disk.caches = true
+    m.disk.items = []
+    m.disk.picked = []
+    m.disk.listed = false
+    m.disk.started = true
+    m.disk.of = m.workspaces[m.ws].name.clone()
+    for pr in m.workspaces[m.ws].projects { if pr.path != m.home { side.disk.look.push((pr.path.clone(), pr.name.clone(), pr.path.clone(), 1)) } }
+}
+
+priv fn do_disk(mut m: Model, mut side: Side, act: DiskAct) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    match act {
+        .Show => {
+            m.disk.open = !m.disk.open
+            if m.disk.open {
+                m.goals = false; m.grid = false; m.settings = 0; m.start = 0; m.in_dock = false
+                if !m.disk.started || m.disk.of != m.workspaces[m.ws].name { disk_scan(mut m, mut side) }
+            }
+        }
+        .Scan => disk_scan(mut m, mut side)
+        .Pick(key) => if m.disk.picked.contains(key) { m.disk.picked.retain { k => k != key } } else { m.disk.picked.push(key.clone()) }
+        .All(project) => {
+            let can = m.disk.pickable(project)
+            let all: bool = !can.any({ k => !m.disk.picked.contains(k) })
+            m.disk.picked.retain { k => !can.contains(k) }
+            if !all { for k in can { m.disk.picked.push(k.clone()) } }
+        }
+        .Ask(key) => ask_disk(mut m, [key.clone()])
+        .AskPicked => ask_disk(mut m, m.disk.picked.clone())
+        .Volumes => m.disk.volumes = !m.disk.volumes
+        .Sure => {
+            m.disk.freed = 0
+            m.disk.failed = []
+            let keys: Vec<str> = std.mem.take(mut m.disk.asking)
+            for key in keys {
+                if m.disk.at(key) is .Some(i) { if !m.disk.items[i].cleaning { m.disk.items[i].cleaning = true; m.disk.items[i].error = ""; side.disk.jobs.push(("clean", key.clone())) } }
+            }
+            m.disk.picked.retain { k => !keys.contains(k) }
+        }
+    }
+    m.dirty = true
+}
+
+priv fn ask_disk(mut m: Model, keys: Vec<str>) {
+    let going: Vec<str> = []
+    let sum: u64 = 0
+    let label: str = ""
+    for k in keys { if m.disk.at(k) is .Some(i) { if !m.disk.items[i].cleaning { going.push(k.clone()); label = m.disk.items[i].label.clone(); if m.disk.items[i].size > 0 { sum += m.disk.items[i].size.to_u64() } } } }
+    if going.is_empty() { return }
+    m.disk.volumes = false
+    ask_sheet(mut m, 7, if going.len() == 1 { "Clean $label" } else { "Clean ${going.len()} items" }, "Deleted for good, not moved to the Trash.", "Clean ${size_text(sum)}", true, "", [])
+    m.disk.asking = move going
+}
+
+/// One step: a few folders looked into, or the next command started, or what it said taken in.
+priv fn run_disk(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !m.disk.started { return }
+    if side.disk.caches {
+        side.disk.caches = false
+        for j in find_caches(m.home, temp_dir()) { side.disk.jobs.push(("size", j.key.clone())); m.disk.items.push(j.clone()) }
+        m.dirty = true
+    }
+    let until: u64 = now + 3_000_000
+    while !side.disk.look.is_empty() && std.sys.Clock.now() < until {
+        let .Some(t) = (try side.disk.look.pop()).ok() else { break }
+        let found: Vec<Junk> = []
+        for n in look_in(t.0, t.1, t.2, t.3, mut found) { side.disk.look.push((t.0.clone(), t.1.clone(), n.clone(), t.3 + 1)) }
+        // A project inside another one is looked through twice.
+        for j in found { if m.disk.at(j.key) is .None { side.disk.jobs.push(("size", j.key.clone())); m.disk.items.push(j.clone()); m.dirty = true } }
+    }
+    if side.disk.look.is_empty() && !m.disk.listed { m.disk.listed = true; m.dirty = true }
+    if side.disk.run.is_empty() {
+        // What was asked for goes before more measuring.
+        let at: u64 = 0
+        for k in 0..side.disk.jobs.len() { if side.disk.jobs[k].0 == "clean" { at = k; break } }
+        let .Some(job) = side.disk.jobs.try_remove(at) else { return }
+        let args: Vec<str> = ["-c", DISK_SCRIPT, "sh", job.0.clone()]
+        if job.0 != "disk" {
+            let .Some(i) = m.disk.at(job.1) else { return }
+            let j = m.disk.items[i]
+            args.push(if j.wipe == "docker" && job.0 == "clean" && m.disk.volumes { "docker-volumes" } else { j.wipe.clone() })
+            if job.0 == "clean" {
+                let roots = disk_roots(m, temp_dir())
+                let why: str = ""
+                for path in j.paths { if why.is_empty() { why = disk_trouble(path, m.home, roots) } }
+                if !why.is_empty() { m.disk.items[i].cleaning = false; m.disk.items[i].error = why.clone(); m.disk.failed.push(why); disk_done(mut m, side, now); return }
+            }
+            for path in j.paths { args.push(path.clone()) }
+        }
+        let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(1600.0, 600.0)
+        let env: Vec<(str, str)> = [("HOME", m.home.clone())]
+        let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try { ui.terminal.LocalSession.spawn_with_env("/bin/sh", args.view_of(), m.home, size, env.view_of(), .None, [])? }
+        side.disk.out.clear()
+        match move res {
+            .Ok(local) => {
+                let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() { .Some(fd) => sh.watch_fd(fd, EV_PTY), .None => .None }
+                side.disk.run.push(Session { id: 0, local: move local, wake: move wake })
+                side.disk.what = job.0.clone()
+                side.disk.key = job.1.clone()
+            }
+            .Err(e) => { if m.disk.at(job.1) is .Some(i) { m.disk.items[i].cleaning = false; m.disk.items[i].error = "Couldn't start: $e" }; m.dirty = true }
+        }
+        return
+    }
+    if !drain(mut side.disk.run, mut side.disk.out, mut rx) { return }
+    end_session(mut side.disk.run, 0, false)
+    m.dirty = true
+    let (what, key): (str, str) = (side.disk.what.clone(), side.disk.key.clone())
+    let said: bool = false
+    for r in parse_disk(std.text.from_utf8_lossy(side.disk.out.view_of())) {
+        if r.0 == "D" { m.disk.total = r.1; m.disk.free = r.2; continue }
+        let .Some(i) = m.disk.at(key) else { continue }
+        said = true
+        let before: i64 = std.num.max(m.disk.items[i].size, 0)
+        let left: i64 = r.1.to_i64()
+        m.disk.items[i].size = if r.3.is_empty() || what == "clean" { left } else { -1 }
+        m.disk.items[i].at = r.2.to_i64()
+        m.disk.items[i].error = r.3.clone()
+        if what == "clean" {
+            m.disk.items[i].cleaning = false
+            m.disk.items[i].gone = m.disk.items[i].wipe == "remove" && left == 0 && r.3.is_empty()
+            if before > left { m.disk.freed += (before - left).to_u64() }
+            if !r.3.is_empty() { m.disk.failed.push(r.3.clone()) }
+        }
+    }
+    if !said && what != "disk" { if m.disk.at(key) is .Some(i) { m.disk.items[i].cleaning = false; m.disk.items[i].error = "It couldn't be measured"; if what == "clean" { m.disk.failed.push("the command stopped") } } }
+    if what == "clean" { disk_done(mut m, side, now) }
+}
+
+/// The last one asked for is through: what came of it.
+priv fn disk_done(mut m: Model, side: Side, now: u64) {
+    m.dirty = true
+    for j in side.disk.jobs { if j.0 == "clean" { return } }
+    let n: u64 = m.disk.failed.len()
+    let freed: str = size_text(m.disk.freed)
+    say(mut m, if n == 0 { "Freed $freed" } else if n == 1 { "Freed $freed. One item could not be cleaned: ${m.disk.failed[0]}" } else { "Freed $freed. $n items could not be cleaned: ${m.disk.failed[0]}" }, n > 0, now)
+    // What was deleted whole isn't there to clean again.
+    m.disk.items.retain { j => !j.gone }
+}

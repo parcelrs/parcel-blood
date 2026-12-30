@@ -1,0 +1,62 @@
+/// Steps played by a check instead of a person.
+namespace parcel
+
+/// One step of a check, as the events a person would cause: "x,y" clicks, "@x,y" rests there, "!x,y" clicks with
+/// the right button, "%x,y" with the middle one, "&x,y" with ⌘ held, "|x,y" scrolls back there, "~x,y>x,y" drags without letting go, "." lets go there,
+/// "=word" types ("_" for a space), "^k" is ⌘k, "^^k" ⇧⌘k, "^`" ⌃`, "#27" a key by its number, "+27" with ⇧.
+priv fn probe_events(step: str, now: u64) -> Vec<ui.engine.HostEvent> {
+    let out: Vec<ui.engine.HostEvent> = []
+    let rest: str = if step.len() > 1 { step[1u64..step.len()].clone() } else { "" }
+    if step.starts_with("=") {
+        for ch in std.text.chars(std.text.replace(rest, "_", " ")) { out.push(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: ch.to_i32(), t_ns: now }) }
+        return out
+    }
+    if step.starts_with("#") || step.starts_with("+") {
+        let code: i32 = (std.num.parse_u64(rest) ?? 0).to_i32()
+        return [ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: if step.starts_with("+") { 2 } else { 0 }, a: code, b: 0, t_ns: now }]
+    }
+    // "?4:63234" is a key with its modifiers: 1 command, 2 shift, 4 option, 8 control.
+    if step.starts_with("?") {
+        let two = rest.split(":")
+        return [ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: (std.num.parse_u64(two[0]) ?? 0).to_u32(), a: (std.num.parse_u64(two[two.len() - 1]) ?? 0).to_i32(), b: 0, t_ns: now }]
+    }
+    if step.starts_with("^") {
+        let shift: bool = rest.starts_with("^")
+        let code: i32 = rest.byte(rest.len() - 1).to_i32()
+        return [ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: if code == 96 { 8 } else if shift { 3 } else { 1 }, a: code, b: 0, t_ns: now }]
+    }
+    let first: str = step[0u64..1u64].clone()
+    let ends = (if "@!%~.&|$".contains(first) { rest } else { step.clone() }).split(">")
+    let points: Vec<(i32, i32)> = []
+    for e in ends {
+        let xy = e.split(",")
+        points.push((((std.num.parse_f64(xy[0]) ?? 0.0) * 16.0).to_i32(), ((std.num.parse_f64(xy[xy.len() - 1]) ?? 0.0) * 16.0).to_i32()))
+    }
+    let button: u32 = match first { "!" => 0x10000, "%" => 0x20000, "&" => 1, _ => 0 }
+    let from = points[0]
+    let to = points[points.len() - 1]
+    if first != "." { out.push(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: from.0, b: from.1, t_ns: now }) }
+    if first == "@" { return out }
+    if first == "|" { out.push(ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: 1600, t_ns: now }); return out }
+    if first != "." { out.push(ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: button, a: from.0, b: from.1, t_ns: now }) }
+    if first == "~" {
+        for k in 1..=8i32 { out.push(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: from.0 + (to.0 - from.0) * k / 8, b: from.1 + (to.1 - from.1) * k / 8, t_ns: now }) }
+        return out
+    }
+    out.push(ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: button, a: to.0, b: to.1, t_ns: now })
+    // "$x,y" is three clicks at once.
+    if first == "$" { for _i in 0..2u64 { for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] { out.push(ui.engine.HostEvent { kind, mods: button, a: to.0, b: to.1, t_ns: now }) } } }
+    out
+}
+
+/// Set for checks (`PARCEL_BLOOD_SECS`): opens a tab, runs `PARCEL_BLOOD_CMD` in it, does the steps in
+/// `PARCEL_BLOOD_CLICKS` and quits. With `PARCEL_BLOOD_SHOT` it draws without a window and saves a picture.
+priv struct Probe { shot: str, cmd: str, agent: Agent, clicks: Vec<str>, secs: u64 }
+
+priv fn read_probe() -> Option<Probe> needs { std.sys.Env } {
+    let .Some(secs) = std.sys.Env.var("PARCEL_BLOOD_SECS") else { return .None }
+    let agent: Agent = kind_named(std.sys.Env.var("PARCEL_BLOOD_AGENT") ?? "")
+    let clicks: Vec<str> = (std.sys.Env.var("PARCEL_BLOOD_CLICKS") ?? "").split(" ")
+    clicks.retain { c => !c.is_empty() }
+    .Some(Probe { shot: std.sys.Env.var("PARCEL_BLOOD_SHOT") ?? "", cmd: std.sys.Env.var("PARCEL_BLOOD_CMD") ?? "", agent, clicks: move clicks, secs: std.num.parse_u64(secs) ?? 3 })
+}

@@ -1,0 +1,117 @@
+/// What is kept between runs, put together, written and brought back.
+namespace parcel
+
+priv fn own_tab(m: Model, t: Tab) -> OwnTab {
+    if t.far is .Some(f) { return OwnTab { project: t.path.clone(), cwd: f.id.clone(), title: t.title.clone(), agent: "server", session: "", origin: f.dir.clone(), front: m.front.lookup(t.path) == .Some(t.id), used: t.used } }
+    if !t.tool.is_empty() { return OwnTab { project: t.path.clone(), cwd: t.tool.clone(), title: t.title.clone(), agent: "tool", session: "", origin: "", front: m.front.lookup(t.path) == .Some(t.id), used: t.used } }
+    if t.edit is .Some(e) { return OwnTab { project: t.path.clone(), cwd: e.path.clone(), title: t.title.clone(), agent: "file", session: "", origin: if t.rich { "rich" } else { "" }, front: m.front.lookup(t.path) == .Some(t.id), used: t.used } }
+    if !t.sight.is_empty() || !t.later.is_empty() { return OwnTab { project: t.path.clone(), cwd: if t.sight.is_empty() { t.later.clone() } else { t.sight.clone() }, title: t.title.clone(), agent: "file", session: "", origin: if t.rich { "rich" } else { "" }, front: m.front.lookup(t.path) == .Some(t.id), used: t.used } }
+    if t.diff is .Some(d) { return OwnTab { project: t.path.clone(), cwd: "", title: d.subject.clone(), agent: "changes", session: "", origin: "${d.scope}|${d.hash}", front: m.front.lookup(t.path) == .Some(t.id), used: t.used } }
+    if t.graph is .Some(g) { return OwnTab { project: t.path.clone(), cwd: "", title: t.title.clone(), agent: "graph", session: "", origin: if g.all { "all" } else { "" }, front: m.front.lookup(t.path) == .Some(t.id), used: t.used } }
+    if t.home { return OwnTab { project: t.path.clone(), cwd: "", title: t.title.clone(), agent: "home", session: "", origin: "", front: m.front.lookup(t.path) == .Some(t.id), used: t.used } }
+    OwnTab { project: t.path.clone(), cwd: t.cwd.clone(), title: t.title.clone(), agent: agent_name(t.agent), session: t.session.clone(), origin: t.origin.clone(), front: m.front.lookup(t.path) == .Some(t.id), used: t.used, chat: t.chat.on, named: t.named }
+}
+
+priv fn tab_from(m: Model, t: OwnTab, id: u64) -> Tab {
+    if t.agent == "server" { return Tab { id, path: t.project.clone(), title: t.title.clone(), agent: .Viewer, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)), used: t.used, far: .Some(Far { id: t.cwd.clone(), name: t.title.clone(), dir: t.origin.clone() }) } }
+    if t.agent == "tool" { return Tab { id, path: t.project.clone(), title: t.title.clone(), agent: .Viewer, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)), used: t.used, tool: t.cwd.clone() } }
+    if t.agent == "file" { return Tab { id, path: t.project.clone(), title: t.title.clone(), agent: .Viewer, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)), used: t.used, later: t.cwd.clone(), rich: t.origin == "rich" } }
+    if t.agent == "changes" {
+        let part: Vec<str> = t.origin.split("|")
+        let d = Diff { scope: std.num.parse_u64(part[0]) ?? 0, hash: if part.len() > 1 { part[1].clone() } else { "" }, subject: t.title.clone() }
+        return Tab { id, path: t.project.clone(), title: d.title(), agent: .Viewer, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)), used: t.used, diff: .Some(move d), later: "diff" }
+    }
+    if t.agent == "graph" { return Tab { id, path: t.project.clone(), title: t.title.clone(), agent: .Viewer, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)), used: t.used, graph: .Some(Graph { all: t.origin == "all" }), later: "diff" } }
+    if t.agent == "home" { return Tab { id, path: t.project.clone(), title: t.title.clone(), agent: .Viewer, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)), used: t.used, home: true } }
+    let agent: Agent = kind_named(t.agent)
+    Tab { id, path: t.project.clone(), title: if t.title.is_empty() { agent.label() } else { t.title.clone() }, agent, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)), cwd: t.cwd.clone(), named: t.named, asleep: true, session: t.session.clone(), origin: t.origin.clone(), used: t.used, chat: Chat { on: t.chat && agent.smart() } }
+}
+
+/// Everything worth remembering. The other Parcel's conversations are left out until they are opened here.
+priv fn remember(m: Model) -> Own {
+    let o = Own {
+        workspace: m.workspaces[m.ws].name.clone(), path: m.path.clone(), left_w: m.left_w.to_f64(), right_w: m.right_w.to_f64()
+        here: agent_names(m.here), routes: kept_routes(m), left_hidden: m.left_hidden, right_hidden: m.right_hidden, page: m.page, font: m.font_pt.to_f64(), tabs: [], orders: [], dropped: m.dropped.clone(), docks: m.docks.clone(), dock_h: m.dock_h.to_f64()
+        mode: m.mode.clone(), unfolded: m.unfolded.clone(), added: m.added.clone(), last_new: agent_name(m.last_new), recent_open: m.recent_open, look: 1, prefs: m.prefs.kept(), sorts: [], used: []
+    }
+    let kept: Vec<u64> = []
+    for t in m.tabs {
+        if (t.agent == .Viewer && !t.flat() && t.later.is_empty() && t.edit is .None) || !t.far_id.is_empty() || t.exited || !t.run.is_empty() || (t.asleep && t.session.is_empty() && !t.origin.is_empty()) { continue }
+        o.tabs.push(own_tab(m, t))
+        kept.push(t.id)
+    }
+    keep_reviews(m.reviews, kept, mut o.tabs)
+    o.spaces = m.spaces.clone()
+    o.moves = m.moves.clone()
+    o.ids = m.ids.clone()
+    o.brought = m.brought.clone()
+    o.skipped = m.skipped.clone()
+    o.runs = m.own_runs.clone()
+    for k in m.envs.keys() { if m.envs.lookup(k) is .Some(e) { o.envs.push(OwnPref { key: k.clone(), value: e }) } }
+    for k in m.ships.keys() { if m.ships.lookup(k) is .Some(e) { o.ships.push(OwnPref { key: k.clone(), value: e }) } }
+    for k in m.names.keys() { if m.names.lookup(k) is .Some(e) { o.names.push(OwnPref { key: k.clone(), value: e }) } }
+    for k in m.recent.keys() { if m.recent.get_view(k) is .Some(l) { if !l.is_empty() { o.recents.push(OwnOrder { name: k.clone(), paths: l.to_owned() }) } } }
+    for k in m.labels.keys() { if m.labels.lookup(k) is .Some(e) { o.labels.push(OwnPref { key: k.clone(), value: e }) } }
+    for pr in m.workspaces[0].projects { if m.bases.lookup(pr.path) is .Some(b) { o.bases.push(OwnPref { key: pr.path.clone(), value: b }) } }
+    for w in m.workspaces {
+        if m.ordered.contains(w.name) { o.orders.push(OwnOrder { name: w.name.clone(), paths: w.own.clone() }) }
+        if m.resorted.contains(w.name) { o.sorts.push(OwnPref { key: w.name.clone(), value: w.how.clone() }) }
+        if w.name == m.workspaces[0].name { for p in w.projects { if m.used_here.lookup(p.path) is .Some(at) { o.used.push(OwnUse { path: p.path.clone(), at }) } } }
+    }
+    o
+}
+
+priv const SAVE_NS: u64 = 3_000_000_000
+
+/// Writes down the tabs when they changed, at most every few seconds and once at the end.
+priv fn save(mut m: Model, mut side: Side, now: u64, last: bool) needs { std.sys.Fs } {
+    if side.file.is_empty() || side.second || (!last && now.saturating_sub(side.saved_ns) < SAVE_NS) { return }
+    side.saved_ns = now
+    find_codex(mut m, mut side)
+    let text: str = encode_own(remember(m))
+    if text == side.saved { return }
+    if (try std.sys.Fs.write_atomic(side.file, std.bytes.of_str(text).view_of())).ok() is .Some(_) { side.saved = text }
+}
+
+/// Puts the window back as it was: workspace, project, panels and orders.
+priv fn restore_look(mut m: Model, o: Own) needs { std.sys.Fs } {
+    for r in o.recents { m.recent.insert(r.name.clone(), r.paths.clone()) }
+    for k in o.here { let a: Agent = kind_named(k); if a.smart() { m.here.push(a) } }
+    for k in o.names { m.names.insert(k.key.clone(), k.value.clone()) }
+    for k in o.labels { m.labels.insert(k.key.clone(), k.value.clone()) }
+    if o.look > 0 {
+        m.left_w = std.num.clamp(o.left_w, 170.0, 420.0).to_f32()
+        m.right_w = std.num.clamp(o.right_w, 220.0, 560.0).to_f32()
+        m.dock_h = std.num.clamp(o.dock_h, 90.0, 900.0).to_f32()
+    }
+    m.font_pt = std.num.clamp(o.font, 8.0, 28.0).to_f32()
+    m.left_hidden = o.left_hidden
+    m.right_hidden = o.right_hidden
+    m.left.open = if o.left_hidden { 0.0 } else { 1.0 }
+    m.right.open = if o.right_hidden { 0.0 } else { 1.0 }
+    m.page = if o.look == 0 { 0 } else { std.num.min(o.page, 3) }
+    if !o.mode.is_empty() { m.mode = o.mode.clone() }
+    m.unfolded = o.unfolded.clone()
+    m.added = o.added.clone()
+    m.recent_open = o.recent_open
+    if !o.last_new.is_empty() { m.last_new = kind_named(o.last_new) }
+    for k in o.prefs { m.prefs.put(k.key, k.value) }
+    for k in o.routes { m.routes.insert(k.key.clone(), k.value.clone()) }
+    m.dropped = o.dropped.clone()
+    m.skipped = o.skipped.clone()
+    m.own_runs = o.runs.clone()
+    for e in o.envs { m.envs.insert(e.key.clone(), e.value.clone()) }
+    for e in o.ships { m.ships.insert(e.key.clone(), e.value.clone()) }
+    for b in o.bases { m.bases.insert(b.key.clone(), b.value.clone()) }
+    m.docks = o.docks.clone()
+    for u in o.used { m.used_here.insert(u.path.clone(), u.at) }
+    add_projects(mut m)
+    for i in 0..m.workspaces.len() {
+        for w in o.orders { if w.name == m.workspaces[i].name { m.workspaces[i].own = w.paths.clone(); m.workspaces[i].how = "Own"; m.ordered.push(w.name.clone()) } }
+        for w in o.sorts { if w.key == m.workspaces[i].name { m.workspaces[i].how = w.value.clone(); m.resorted.push(w.key.clone()) } }
+        for pr in mut m.workspaces[i].projects { if m.used_here.lookup(pr.path) is .Some(at) { pr.used = std.num.max(pr.used, at) } }
+        m.workspaces[i].arrange()
+        if m.workspaces[i].name == o.workspace { m.ws = i }
+    }
+    if (try std.sys.Fs.exists(o.path)).ok() ?? false { m.path = o.path.clone() } else { select_project(mut m, 0) }
+}

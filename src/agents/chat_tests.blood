@@ -1,0 +1,174 @@
+namespace parcel
+
+priv fn sample() -> str {
+    let lines: Vec<str> = [
+        r#"{"type":"user","uuid":"1","message":{"role":"user","content":"Fix the bug"}}"#
+        r#"{"type":"user","uuid":"2","isMeta":true,"message":{"role":"user","content":"hidden"}}"#
+        r#"{"type":"user","uuid":"3","message":{"role":"user","content":"<command-name>/model</command-name>"}}"#
+        r#"{"type":"assistant","uuid":"4","cwd":"/a/b","message":{"id":"m","content":[{"type":"thinking","thinking":""},{"type":"text","text":"On it."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/a/b/src/x.rs"}}]}}"#
+        r#"{"type":"assistant","uuid":"4","cwd":"/a/b","message":{"id":"m","content":[{"type":"text","text":"On it."}]}}"#
+        r#"{"type":"assistant","uuid":"5","message":{"id":"n","content":[{"type":"tool_use","id":"q1","name":"AskUserQuestion","input":{"questions":[{"question":"Which?","options":[{"label":"A"},{"label":"Beta"}]}]}}]}}"#
+    ]
+    let out: str = ""
+    for l in lines { out.push("$l\n") }
+    out
+}
+
+test "Claude's lines become turns, once each, without the harness's notes" {
+    let c = Chat {}
+    c.feed(sample(), false)
+    assert c.turns.len() == 4
+    assert c.turns[0].who == .User && c.turns[0].text == "Fix the bug"
+    assert c.turns[1].who == .Agent && c.turns[1].blocks.len() == 1
+    assert c.turns[2].who == .Tool && c.turns[2].text == "Read src/x.rs"
+    assert c.turns[3].who == .Question && c.turns[3].options.len() == 2 && c.turns[3].plain
+    assert c.waiting() == .Some(3)
+}
+
+test "a question's answer is found, and it waits no more" {
+    let c = Chat {}
+    c.feed(sample(), false)
+    c.feed(r#"{"type":"user","uuid":"6","toolUseResult":{"answers":{"Which?":"Beta"}},"message":{"content":[{"type":"tool_result","tool_use_id":"q1","content":"ok"}]}}"#, false)
+    assert c.turns[3].done && c.turns[3].answer == "Beta"
+    assert c.waiting() is .None
+}
+
+test "a message on its way is taken away when the file has it" {
+    let c = Chat { pending: ["merhaba  dünya", "two"] }
+    c.feed(r#"{"type":"user","uuid":"9","message":{"content":"merhaba dünya"}}"#, false)
+    assert c.pending.len() == 1 && c.pending[0] == "two"
+}
+
+test "Codex's lines become turns" {
+    let c = Chat {}
+    c.feed(r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x"},{"type":"input_text","text":"selam"}]}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"no"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c","input":"await run({cmd: \"ls -la\\npwd\"})"}}
+{"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"d","arguments":"{\"command\":[\"bash\",\"-lc\",\"cargo check\"]}"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Tamam"}]}}"#, true)
+    assert c.turns.len() == 4
+    assert c.turns[0].text == "selam"
+    assert c.turns[1].text == "Bash: ls -la"
+    assert c.turns[2].text == "Bash: cargo check"
+    assert c.turns[3].who == .Agent
+}
+
+test "an answer is taken apart into blocks" {
+    let b = blocks_of("# Başlık\nBir **kalın** ve `kod`.\nikinci satır\n\n- ilk\n  devamı\n- iki\n1. bir\n\n```rust\nfn a() {\n    x\n}\n```\n| A | B |\n|---|---|\n| 1 | 2 |\n---\nson")
+    assert b.len() == 10
+    assert b[0].shape == .Head && b[0].runs[0].text == "Başlık"
+    assert b[1].shape == .Para && b[1].runs.len() == 5 && b[1].runs[1].face == .Strong && b[1].runs[3].face == .Code
+    assert b[2].shape == .Item && b[2].runs.len() == 2
+    assert b[4].mark == "1."
+    assert b[5].shape == .Code && b[5].runs[0].text == "fn a() {\n    x\n}"
+    assert b[6].shape == .Row && b[6].deep == 1 && b[7].deep == 0
+    assert b[8].shape == .Rule && b[9].runs[0].text == "son"
+}
+
+test "marks without a partner stay, and links read as their names" {
+    assert runs_of("2 ** 3 `x").len() >= 1
+    let r = runs_of("see [the docs](https://a.b) şimdi")
+    assert r.len() == 1 && r[0].text == "see the docs şimdi"
+}
+
+test "nothing is typed into an agent that asks for something" {
+    let t = Tab { id: 1, path: "/a", title: "t", agent: .Claude, pane: ui.terminal.PaneState.new(4, 10, .Dark), last_out_ns: 1_000 }
+    assert !t.takes_words(2_000)
+    t.live = DONE
+    assert t.takes_words(2_000)
+    t.live = ASKING
+    assert !t.takes_words(2_000)
+    t.live = WORKING
+    t.agent = .Codex
+    assert t.takes_words(2_000) && !t.takes_words(2_000 + QUIET_NS)
+}
+
+test "an answer in Turkish, as Claude wrote it" {
+    let b = blocks_of("# Örnek Başlık\n\nBu metinde **kalın yazı** ve `satır içi kod` var.\n\n- Birinci madde\n  - Alt madde\n    - Daha derin alt madde\n- İkinci madde\n\n| Tür | Sözdizimi |\n|---|---|\n| Kalın | `**metin**` |\n| Başlık | `# metin` |\n\n```rust\nfn main() {\n    let name = \"Parcel\";\n    println!(\"Merhaba, {name}!\");\n}\n```\n")
+    assert b.len() == 10
+    assert b[1].runs.len() == 5 && b[1].runs[1].text == "kalın yazı" && b[1].runs[3].text == "satır içi kod"
+    assert b[4].deep == 2 && b[9].shape == .Code
+}
+
+test "letters longer than a byte are never cut" {
+    for s in ["ığüşöç", "**ığ", "`ş", "ş` ü ** ı", "🙂**🙂**🙂", "**🙂`ı`**", "[ı](ş", "***ö***"] {
+        let n: u64 = 0
+        for r in runs_of(s) { n += r.text.len() }
+        assert n > 0
+        let _ = blocks_of("# $s\n- $s\n| $s |\n> $s")
+        let c = Chat {}
+        c.feed("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":${std.json.encode("cmd: $s")}}}", true)
+        assert c.turns.len() == 1
+    }
+}
+
+test "several questions of one call are answered one after another" {
+    let c = Chat {}
+    c.feed(r#"{"type":"assistant","uuid":"5","message":{"id":"n","content":[{"type":"tool_use","id":"q1","name":"AskUserQuestion","input":{"questions":[{"question":"Colour?","options":[{"label":"Red"},{"label":"Blue"}]},{"question":"Size?","options":[{"label":"Small"},{"label":"Large"}]}]}}]}}"#, false)
+    assert c.turns.len() == 2 && c.turns[0].plain && c.beside(c.turns[0]) == 2
+    assert c.waiting() == .Some(0)
+    c.picks.push(("q1|Colour?", 2))
+    assert c.pick_of(c.turns[0]) == 2 && c.waiting() == .Some(1)
+    c.picks.push(("q1|Size?", 1))
+    assert c.waiting() is .None
+}
+
+test "a choice is only sent while the screen shows it" {
+    assert shows_choices("Colour?\n ❯ 1. Dark red\n   2. Blue\n", ["Dark red", "Blue"])
+    assert !shows_choices(" ❯ 1. Small\n   2. Large\n", ["Dark red", "Blue"])
+    assert !shows_choices("anything", [])
+}
+
+test "Codex is free only at its empty line" {
+    assert codex_free("OpenAI Codex\n\n› Ask Codex to do anything\n\n  gpt-5 · ~/a\n")
+    assert !codex_free("Do you trust this folder?\n› 1. Yes, continue\n  2. No, quit\n")
+    assert !codex_free("Update available\n› Skip\n  Press enter to continue\n")
+    assert !codex_free("starting\n")
+}
+
+test "only the parts in sight are drawn, and the rest keep their height" {
+    let c = Chat { shown: 200, tall_w: 800.0 }
+    for i in 0..100u64 { c.turns.push(Turn { key: i, who: if i % 2 == 0 { Who.User } else { Who.Agent }, text: "some words" }) }
+    let parts = c.parts()
+    assert(parts.len() == 100)
+    // Nothing is known yet: all of them are drawn.
+    assert(c.in_sight(parts, 800.0, 600.0).len() == 100)
+    for x in parts { c.tall.insert(x.key, Tall { stamp: x.stamp, h: 90.0 }) }
+    c.at = 5000.0
+    let shown = c.in_sight(parts, 800.0, 600.0)
+    let (tall, drawn): (f32, u64) = (0.0, 0)
+    for (_, blank) in shown { if blank > 0.0 { tall += blank } else { tall += 90.0; drawn += 1 } }
+    tall += (shown.len() - 1).to_f32() * PART_GAP
+    assert(drawn > 15 && drawn < 25)
+    assert(std.f32.abs(tall - (100.0 * 100.0 - PART_GAP)) < 1.0)
+    assert(shown[0].1 > 0.0 && shown[shown.len() - 1].1 > 0.0)
+    // Another width, or a turn that changed, is laid out again.
+    assert(c.in_sight(parts, 700.0, 600.0).len() == 100)
+    c.turns[0].text = "other words than before"
+    assert(c.in_sight(c.parts(), 800.0, 600.0)[0].1 == 0.0)
+}
+
+test "tools in a row are one part" {
+    let c = Chat {}
+    for i in 0..5u64 { c.turns.push(Turn { key: i, who: if i == 0 { Who.User } else { Who.Tool }, text: "x" }) }
+    let parts = c.parts()
+    assert(parts.len() == 2 && parts[1].from == 1 && parts[1].to == 5)
+}
+
+test "a tool keeps what it was for, what it said and whether it failed" {
+    let c = Chat {}
+    c.feed("{\"type\":\"assistant\",\"uuid\":\"a\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"node x.js\",\"description\":\"Make the icons\"}}]}}\n{\"type\":\"user\",\"uuid\":\"b\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"is_error\":true,\"content\":\"no such file\"}]}}\n", false)
+    assert c.turns.len() == 1 && c.turns[0].deed.say == "Make the icons" && c.turns[0].failed && c.turns[0].answer == "no such file"
+    let shut: u64 = c.parts()[0].stamp
+    c.open.push(c.turns[0].key + SAID_KEY)
+    assert c.parts()[0].stamp != shut
+    let d = Chat {}
+    d.feed("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"k\",\"arguments\":\"{\\\"cmd\\\":\\\"cargo test\\\"}\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"k\",\"output\":\"Chunk ID: 1\\nWall time: 1.2 seconds\\nProcess exited with code 101\\nOutput:\\nboom\"}}\n", true)
+    assert d.turns.len() == 1 && d.turns[0].deed.did == .Test && d.turns[0].failed && d.turns[0].answer == "boom"
+}
+
+test "one star around words goes, others stay" {
+    assert unstarred("a *readable* list, *two words*.") == "a readable list, two words."
+    assert unstarred("2 * 3 * 4 and *.rs or a*b*c") == "2 * 3 * 4 and *.rs or a*b*c"
+    assert unstarred("*çok* iyi*") == "çok iyi*" && unstarred("*") == "*"
+}

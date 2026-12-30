@@ -1,0 +1,114 @@
+/// The work behind the app's own updates: looks once a day, fetches in the background, and starts the swap on the way out.
+namespace parcel
+
+priv const RENEW_NS: u64 = 86_400_000_000_000
+
+/// `app` is the bundle to replace and `dir` where the new one waits; `hand` when someone asked for it, `go` when the app
+/// should come back as the new one, and `asked` for the quit that goes with it.
+pub struct RenewWork { q: Quiet, url: str = "", app: str = "", dir: str = "", next_ns: u64 = 0, hand: bool = false, got: Option<Release> = .None, go: bool = false, asked: bool = false, mark: bool = false }
+
+/// Where this app is and where its list comes from. A check only looks when it brings a list of its own.
+priv fn begin_renew(mut m: Model, mut side: Side, dir: str, trial: bool, now: u64) needs { std.sys.Env, std.sys.Process } {
+    let own: str = std.sys.Env.var("PARCEL_UPDATE_URL") ?? ""
+    side.renew.url = if own.is_empty() { UPDATE_URL } else { own.clone() }
+    side.renew.app = bundle_of((try std.sys.Process.self_path()).ok() ?? "")
+    side.renew.dir = dir.clone()
+    m.renew.why = renew_why(side.renew.app)
+    if m.renew.why.is_empty() && (!trial || !own.is_empty()) { side.renew.next_ns = now + (if trial { 100_000_000 } else { 20_000_000_000 }) }
+    for i in 0..8u64 {
+        let flag: str = std.sys.Env.arg(i) ?? ""
+        let what: str = std.sys.Env.arg(i + 1) ?? ""
+        if flag == "--updated-from" { side.renew.mark = true; say(mut m, "Updated to Parcel Blood $VERSION", false, now) }
+        if flag == "--update-rolled-back" { say(mut m, "Parcel Blood $what didn't start, so the version before it is back", true, now) }
+    }
+}
+
+/// The window is up: the swap may keep this version.
+priv fn started_well(mut side: Side) needs { std.sys.Fs } {
+    if !side.renew.mark { return }
+    side.renew.mark = false
+    let _ = try std.sys.Fs.write("${side.renew.dir}/launch-ok", [111u8, 107u8])
+}
+
+priv fn renew_failed(mut m: Model, mut side: Side, text: str) {
+    // Nobody asked, so nobody is told; what is ready or on offer stays.
+    m.renew.stage = if side.renew.hand { .Failed } else { .Idle }
+    m.renew.error = if side.renew.hand { text.clone() } else { "" }
+    m.dirty = true
+}
+
+priv fn do_renew(mut m: Model, mut side: Side, act: RenewDo) {
+    m.dirty = true
+    match act {
+        .Check => if side.renew.q.run.is_empty() && m.renew.why.is_empty() && m.renew.stage != .Ready { side.renew.hand = true; side.renew.next_ns = 1 }
+        .Download => if side.renew.q.run.is_empty() && m.renew.stage == .Available { side.renew.hand = true; m.renew.stage = .Downloading }
+        .Restart => if m.renew.stage == .Ready { side.renew.go = true; side.renew.asked = true; m.queue.push(.Quit) }
+    }
+}
+
+priv fn look_at_renew(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    let official: bool = side.renew.url == UPDATE_URL
+    let may: str = if official { "https" } else { "https,file" }
+    let who: str = "ParcelBlood/$VERSION"
+    if side.renew.q.run.is_empty() {
+        if m.renew.stage == .Downloading {
+            let .Some(r) = side.renew.got else { renew_failed(mut m, mut side, "Check again first"); return }
+            if !side.renew.q.start(sh, RENEW_FETCH, [r.url.clone(), r.sha.clone(), side.renew.dir.clone(), r.version.clone(), who, may], "/", "fetch", now) { renew_failed(mut m, mut side, "The download couldn't start") }
+            return
+        }
+        if side.renew.next_ns == 0 || now < side.renew.next_ns { return }
+        side.renew.next_ns = now + RENEW_NS
+        if m.renew.stage == .Ready || !side.renew.hand && !m.prefs.on("auto_update") { return }
+        if !side.renew.q.start(sh, RENEW_CHECK, [side.renew.url.clone(), side.renew.dir.clone(), who, may], "/", "check", now) { renew_failed(mut m, mut side, "The check couldn't start"); return }
+        m.renew.stage = .Checking
+        m.dirty = true
+        return
+    }
+    if !drain(mut side.renew.q.run, mut side.renew.q.out, mut rx) { return }
+    end_session(mut side.renew.q.run, 0, false)
+    m.dirty = true
+    let said: Vec<str> = std.text.replace(std.text.from_utf8_lossy(side.renew.q.out.view_of()), "\x1e", "").split("\x1d")
+    let word: str = if said.len() > 1 { said[1].trim() } else { "" }
+    if side.renew.q.what == "fetch" {
+        side.renew.hand = side.renew.hand || word == "wrong"
+        match word {
+            "ready" => { m.renew.stage = .Ready; m.renew.error = "" }
+            "wrong" => renew_failed(mut m, mut side, "The download isn't the file that was released. Nothing was installed.")
+            "room" | "folder" => renew_failed(mut m, mut side, "The update couldn't be unpacked. Is the disk full?")
+            _ => renew_failed(mut m, mut side, "The download was cut off")
+        }
+        side.renew.hand = false
+        return
+    }
+    match word {
+        "ok" => take_list(mut m, mut side, official, if said.len() > 2 { said[2].trim() } else { "" })
+        "none" => { if side.renew.hand { m.renew.stage = .Latest } else { m.renew.stage = .Idle } }
+        "folder" => renew_failed(mut m, mut side, "The update folder couldn't be made")
+        _ => renew_failed(mut m, mut side, "The update server couldn't be reached")
+    }
+    if m.renew.stage != .Downloading { side.renew.hand = false }
+}
+
+/// The list came: it counts only with a good signature, unless it is one of the person's own choosing and has none.
+priv fn take_list(mut m: Model, mut side: Side, official: bool, machine: str) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = (try std.sys.Fs.read("${side.renew.dir}/latest.json")).ok() ?? []
+    let sig: Option<str> = (try std.sys.Fs.read_text("${side.renew.dir}/latest.json.sig")).ok()
+    let good: bool = match sig { .Some(s) => signed_by(UPDATE_KEY, bytes, s), .None => !official }
+    if !good { side.renew.hand = true; renew_failed(mut m, mut side, "The list of releases isn't signed by Parcel. Nothing was installed."); return }
+    let target: str = if machine == "arm64" { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" }
+    let .Some(r) = parse_release(std.text.from_utf8_lossy(bytes.view_of()), target, m.prefs.text("update_channel") == "nightly") else { m.renew.stage = .Latest; return }
+    if !is_newer(r.version, VERSION) || official && !r.url.starts_with("https://") { m.renew.stage = .Latest; return }
+    m.renew.version = r.version.clone()
+    m.renew.notes = r.notes.clone()
+    side.renew.got = .Some(move r)
+    // Asked for by hand, it waits for the button; on its own it is fetched and then offered.
+    m.renew.stage = if side.renew.hand { .Available } else { .Downloading }
+}
+
+/// The last thing before the end: a command that outlives this app takes over.
+priv fn swap_after(app: str, dir: str, version: str) needs { std.sys.Process, std.sys.Env } {
+    let c = std.sys.command("/bin/sh")
+    let opener: str = std.sys.Env.var("PARCEL_BLOOD_OPENER") ?? "/usr/bin/open"
+    for a in ["-c", "s=$$1; shift; /usr/bin/nohup /bin/sh -c \"$$s\" sh \"$$@\" >/dev/null 2>&1 </dev/null &", "sh", RENEW_SWAP, "${std.sys.Process.pid()}", app.clone(), "$dir/new/Parcel Blood.app", "$dir/launch-ok", VERSION, version.clone(), opener] { std.sys.arg(mut c, a) }
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}

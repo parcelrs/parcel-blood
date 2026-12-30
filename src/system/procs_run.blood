@@ -1,0 +1,172 @@
+/// The work behind the dev processes: a hidden command looks while the panel is open or the count is in the menu bar,
+/// another stops what was asked for, and the menu bar's item is kept.
+namespace parcel
+
+/// `next_ns` is when to look again; `cwds` the folders of processes already asked for, with the command they ran then,
+/// `homes` the projects of folders; `again` a server to start once `after` is gone: folder, line, process, not before
+/// and not after.
+pub struct DevWork {
+    look: Quiet, stop: Quiet, next_ns: u64 = 0, table: DevTable = DevTable {}, wants: Vec<(u64, DevKind)> = []
+    cwds: Map<u64, (str, str)> = Map.new(), homes: Map<str, (str, str, str)> = Map.new(), homes_ns: u64 = 0
+    stops: Vec<(u64, str)> = [], again: Vec<(str, str, u64, u64, u64)> = [], tray: str = "-"
+}
+
+priv fn do_dev(mut m: Model, mut side: Side, act: DevDo, now: u64) {
+    m.dirty = true
+    match act {
+        .Show => { m.devs.open = !m.devs.open; m.devs.picking = false; m.devs.picked = []; side.dev.next_ns = 0 }
+        .Shut => m.devs.open = false
+        .Tab(t) => { m.devs.tab = t; m.devs.picking = false; m.devs.picked = [] }
+        .Again => side.dev.next_ns = 0
+        .Prefs => { m.devs.open = false; m.settings = 1 }
+        .Open(port) => if m.devs.picking { flip(mut m.devs.picked, port) } else { flip(mut m.devs.shown, port) }
+        .OpenJob(pid) => flip(mut m.devs.jobs, pid)
+        .Fold { port, pid } => if m.devs.folded.any({ f => f.0 == port && f.1 == pid }) { m.devs.folded.retain { f => f.0 != port || f.1 != pid } } else { m.devs.folded.push((port, pid)) }
+        .Pick(on) => { m.devs.picking = on; m.devs.picked = [] }
+        .StopPicked => {
+            for port in m.devs.picked { stop_dev(mut m, mut side, port, now) }
+            m.devs.picking = false
+            m.devs.picked = []
+        }
+        .Stop(port) => stop_dev(mut m, mut side, port, now)
+        .StopJob(pid) => for j in m.devs.now.jobs { if j.pid == pid && !m.devs.jobs_going.contains(pid) { m.devs.jobs_going.push(pid); side.dev.stops.push((pid, j.run.clone())); side.dev.next_ns = now + 700_000_000 } }
+        .Restart(port) => for s in m.devs.now.servers {
+            if s.port != port || m.devs.going.contains(port) { continue }
+            // As it was started here, when it was; else its own command line in its folder.
+            let (dir, line): (str, str) = (s.cwd.clone(), if s.run.is_empty() { s.command.clone() } else { s.run.clone() })
+            if m.dev_tab(s.above) is .Some(i) { if !m.tabs[i].run.is_empty() { dir = m.tabs[i].cwd.clone(); line = m.tabs[i].run.clone() } }
+            side.dev.again.push((dir, line, s.top, now + 900_000_000, now + 5_000_000_000))
+            m.devs.going.push(port)
+            side.dev.stops.push((s.top, s.run.clone()))
+            side.dev.next_ns = now + 700_000_000
+        }
+        .Browse(port) => { m.devs.open = false; m.queue.push(.OpenOutside("http://localhost:$port")) }
+        .Copy(port) => { m.queue.push(.CopyIt { text: "http://localhost:$port", say: "Copied http://localhost:$port" }) }
+        .Go(id) => if m.index_of(id) is .Some(i) {
+            m.devs.open = false
+            let path: str = m.tabs[i].path.clone()
+            if path.starts_with("dock:") { m.queue.push(.Go { path: project_path(path), tab: 0 }); show_dock(mut m, project_path(path), id) } else { m.queue.push(.Go { path, tab: id }) }
+        }
+    }
+}
+
+fn flip(mut list: Vec<u64>, k: u64) { if list.contains(k) { list.retain { x => x != k } } else { list.push(k) } }
+
+/// Stops the whole command, not only what listens: what started it would start it again.
+priv fn stop_dev(mut m: Model, mut side: Side, port: u64, now: u64) {
+    for s in m.devs.now.servers {
+        if s.port != port || m.devs.going.contains(port) { continue }
+        m.devs.going.push(port)
+        side.dev.stops.push((s.top, s.run.clone()))
+        side.dev.next_ns = now + 700_000_000
+    }
+}
+
+/// A command somebody ran in a terminal here ended; only a check is kept.
+priv fn dev_ended(mut m: Model, line: str, place: str, secs: u64, code: i64, now: u64) {
+    if !is_check(line) { return }
+    m.devs.ended(DevEnd { command: line.trim(), project: place.clone(), secs, code, at_ns: now })
+    m.dirty = true
+}
+
+/// Something listens to the looks.
+priv fn dev_watched(m: Model) -> bool { m.devs.open || m.prefs.on("dev_menu_bar") || m.now_ns < m.devs.asked_ns }
+
+/// When there is something to do next.
+priv fn dev_due(m: Model, side: Side, now: u64) -> u64 {
+    let d = side.dev
+    let soon: u64 = std.u64.MAX
+    for s in d.look.run { if s.fired { soon = now + 4_000_000 } }
+    for s in d.stop.run { if s.fired { soon = now + 4_000_000 } }
+    if d.stop.run.is_empty() && !d.stops.is_empty() { soon = std.num.min(soon, now + 2_000_000) }
+    if d.look.run.is_empty() && dev_watched(m) { soon = std.num.min(soon, std.num.max(d.next_ns, now)) }
+    for a in d.again { soon = std.num.min(soon, std.num.max(a.3, now + 100_000_000)) }
+    soon
+}
+
+priv fn look_at_devs(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, mut rx: std.bytes.Bytes, headless: bool, now: u64)
+    needs { Dress, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+{
+    match if headless { 0 } else { Dress.tray_news() } {
+        1 => { m.devs.open = true; side.dev.next_ns = 0; m.dirty = true }
+        3 => { m.prefs.put("dev_menu_bar", "false"); m.dirty = true }
+        _ => {}
+    }
+    if !side.dev.stop.run.is_empty() { if drain(mut side.dev.stop.run, mut side.dev.stop.out, mut rx) { end_session(mut side.dev.stop.run, 0, false) } }
+    else if !side.dev.stops.is_empty() {
+        let args: Vec<str> = ["stop"]
+        for x in std.mem.take(mut side.dev.stops) { args.push("${x.0}"); args.push(x.1.clone()) }
+        if !side.dev.stop.start(sh, DEV_SCRIPT, args, "/", "stop", now) { m.devs.going = []; m.devs.jobs_going = []; say(mut m, "Couldn't stop it", true, now) }
+    }
+    while !side.dev.again.is_empty() && now >= side.dev.again[0].3 {
+        let gone: bool = (try std.sys.Process.kill(side.dev.again[0].2, 0)).ok() is .None
+        if !gone && now < side.dev.again[0].4 { break }
+        let .Some(a) = side.dev.again.try_remove(0) else { break }
+        if !gone { say(mut m, "It is still running, so it wasn't started again", true, now); continue }
+        // In the project it belongs to, when that is one of the person's.
+        let root: str = m.path.clone()
+        for w in m.workspaces { for pr in w.projects { if (a.0 == pr.path || a.0.starts_with("${pr.path}/")) && !m.path.starts_with(pr.path) { root = pr.path.clone() } } }
+        if root != m.path { m.queue.push(.Go { path: root.clone(), tab: 0 }) }
+        start_run(mut m, mut ss, sh, fonts, mut next, root, Target { id: "", kind: "", name: base_name(a.0), dir: a.0.clone(), file: "" }, Cmd { label: "Restart", line: a.1.clone() }, now)
+        side.dev.next_ns = now + 1_000_000_000
+    }
+    read_devs(mut m, mut side, mut ss, sh, mut rx, now)
+    if headless { return }
+    let bar: bool = m.prefs.on("dev_menu_bar") && !side.second
+    let c = m.devs.now.counts()
+    let n: u64 = c.0 + c.1 + c.2
+    let want: str = if bar { "$n|${dev_tip(c)}" } else { "" }
+    if want == side.dev.tray { return }
+    side.dev.tray = want
+    Dress.tray(if bar { 1 } else { 0 }, std.bytes.of_str(if n > 0 { "$n" } else { "" }).view_of(), std.bytes.of_str(dev_tip(c)).view_of())
+}
+
+/// Asks what runs, then for the folders it doesn't know yet, and takes both in.
+priv fn read_devs(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64)
+    needs { Dress, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs }
+{
+    if side.dev.look.run.is_empty() {
+        if !dev_watched(m) || now < side.dev.next_ns { return }
+        side.dev.next_ns = now + 5_000_000_000
+        let _ = side.dev.look.start(sh, DEV_SCRIPT, ["look"], "/", "look", now)
+        return
+    }
+    if !drain(mut side.dev.look.run, mut side.dev.look.out, mut rx) { return }
+    end_session(mut side.dev.look.run, 0, false)
+    let text: str = std.text.from_utf8_lossy(side.dev.look.out.view_of())
+    if side.dev.look.what == "look" {
+        side.dev.table = parse_devs(text)
+        // Cut short, an empty table would read as everything having ended.
+        if !side.dev.table.whole || side.dev.table.procs.is_empty() { return }
+        let (pids, jobs) = dev_wants(side.dev.table)
+        side.dev.wants = move jobs
+        let known: Map<u64, (str, str)> = Map.new()
+        let ask: str = ""
+        for pid in pids {
+            let run: str = match side.dev.table.place.lookup(pid) { .Some(i) => side.dev.table.procs[i].args.clone(), .None => "" }
+            if side.dev.cwds.remove(pid) is .Some(c) { if c.0 == run && !c.1.is_empty() { known.insert(pid, c); continue } }
+            known.insert(pid, (run, ""))
+            ask = if ask.is_empty() { "$pid" } else { "$ask,$pid" }
+        }
+        side.dev.cwds = move known
+        if !ask.is_empty() { if side.dev.look.start(sh, DEV_SCRIPT, ["cwd", ask], "/", "cwd", now) { return } }
+    } else {
+        for x in parse_cwds(text) { if side.dev.cwds.remove(x.0) is .Some(c) { side.dev.cwds.insert(x.0, (c.0.clone(), x.1.clone())) } }
+    }
+    // A project may be renamed or change its branch.
+    if now > side.dev.homes_ns { side.dev.homes_ns = now + 10_000_000_000; side.dev.homes = Map.new() }
+    let cwds: Map<u64, str> = Map.new()
+    for (pid, c) in side.dev.cwds.entries() {
+        if c.1.is_empty() { continue }
+        cwds.insert(pid, c.1.clone())
+        if !side.dev.homes.contains(c.1) { side.dev.homes.insert(c.1.clone(), dev_home(c.1, m.home)) }
+    }
+    // Which process each tab's terminal started, so a server can be told where it came from.
+    for s in ss {
+        let .Some(i) = m.index_of(s.id) else { continue }
+        if s.local.wait_handle().as_raw_fd() is .Some(fd) { m.tabs[i].pid = Dress.child_on(fd) }
+    }
+    m.devs.take(make_devs(side.dev.table, side.dev.wants, cwds, side.dev.homes), now)
+    side.dev.next_ns = std.num.min(side.dev.next_ns, now + if m.devs.open { 2_000_000_000 } else { 5_000_000_000 })
+    m.dirty = true
+}

@@ -1,0 +1,107 @@
+/// The work behind the Commit Graph: git asked for the history, the rows laid out, the picked commit read.
+namespace parcel
+
+priv fn read_graph(mut m: Model, mut side: Side, i: u64) {
+    let job: str = ""
+    if std.mem.take(mut m.tabs[i].graph) is .Some(g) {
+        g.loading = true
+        job = "${m.tabs[i].path}\x1f${if g.all { "1" } else { "0" }}\x1f${g.limit}\x1f${m.tabs[i].id}"
+        m.tabs[i].graph = .Some(move g)
+    }
+    for t in side.tasks { if t.0 == "graph" && t.1 == job { return } }
+    next_task(mut side, "graph", job)
+}
+
+/// The history came (`stats` false) or what its commits changed; one asked for before the last switch is dropped.
+priv fn graph_came(mut m: Model, mut side: Side, job: str, text: str, stats: bool) {
+    let f = job.split("\x1f")
+    let .Some(i) = m.index_of(std.num.parse_u64(f[f.len() - 1]) ?? 0) else { return }
+    if std.mem.take(mut m.tabs[i].graph) is .Some(g) {
+        if f[1] == (if g.all { "1" } else { "0" }) && f[2] == "${g.limit}" {
+            if stats { g.stats = parse_stats(text) }
+            else {
+                g.commits = parse_graph(text)
+                let (rows, lanes) = lay_out(g.commits)
+                g.rows = move rows
+                g.lanes = lanes
+                g.loading = false
+                side.tasks.push(("graphstats", job.clone()))
+            }
+        }
+        m.tabs[i].graph = .Some(move g)
+        m.dirty = true
+    }
+}
+
+priv fn pick_commit(mut m: Model, mut side: Side, i: u64, hash: str, seek: bool) {
+    let room: f32 = graph_room(m.pane().3)
+    let ask: str = ""
+    if std.mem.take(mut m.tabs[i].graph) is .Some(g) {
+        if g.place(hash) is .Some(k) {
+            // It comes into sight, with a row to spare.
+            let y: f32 = k.to_f32() * GRAPH_ROW
+            if seek && (y < m.graph_scroll + GRAPH_ROW || y + GRAPH_ROW * 2.0 > m.graph_scroll + room) { g.to = std.num.max(if y < m.graph_scroll + GRAPH_ROW { y - GRAPH_ROW } else { y + GRAPH_ROW * 2.0 - room }, 0.0) }
+            if g.picked != hash { g.picked = hash.clone(); g.text = ""; g.files = []; ask = "${m.tabs[i].path}\x1f$hash\x1f${m.tabs[i].id}" }
+        }
+        m.tabs[i].graph = .Some(move g)
+    }
+    if !ask.is_empty() { side.tasks.retain { t => t.0 != "graphpick" }; next_task(mut side, "graphpick", ask) }
+}
+
+priv fn commit_came(mut m: Model, job: str, text: str) {
+    let f = job.split("\x1f")
+    let parts = text.split("\x1d")
+    let .Some(i) = m.index_of(std.num.parse_u64(f[f.len() - 1]) ?? 0) else { return }
+    if parts.len() < 3 { return }
+    if std.mem.take(mut m.tabs[i].graph) is .Some(g) {
+        if g.picked == f[1] { g.text = parts[0].trim(); g.files = parse_commit_files("${parts[1]}\x1d${parts[2]}") }
+        m.tabs[i].graph = .Some(move g)
+        m.dirty = true
+    }
+}
+
+priv fn do_graph(mut m: Model, mut side: Side, sh: ui.Window, mut next: u64, msg: GraphDo, now: u64) needs { ui.WindowHost } {
+    if msg is .Open {
+        m.grid = false
+        m.goals = false
+        m.disk.open = false
+        let at: Option<u64> = .None
+        for i in 0..m.tabs.len() { if m.tabs[i].path == m.path && m.tabs[i].graph is .Some(_) { at = .Some(i) } }
+        let i: u64 = match at { .Some(i) => i, .None => {
+            m.tabs.push(Tab { id: next, path: m.path.clone(), title: "Commit Graph", agent: .Viewer, graph: .Some(Graph { all: m.prefs.on("history_all") }), pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+            next += 1
+            m.tabs.len() - 1
+        } }
+        m.front.insert(m.path.clone(), m.tabs[i].id)
+        read_graph(mut m, mut side, i)
+        return
+    }
+    let .Some(i) = m.graph_front() else { return }
+    match msg {
+        .Pick(hash) => { pick_commit(mut m, mut side, i, if hash.starts_with("^") { hash[1u64..hash.len()].clone() } else { hash.clone() }, hash.starts_with("^")); return }
+        .Copy(hash) => { let _ = sh.clipboard_write(hash); say(mut m, "Hash copied", false, now); return }
+        _ => {}
+    }
+    let again: bool = msg is .Read
+    let to: str = ""
+    if std.mem.take(mut m.tabs[i].graph) is .Some(g) {
+        match msg {
+            .All(all) => if g.all != all { g.all = all; g.limit = GRAPH_PAGE; g.to = 0.0; again = true; m.prefs.put("history_all", if all { "true" } else { "false" }) }
+            .More => { g.limit += GRAPH_PAGE; again = true }
+            .Find => { g.finding = !g.finding; g.words = ui.TextField {}; m.graph_given = !g.finding }
+            .Shut => { g.picked = ""; g.text = ""; g.files = [] }
+            .Step(by) => if !g.commits.is_empty() {
+                // While searching only what matches is gone through.
+                let word: str = if g.finding { g.words.value.trim().lower() } else { "" }
+                let n: i64 = g.commits.len().to_i64()
+                let k: i64 = match g.place(g.picked) { .Some(k) => k.to_i64() + by, .None => 0 }
+                while k >= 0 && k < n && !Graph.has(g.commits[k.to_u64()], word) { k += if by < 0 { -1 } else { 1 } }
+                if k >= 0 && k < n { to = g.commits[k.to_u64()].hash.clone() }
+            }
+            _ => {}
+        }
+        m.tabs[i].graph = .Some(move g)
+    }
+    if again { read_graph(mut m, mut side, i) }
+    if !to.is_empty() { pick_commit(mut m, mut side, i, to, true) }
+}

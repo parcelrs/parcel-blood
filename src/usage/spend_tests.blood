@@ -1,0 +1,86 @@
+/// Tests of the spend and the limits.
+namespace parcel
+
+priv const DAY: i64 = 86400
+
+test "spend is summed by project, agent, day and conversation" {
+    let s = parse_spent(r#"{"files":{"a":{"tool":"Claude Code","sessions":{"c1":2.5},"days":{"2026-12-28":{"/p":1.5,"/p/x":1.0,"/pq":9.0}}},"b":{"tool":"Codex","days":{"2026-12-29":{"/p":4.0}}}},"kept":{"k":{"tool":"","sessions":{"c1":1.0},"days":{"2026-12-29":{"/p":0.25}}}}}"#)
+    let today: i64 = day_number("2026-12-29") ?? 0
+    assert money(s.total("/p")) == "$$6.75" && money(s.total("")) == "$$15.75"
+    let t = s.by_tool("/p")
+    assert t.len() == 2 && t[0].0 == "Codex" && t[1].0 == "Claude Code" && money(t[1].1) == "$$2.75"
+    let d = s.daily(7, "/p", today)
+    assert d.len() == 7 && d[6] == 4.25 && d[5] == 2.5 && d[0] == 0.0
+    assert (s.sessions.lookup("c1") ?? 0.0) == 3.5
+    assert s.reach(1, today) == 30 && s.reach(3, today) == 7 && s.reach(3, today + 20) == 22 && s.reach(3, today + 900) == 365
+    let (list, rest) = s.by_project(7, today, [("/p", 0), ("/p/x", 1)], 2)
+    assert list.len() == 2 && list[0].0 == 0 && money(list[0].1) == "$$5.75" && list[1] == (1, 1.0) && rest == 9.0
+    assert parse_spent("broken").cells.is_empty()
+}
+
+test "times read as a person says them" {
+    let now: i64 = moment("2026-12-29T18:10:00Z")
+    assert now == (day_number("2026-12-29") ?? 0) * DAY + 65400
+    assert moment("2026-12-29T21:10:00+03:00") == now && moment("2026-12-29T18:10:00.123+00:00") == now && moment("soon") == 0
+    assert clock_at(now, now, 0) == "6:10 PM" && clock_at(now, now, 10800) == "9:10 PM"
+    assert clock_at(moment("2027-01-03T03:00:00Z"), now, 0) == "Sun 3 AM" && clock_at(moment("2026-12-30T00:05:00Z"), now, 0) == "Wed 12:05 AM"
+    assert in_time(now + 15480, now) == "in 4h 18m" && in_time(now + 133200, now) == "in 1d 13h" && in_time(now + 720, now) == "in 12m"
+    assert ago_at(now - 30, now) == "just now" && ago_at(now - 7200, now) == "2 h ago" && ago_at(now - 3 * DAY, now) == "3 days ago"
+    assert day_short(day_number("2026-10-05") ?? 0) == "Oct 5"
+}
+
+test "a limit's pace says when it would run out" {
+    let now: i64 = 1000000
+    // Half of the window gone, 80 % used: thirty points behind, gone at five eighths.
+    let l = Limit { label: "Weekly", used: 80.0, resets: now + 500, window: 1000 }
+    let .Some(p) = l.pace(now) else { assert false; return }
+    assert p.elapsed == 0.5 && p.over == 30.0 && p.runs_out == now + 125
+    let slow = Limit { label: "Weekly", used: 20.0, resets: now + 500, window: 1000 }
+    let .Some(q) = slow.pace(now) else { assert false; return }
+    assert q.over == -30.0 && q.runs_out == 0
+    assert Limit { label: "x", used: 9.0, resets: now - 1, window: 1000 }.pace(now) is .None
+    assert binding([slow.clone(), l.clone(), Limit { label: "old", used: 99.0, resets: now - 1, window: 10 }], now) == .Some(1)
+    assert Limit { label: "old", used: 99.0, resets: now - 1 }.left(now) == 100.0 && l.left(now) == 20.0
+    let line = pace_line([(now - 900, 5.0), (now - 400, 10.0), (now - 399, 12.0)], l, now)
+    assert line.len() == 2 && line[0].1 == 88.0 && line[1] == (0.5, 20.0)
+}
+
+test "accounts: what is known of each, and which one takes over near a limit" {
+    let now: i64 = moment("2026-12-29T18:00:00Z")
+    let list = parse_accounts(r#"[{"tool":"codex","account":"a@x","usage":{"five_hour_percent":92,"week_percent":40,"week_resets_at":"2027-01-01T00:00:00Z"},"saved":[{"profile":"a","account":"a@x","active":true},{"profile":"b","account":"b@x","needs_login":true},{"profile":"c","account":"c@x","usage":{"five_hour_percent":6,"week_percent":30,"reset_credits":2}},{"profile":"d","account":"d@x","problem":"no"}]},{"tool":"claude","saved":[]}]"#)
+    assert list.len() == 1 && list[0].saved.len() == 4 && list[0].saved[1].needs_login && list[0].saved[3].why == "no"
+    assert list[0].saved[2].quota is .Some(q) && q.free == 2 && q.five == 6.0
+    assert list[0].quota is .Some(u) && u.week_at == moment("2027-01-01T00:00:00Z") && u.limits().len() == 2
+    assert next_login(list[0], now) is .Some(n) && n.0 == "c" && n.1 == 70.0
+    let calm = parse_accounts(r#"[{"tool":"codex","account":"a","usage":{"five_hour_percent":50},"saved":[{"profile":"a","account":"a","active":true},{"profile":"b","account":"b"}]}]"#)
+    assert next_login(calm[0], now) is .None
+    // Six hours old and nobody said when it starts over: the five hours are over, the week isn't.
+    let old = Quota { five: 40.0, week: 64.0 }
+    assert old.aged(now - 21600, now) == Quota { five: 0.0, week: 64.0 } && old.aged(now - 3600, now) == old && old.aged(now - 16 * DAY, now).week == 0.0
+    let r = parse_remembered(r#"{"account_limits":{"codex|b":[{"five_hour_percent":7.0,"week_percent":9.0,"week_resets":77},55]}}"#)
+    assert r.len() == 1 && r[0].0 == "codex|b" && r[0].1.week_at == 77 && r[0].2 == 55 && r[0].1.five == 7.0
+    assert parse_history(r#"{"samples":{"codex|Weekly":[[5,1.5],[9,2]]}}"#).lookup("codex|Weekly") is .Some(h) && h.len() == 2 && h[1].1 == 2.0
+    assert login_name("work-2.x") && !login_name("a;b") && !login_name("") && !login_name("--all")
+}
+
+test "accounts: from the last one back to the first, a login that works again, and a change that shows at once" {
+    let now: i64 = moment("2026-12-29T18:00:00Z")
+    let said: str = r#"[{"tool":"codex","account":"c","usage":{"week_percent":98},"saved":[{"profile":"a","account":"a","needs_login":true},{"profile":"b","account":"b"},{"profile":"c","account":"c","active":true,"needs_login":true}]}]"#
+    let s = Spend {}
+    s.remembered.insert("codex|a", (Quota { five: -1.0, week: 96.0, week_at: now + 60 }, now))
+    s.remembered.insert("codex|b", (Quota { five: -1.0, week: 97.0, week_at: now + 9000 }, now))
+    s.take(parse_accounts(said), true, now)
+    assert near_limit(s.accounts[0], now) && !used_up(s.accounts[0], now) && next_login(s.accounts[0], now + 61) is .None
+    // Signed in to again: a round that reads it says nothing against it, and its limits come through.
+    let again: str = r#"[{"tool":"codex","account":"c","usage":{"week_percent":98},"saved":[{"profile":"a","account":"a","usage":{"week_percent":96}},{"profile":"b","account":"b"},{"profile":"c","account":"c","active":true}]}]"#
+    s.take(parse_accounts(again), false, now)
+    assert s.accounts[0].saved[0].needs_login && !s.accounts[0].saved[2].needs_login
+    s.take(parse_accounts(again), true, now)
+    assert !s.accounts[0].saved[0].needs_login && next_login(s.accounts[0], now) is .None
+    // Its week starts over: from the last one back to the first.
+    assert next_login(s.accounts[0], now + 61) is .Some(n) && n.0 == "a" && n.1 == 100.0
+    s.switched("codex", "a")
+    assert s.accounts[0].saved[0].active && !s.accounts[0].saved[2].active && s.accounts[0].account == "a" && s.accounts[0].quota is .None
+    s.switched("codex", "gone")
+    assert s.accounts[0].saved[0].active
+}

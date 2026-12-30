@@ -1,0 +1,78 @@
+namespace parcel
+
+priv fn told(runner: Runner, text: str, code: u64) -> TestReport {
+    let r = TestReader { runner: runner.clone() }
+    for l in text.split("\n") { r.feed(l) }
+    r.finish(code)
+    r.report.clone()
+}
+
+priv const CARGO: str = "   Compiling parcel v1.0.0\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.1s\n     Running unittests src/main.rs (target/debug/deps/parcel-abc)\n\nrunning 4 tests\ntest git::tests::one ... ok\ntest git::tests::two ... FAILED\ntest ws::three ... ignored\ntest agents::four - should panic ... ok\n\nfailures:\n\n---- git::tests::two stdout ----\n\nthread 'git::tests::two' (604) panicked at src\\git.rs:1734:9:\nassertion `left == right` failed\n  left: \"v1\\r\\n\"\n right: \"v1\\n\"\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    git::tests::two\n\ntest result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s\n\n   Doc-tests parcel\n\nrunning 1 test\ntest src/lib.rs - doc (line 3) ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+
+test "Cargo's output is read test by test, with the failure and where it panicked" {
+    let r = told(.Cargo, CARGO, 101)
+    assert r.counts() == (3u64, 1u64, 1u64)
+    assert r.expected == 5 && r.problem.is_empty()
+    let two = r.cases[1]
+    assert two.name == "git::tests::two" && two.ended == .Failed && two.suite == "unittests src/main.rs"
+    assert two.file == "src\\git.rs" && two.line == 1734
+    assert two.output.starts_with("thread 'git::tests::two'") && two.output.contains("left:") && two.output.ends_with("backtrace")
+    assert r.cases[3].name == "agents::four - should panic" && r.cases[3].ended == .Passed
+    assert r.cases[4].suite == "doc-tests parcel"
+    assert counts_text(r) == "1 failed · 3 passed · 1 ignored"
+}
+
+test "the older panic format and colours are read too" {
+    let r = told(.Cargo, "\x1b[32mtest a::b ... \x1b[31mFAILED\x1b[0m\n---- a::b stdout ----\nthread 'a::b' panicked at 'it broke, badly', src/a.rs:7:5\n\nfailures:\n", 101)
+    assert r.cases.len() == 1 && r.cases[0].name == "a::b" && r.cases[0].ended == .Failed
+    assert r.cases[0].file == "src/a.rs" && r.cases[0].line == 7
+    assert plain_line("10%\r55%\rdone\r") == "done"
+}
+
+test "a program that doesn't build leaves the compiler's errors, and a missing command says so" {
+    let r = told(.Cargo, "   Compiling x v0.1.0\nerror[E0425]: cannot find value `y` in this scope\n --> src/lib.rs:3:5\n  |\n3 |     y\n  |     ^ not found\n\nerror: could not compile `x` (lib test) due to 1 previous error\n", 101)
+    assert r.cases.is_empty() && r.problem.starts_with("error[E0425]") && r.problem.contains("could not compile")
+    assert told(.Node, "zsh:1: command not found: npm\n", 127).problem.contains("wasn't found")
+    assert told(.Node, "fine\n", 0).problem.is_empty()
+}
+
+test "other tools give their summary and the names that failed" {
+    let py = told(.Pytest, "tests/test_a.py .F\n=========== short test summary info ===========\nFAILED tests/test_a.py::test_two - AssertionError: 1 != 2\n======== 1 failed, 4 passed, 2 skipped in 0.31s ========\n", 1)
+    assert py.counts() == (4u64, 1u64, 2u64)
+    assert py.cases[0].name == "tests/test_a.py::test_two" && py.cases[0].suite == "tests/test_a.py" && py.cases[0].output == "AssertionError: 1 != 2"
+    // Asked to be quiet, pytest leaves the = signs out.
+    assert told(.Pytest, "....\n4 passed in 0.02s\n", 0).counts() == (4u64, 0u64, 0u64)
+    let jest = told(.Node, "FAIL src/a.test.js\n  ● math › adds\n\n    expect(received)\n\nTests:       1 failed, 2 passed, 3 total\n", 1)
+    assert jest.counts() == (2u64, 1u64, 0u64) && jest.cases[0].name == "math › adds"
+    let vitest = told(.Node, " FAIL  src/a.test.ts > adds > carries\n      Tests  1 failed | 2 passed (3)\n", 1)
+    assert vitest.counts() == (2u64, 1u64, 0u64) && vitest.cases[0].name == "src/a.test.ts > adds > carries"
+    let go = told(.Go, "--- FAIL: TestAdd (0.00s)\n    add_test.go:9: got 3\nFAIL\nFAIL\tx/y\t0.004s\n", 1)
+    assert go.cases.len() == 1 && go.cases[0].name == "TestAdd"
+}
+
+test "a run can be narrowed to the tests that failed, and lays its results over the rest" {
+    let plan = TestPlan { runner: .Cargo, line: "cargo test" }
+    assert tests_line(plan, []) == "cargo test"
+    assert tests_line(plan, ["a::b", "it's"]) == "cargo test -- --exact 'a::b' 'it'\\''s'"
+    assert tests_line(TestPlan { runner: .Node, line: "npm test" }, ["x"]) == "npm test"
+    let t = TestRun { plan: TestPlan {}, reader: TestReader { runner: .Cargo }, base: .Some(told(.Cargo, CARGO, 101)) }
+    assert t.failed_names().is_empty()
+    assert !t.read("running 1 test\r")
+    assert tests_label(.Some(t.clone())) == "Tests …"
+    assert t.read("test git::tests::two ... ok\r\n\x1e0\r")
+    t.running = false
+    assert t.report.counts() == (4u64, 0u64, 1u64) && t.report.problem.is_empty()
+    assert tests_label(.Some(t.clone())) == "Tests ✓"
+}
+
+test "a test script is one that tests something" {
+    assert has_script(r#"{"scripts":{"test":"vitest run"}}"#)
+    assert !has_script(r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#)
+    assert !has_script(r#"{"scripts":{}}"#) && !has_script("nonsense")
+}
+
+test "a long text is never cut inside a letter" {
+    assert first_bytes("aşk", 2) == "a"
+    assert first_bytes("aşk", 3) == "aş"
+    assert first_bytes("ab", 9) == "ab"
+}

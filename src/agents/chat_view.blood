@@ -1,0 +1,548 @@
+/// A conversation as the window shows it, after the Rust Parcel's chat: what the person wrote on the right, the
+/// agent's answers as documents, tools as quiet lines, questions as cards, and a field for the next message.
+namespace parcel
+
+priv const CHAT_PT: f32 = 13.0
+priv const SMALL_PT: f32 = 11.5
+pub const CHAT_KEY: str = "words"
+
+priv fn chat_root(id: u64) -> ui.Id { ui.Id.root().child("root").child("main").child("body").child("center").child("stack").child("top").child("card").child("pane$id").child("chat") }
+pub fn chat_log(id: u64) -> ui.Id { chat_root(id).child("page").child("log") }
+pub fn chat_field(id: u64) -> ui.Id { chat_root(id).child("foot").child("at").child("box").child("line").child("in").child(CHAT_KEY) }
+
+/// Where a part of the conversation stands.
+pub fn chat_part(log: ui.Id, who: Who, key: u64) -> ui.Id {
+    log.child("${match who { .User => "u", .Agent => "a", .Thought => "k", .Helper => "s", .Question => "q", .Tool => "t" }}$key")
+}
+
+/// Text of several lines.
+priv fn prose(mut v: ui.View<Msg>, color: ui.Color, pt: f32, face: u8, leading: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font { line_height: leading, trim_line_height: false, ..ui.Font.sized(pt, face) } })
+}
+
+/// Terminal | Chat over the corner, on a fade into the card, so what runs under it fades out instead of colliding.
+priv fn draw_switch(m: Model, p: Palette, t: Tab, mut v: ui.View<Msg>) {
+    let c = corner_of(m, t)
+    // From a conversation the way back is in the menu under its field.
+    if t.chat.on && c is .None { return }
+    v.row("switch", ui.Box { h: fixed(34.0), justify: .End }) { mut v =>
+        v.row("fade", ui.Box { w: fixed(24.0), h: fixed(34.0), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.with_alpha(p.card, 0.0), to: p.card }) }) }) { _v => }
+        v.row("x", ui.Box { w: .Hug, h: fixed(34.0), align: .Center, pad: ui.Insets { right: 8.0 }, style: v.style(ui.Style { bg: .Some(p.card) }) }) { mut v =>
+            let id: u64 = t.id
+            if c is .Some(corner) { draw_corner(m, p, t, corner, mut v) }
+            if !t.chat.on && t.can_chat() { tracked(mut v, p, "seg", 11.0, ui.Color.over_srgb(p.card, p.text, 0.035), ["Terminal", "Chat"], if t.chat.on { 1 } else { 0 }, { i => Msg.ShowChat { id, on: i == 1 } }) }
+        }
+    }
+}
+
+priv fn face_of(f: Face) -> u8 { match f { .Plain => ui.FACE_REGULAR, .Strong => ui.FACE_BOLD, .Code => ui.FACE_MONO } }
+
+/// Words in more than one face, broken into lines here: the library's own text has one face only.
+priv fn gap_of(mut v: ui.View<Msg>, pt: f32, face: u8) -> f32 { v.measure_text("a a", ui.Font.sized(pt, face)) - v.measure_text("aa", ui.Font.sized(pt, face)) }
+
+priv fn flow(mut v: ui.View<Msg>, p: Palette, key: str, runs: Vec<Run>, w: f32, color: ui.Color, pt: f32) {
+    if runs.len() == 1 && runs[0].face != .Code {
+        v.text_box(key, runs[0].text, fixed(w), .Hug, prose(mut v, color, pt, face_of(runs[0].face), 20.0))
+        return
+    }
+    let line: Vec<(str, Face, f32)> = []
+    let x: f32 = 0.0
+    let n: u64 = 0
+    let gap: f32 = gap_of(mut v, pt, ui.FACE_REGULAR)
+    v.col(key, ui.Box { w: fixed(w) }) { mut v =>
+        for r in runs {
+            let size: f32 = if r.face == .Code { pt - 1.0 } else { pt }
+            let first_part: bool = true
+            for part in r.text.split("\n") {
+                if !first_part { put_line(mut v, p, n, line, color, pt); line = []; x = 0.0; n += 1 }
+                first_part = false
+                let first: bool = true
+                for word in part.split(" ") {
+                    let space: f32 = if first { 0.0 } else { gap }
+                    let had: bool = !first
+                    first = false
+                    let ww: f32 = v.measure_text(word, ui.Font.sized(size, face_of(r.face)))
+                    if x > 0.0 && x + space + ww + (if r.face == .Code { 8.0 } else { 0.0 }) > w && !word.is_empty() {
+                        put_line(mut v, p, n, line, color, pt)
+                        line = []
+                        x = 0.0
+                        n += 1
+                        had = false
+                        space = 0.0
+                    }
+                    let last: u64 = line.len()
+                    // Words of one face stay one text; each piece of code has its own ground.
+                    if last > 0 && line[last - 1].1 == r.face && (r.face != .Code || had) {
+                        let (was, face, wide) = line[last - 1]
+                        line[last - 1] = ("$was${if had { " " } else { "" }}$word", face, wide + space + ww)
+                        x += space + ww
+                    } else {
+                        let extra: f32 = if r.face == .Code { 8.0 } else { 0.0 }
+                        line.push(("${if had { " " } else { "" }}$word", r.face, space + ww + extra))
+                        x += space + ww + extra
+                    }
+                }
+            }
+        }
+        if !line.is_empty() { put_line(mut v, p, n, line, color, pt) }
+    }
+}
+
+priv fn put_line(mut v: ui.View<Msg>, p: Palette, n: u64, line: Vec<(str, Face, f32)>, color: ui.Color, pt: f32) {
+    v.row_ix(n, ui.Box { h: fixed(20.0), align: .Center }) { mut v =>
+        for k in 0..line.len() {
+            let (text, face, w) = line[k]
+            if text.is_empty() { continue }
+            if face == .Code {
+                // A little lower than the middle: there the letters around it stand.
+                v.col_ix(k, ui.Box { w: fixed(w), h: fixed(20.0), pad: ui.Insets { top: 3.0 } }) { mut v => v.row("g", ui.Box { w: fixed(w), h: fixed(17.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 4.0, bg: .Some(p.card_hover) }) }) { mut v => v.text("t", text, ink(mut v, color, pt - 1.0, ui.FACE_MONO)) } }
+            } else {
+                // The space in front is ground of its own: a text's width leaves it out. Measured as a whole, for the
+                // words one by one add up to more than they take together.
+                let whole: f32 = v.measure_text(text.trim_start(), ui.Font.sized(pt, face_of(face))) + if text.starts_with(" ") { gap_of(mut v, pt, ui.FACE_REGULAR) } else { 0.0 }
+                v.row_ix(k, ui.Box { w: fixed(std.num.min(whole, w) + 0.5), h: fixed(20.0), align: .Center, justify: if text.starts_with(" ") { .End } else { .Start } }) { mut v => v.text("t", text.trim_start(), prose(mut v, color, pt, face_of(face), 20.0)) }
+                }
+        }
+    }
+}
+
+priv fn draw_blocks(m: Model, p: Palette, blocks: Vec<Block>, w: f32, mut v: ui.View<Msg>) {
+    v.col("doc", ui.Box { w: fixed(w), gap: 7.0 }) { mut v =>
+        for i in 0..blocks.len() {
+            let b = blocks[i]
+            let deep: f32 = b.deep.to_f32()
+            match b.shape {
+                .Para => flow(mut v, p, "b$i", b.runs, w, p.text, CHAT_PT)
+                .Head => {
+                    let text: str = ""
+                    for r in b.runs { text.push(r.text) }
+                    v.text_box("b$i", text, fixed(w), .Hug, prose(mut v, p.text, if b.deep == 1 { 17.0 } else if b.deep == 2 { 15.0 } else { 13.5 }, ui.FACE_BOLD, 24.0))
+                }
+                .Item => v.row("b$i", ui.Box { w: fixed(w), pad: ui.Insets { left: 4.0 + deep * 16.0 } }) { mut v =>
+                    v.text_box("m", b.mark, fixed(20.0), .Hug, prose(mut v, p.muted, CHAT_PT, ui.FACE_REGULAR, 20.0))
+                    flow(mut v, p, "t", b.runs, w - 24.0 - deep * 16.0, p.text, CHAT_PT)
+                }
+                .Quote => v.row("b$i", ui.Box { w: fixed(w), gap: 10.0 }) { mut v =>
+                    v.rect("l", ui.Box { w: fixed(3.0), h: .Fill, style: v.style(ui.Style { radius: 1.5, bg: .Some(p.border) }) })
+                    flow(mut v, p, "t", b.runs, w - 13.0, p.muted, CHAT_PT)
+                }
+                .Code => {
+                    let code: str = b.runs[0].text.clone()
+                    let key: ui.Id = v.scope_id().child("b$i")
+                    v.stack("b$i", ui.Box { w: fixed(w), style: v.style(ui.Style { radius: 8.0, bg: .Some(p.card_hover), clip_children: true }) }) { mut v =>
+                        v.col("c", ui.Box { w: fixed(w), pad: ui.Insets.all(10.0) }) { mut v => v.text_box("t", code, fixed(w - 20.0), .Hug, prose(mut v, p.text, 12.0, ui.FACE_MONO, 17.0)) }
+                        if v.hover_within(key) { v.row("o", ui.Box { justify: .End, pad: ui.Insets.all(4.0) }) { mut v => icon_button(m, mut v, p, "copy", "copy", "Copy code", 20.0, .CopyPath(code.clone())) } }
+                    }
+                }
+                .Pic => {
+                    // A picture as wide as it is, or as fits; its words while there is none.
+                    let key: str = "tab${card_of(b.mark)}"
+                    let (iw, ih) = match m.sights.get_view(key) { .Some(s) if s.is == .Picture => (s.w, s.h), _ => (0.0f32, 0.0f32) }
+                    if iw > 0.0 && m.images.lookup(sight_key(key)) is .Some(id) {
+                        let (pw, ph) = fit(iw, ih, std.num.min(w, iw), 100_000.0)
+                        v.image("b$i", ui.Size { w: pw, h: ph }, id)
+                    } else if !b.runs.is_empty() { v.text_box("b$i", b.runs[0].text, fixed(w), .Hug, prose(mut v, p.faint, 12.0, ui.FACE_REGULAR, 18.0)) }
+                }
+                .Rule => v.rect("b$i", ui.Box { w: fixed(w), h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+                .Row => {
+                    let cell: f32 = w / std.num.max(b.runs.len(), 1).to_f32()
+                    v.col("b$i", ui.Box { w: fixed(w), gap: 6.0 }) { mut v =>
+                        v.row("r", ui.Box { w: fixed(w) }) { mut v =>
+                        for k in 0..b.runs.len() { v.text_box("c$k", b.runs[k].text, fixed(cell - 8.0), .Hug, prose(mut v, p.text, 12.5, if b.deep == 1 { ui.FACE_BOLD } else { ui.FACE_REGULAR }, 18.0)); v.spacer("g$k", fixed(8.0), fixed(1.0)) }
+                        }
+                        v.rect("l", ui.Box { w: fixed(w), h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A quiet line that opens: an arrow, a picture, a name, and what it is about while it is closed.
+priv fn fold_line(m: Model, p: Palette, mut v: ui.View<Msg>, key: str, icon: str, name: str, more: str, open: bool, turn: u64) {
+    v.row(key, ui.Box { h: fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+        v.on_click(.ChatOpen(turn))
+        v.describe_label(name)
+        lucide(m, mut v, "c", if open { "chevron-down" } else { "chevron-right" }, 11.0, 11.0, "f")
+        if !icon.is_empty() { lucide(m, mut v, "i", icon, 12.0, 12.0, "i") }
+        v.text("n", name, ink(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR))
+        if open { v.space() } else { v.text_box("m", "· $more", .Fill, .Hug, ink(mut v, p.faint, SMALL_PT, ui.FACE_REGULAR)) }
+    }
+}
+
+priv fn deed_icon(d: Did) -> str {
+    match d { .Read => "file-text", .Edit => "pencil", .Run => "square-terminal", .Test => "list-checks", .Build => "hammer", .Search => "search", .Web => "globe", .Git => "git-branch", .Other => "wrench" }
+}
+
+/// One tool's use: what it was for, the command or file beside it, and once opened what it said.
+priv fn deed_row(m: Model, p: Palette, mut v: ui.View<Msg>, c: Chat, t: Turn, w: f32, key: str, left: f32) {
+    let open: bool = c.open.contains(t.key + SAID_KEY)
+    let more: bool = !t.answer.is_empty() || t.deed.raw.len() > 60
+    v.col(key, ui.Box { w: fixed(w), gap: 4.0, pad: ui.Insets { left } }) { mut v =>
+        v.row("h", ui.Box { h: fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+            if more { v.on_click(.ChatOpen(t.key + SAID_KEY)) }
+            lucide(m, mut v, "i", deed_icon(t.deed.did), 12.0, 12.0, "i")
+            if !t.deed.say.is_empty() { v.text("n", t.deed.say, ink(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR)) }
+            if t.failed { v.text("b", "failed", ink(mut v, p.danger, SMALL_PT, ui.FACE_REGULAR)) }
+            if t.deed.raw.is_empty() || open { v.space() } else { v.text_box("m", t.deed.raw, .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_MONO)) }
+        }
+        if open && more {
+            let wide: f32 = w - left - 18.0
+            v.col("o", ui.Box { w: fixed(w - left - 18.0), pad: ui.Insets.all(9.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(p.card_hover), clip_children: true }) }) { mut v =>
+                if !t.deed.raw.is_empty() { v.text_box("c", t.deed.raw, fixed(wide - 18.0), .Hug, prose(mut v, p.text, 11.0, ui.FACE_MONO, 16.0)) }
+                // A line of it stays one line: broken ones lose their columns.
+                if !t.answer.is_empty() { let k: u64 = 0; for l in t.answer.split("\n") { v.row_ix(k, ui.Box { h: fixed(16.0), align: .Center }) { mut v => if !l.is_empty() { v.text_box("t", l, .Fill, .Hug, ink(mut v, if t.failed { p.text } else { p.muted }, 11.0, ui.FACE_MONO)) } }; k += 1 } }
+            }
+        }
+    }
+}
+
+priv fn draw_question(m: Model, p: Palette, t: Tab, q: Turn, live: bool, w: f32, mut v: ui.View<Msg>) {
+    let choice: u64 = t.chat.pick_of(q)
+    let picked: bool = choice > 0
+    let done: bool = !live && (q.done || picked)
+    let click: bool = live && q.plain && t.live == ASKING
+    v.col("q${q.key}", ui.Box { w: fixed(w), gap: 6.0, pad: ui.Insets.all(10.0), style: v.style(ui.Style { radius: 10.0, bg: .Some(p.card), border_w: 1.0, border: .Some(if live { p.warning } else { p.border }), opacity: if done { 0.75 } else { 1.0 } }) }) { mut v =>
+        v.row("h", ui.Box { h: fixed(16.0), gap: 6.0, align: .Center }) { mut v =>
+            lucide(m, mut v, "i", if done { "check" } else { "circle-question-mark" }, 12.0, 12.0, if done { "g" } else { "w" })
+            v.text("t", if done { "The agent asked" } else { "The agent asks" }, ink(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR))
+        }
+        v.text_box("t", q.text, fixed(w - 20.0), .Hug, prose(mut v, p.text, CHAT_PT, ui.FACE_REGULAR, 20.0))
+        let any: bool = false
+        for i in 0..q.options.len() {
+            let o: str = q.options[i].clone()
+            let on: bool = choice == i + 1 || !o.is_empty() && q.answer.contains(o)
+            if on { any = true }
+            let st = v.style(ui.Style { radius: 7.0, border_w: 1.0, border: .Some(if on { p.accent } else { p.border }), bg: if on { .Some(ui.Color.over_srgb(p.card, p.accent, 0.12)) } else { .None }, hover_bg: if click { .Some(p.card_press) } else { .None }, pressed_bg: if click { .Some(p.press) } else { .None } })
+            v.row("o$i", ui.Box { w: fixed(w - 20.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0), style: st }) { mut v =>
+                if click { v.on_click(.ChatPick(i + 1)) }
+                v.describe_label(o)
+                v.text_box("n", "${i + 1}", fixed(12.0), .Hug, ink(mut v, p.faint, SMALL_PT, ui.FACE_REGULAR))
+                v.text_box("t", o, .Fill, .Hug, prose(mut v, if live || on { p.text } else { p.muted }, CHAT_PT, ui.FACE_REGULAR, 18.0))
+                if on { lucide(m, mut v, "c", "check", 12.0, 12.0, "a") }
+            }
+        }
+        if !any && !q.answer.is_empty() { v.text_box("a", "Answered: ${q.answer}", fixed(w - 20.0), .Hug, prose(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR, 17.0)) }
+        if live {
+            v.row("f", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("t", if click { "Click a choice; a free answer goes through the terminal" } else { "This one is answered in the terminal" }, .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                if !click { text_button(mut v, p, "b", "Show terminal", false, true, .ShowChat { id: t.id, on: false }) }
+            }
+        }
+    }
+}
+
+priv fn draw_user(m: Model, p: Palette, key: str, text: str, w: f32, going: bool, mut v: ui.View<Msg>) {
+    let most: f32 = w * 0.72 - 20.0
+    let wide: f32 = 8.0
+    for l in text.split("\n") { if wide < most { wide = std.num.max(wide, v.measure_text(l, ui.Font.sized(CHAT_PT, ui.FACE_REGULAR)) + 1.0) } }
+    let tw: f32 = std.num.min(wide, most)
+    let over: bool = !going && v.hover_within(v.scope_id().child(key))
+    v.row(key, ui.Box { w: fixed(w), gap: 6.0, justify: .End, align: .Center }) { mut v =>
+        if over { icon_button(m, mut v, p, "copy", "copy", "Copy", 20.0, .CopyPath(text.clone())) }
+        v.col("b", ui.Box { w: fixed(tw + 20.0), pad: ui.Insets.xy(10.0, 6.0), style: v.style(ui.Style { radius: 12.0, bg: .Some(ui.Color.over_srgb(p.card, p.accent, 0.16)), opacity: if going { 0.55 } else { 1.0 } }) }) { mut v =>
+            v.text_box("t", text, fixed(tw), .Hug, prose(mut v, p.text, CHAT_PT, ui.FACE_REGULAR, 19.0))
+        }
+    }
+}
+
+priv fn draw_turns(m: Model, p: Palette, t: Tab, w: f32, view: f32, mut v: ui.View<Msg>) {
+    let c = t.chat
+    let n: u64 = c.turns.len()
+    let start: u64 = n.saturating_sub(c.shown)
+    let live: Option<u64> = if t.exited { .None } else { c.waiting() }
+    if start > 0 || c.cut {
+        v.row("earlier", ui.Box { w: fixed(w), justify: .Center }) { mut v => text_button(mut v, p, "b", "Show earlier messages", false, true, .ChatMore) }
+    }
+    let parts = c.parts()
+    for (at, blank) in c.in_sight(parts, w, view) {
+        let i: u64 = parts[at].from
+        let q = c.turns[i]
+        if blank > 0.0 { v.spacer("s${q.key}_", fixed(w), fixed(blank)); continue }
+        let open: bool = c.open.contains(q.key)
+        match q.who {
+            .User => draw_user(m, p, "u${q.key}", q.text, w, false, mut v)
+            .Agent => {
+                let id: ui.Id = v.scope_id().child("a${q.key}")
+                let over: bool = v.hover_within(id)
+                v.stack("a${q.key}", ui.Box { w: fixed(w) }) { mut v =>
+                    draw_blocks(m, p, q.blocks, w, mut v)
+                    if over { v.row("o", ui.Box { w: fixed(w), justify: .End }) { mut v => v.row("g", ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(p.card), radius: 6.0 }) }) { mut v => icon_button(m, mut v, p, "copy", "copy", "Copy answer", 20.0, .CopyPath(q.text.clone())) } } }
+                }
+            }
+            .Thought => v.col("k${q.key}", ui.Box { w: fixed(w), gap: 3.0 }) { mut v =>
+                fold_line(m, p, mut v, "h", "brain", "Thinking", one_line(q.text, 160), open, q.key)
+                if open { v.row("t", ui.Box { pad: ui.Insets { left: 17.0 } }) { mut v => v.text_box("t", q.text, fixed(w - 17.0), .Hug, prose(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR, 17.0)) } }
+            }
+            .Helper => v.col("s${q.key}", ui.Box { w: fixed(w), gap: 6.0, pad: ui.Insets.xy(10.0, 6.0), style: v.style(ui.Style { radius: 9.0, border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+                fold_line(m, p, mut v, "h", "bot", if q.done { "Subagent" } else { "Subagent working" }, q.text, open, q.key)
+                if open {
+                    v.text_box("t", q.text, fixed(w - 20.0), .Hug, prose(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR, 17.0))
+                    if !q.answer.is_empty() { v.text_box("r", q.answer, fixed(w - 20.0), .Hug, prose(mut v, p.text, CHAT_PT, ui.FACE_REGULAR, 19.0)) }
+                }
+            }
+            .Question => draw_question(m, p, t, q, live == .Some(i), w, mut v)
+            .Tool => {
+                // Tools in a row are one line that opens; each of them opens to what it said.
+                let end: u64 = parts[at].to
+                v.col("t${q.key}", ui.Box { w: fixed(w), gap: 3.0 }) { mut v =>
+                    if end - i == 1 { deed_row(m, p, mut v, c, q, w, "r", 0.0); return }
+                    let kinds: Vec<Did> = []
+                    let bad: u64 = 0
+                    for k in i..end { kinds.push(c.turns[k].deed.did); if c.turns[k].failed { bad += 1 } }
+                    v.row("h", ui.Box { h: fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+                        v.on_click(.ChatOpen(q.key))
+                        lucide(m, mut v, "c", if open { "chevron-down" } else { "chevron-right" }, 11.0, 11.0, "f")
+                        v.text("n", deeds_line(kinds), ink(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR))
+                        if bad > 0 { v.text("b", "· $bad failed", ink(mut v, p.danger, SMALL_PT, ui.FACE_REGULAR)) }
+                        v.space()
+                    }
+                    if open { for k in i..end { deed_row(m, p, mut v, c, c.turns[k], w, "r$k", 17.0) } }
+                }
+            }
+        }
+    }
+    for k in 0..c.pending.len() { draw_user(m, p, "p$k", c.pending[k], w, true, mut v) }
+    if n == 0 && c.pending.is_empty() { v.row("none", ui.Box { w: fixed(w), justify: .Center, pad: ui.Insets { top: 40.0 } }) { mut v => v.text("t", if t.chat.fresh && !t.exited { "The conversation shows here once it begins" } else if t.live == 0 && !t.exited && t.agent == .Codex { "Write its first message in the terminal; the conversation shows here after that" } else if t.live == 0 && !t.exited { "Waiting for the agent to start…" } else { "The conversation shows here once it begins" }, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) } }
+    let answered: bool = live is .None
+    if t.live == ASKING && answered && !t.exited {
+        // A permission or an approval: the terminal shows what it is about in full.
+        v.col("ask", ui.Box { w: fixed(w), gap: 8.0, pad: ui.Insets.all(10.0), style: v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.warning) }) }) { mut v =>
+            v.row("h", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                lucide(m, mut v, "i", "circle-question-mark", 12.0, 12.0, "w")
+                v.text_box("t", "The agent is waiting in the terminal", .Fill, .Hug, ink(mut v, p.text, CHAT_PT, ui.FACE_REGULAR))
+                text_button(mut v, p, "b", "Show terminal", false, true, .ShowChat { id: t.id, on: false })
+            }
+            if !t.ask.is_empty() { v.text_box("t", t.ask, fixed(w - 20.0), .Hug, prose(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR, 17.0)) }
+        }
+    } else if t.live != 0 && t.busy(m.now_ns) && answered {
+        let secs: u64 = if t.turn_ns == 0 { 0 } else { m.now_ns.saturating_sub(t.turn_ns) / 1_000_000_000 }
+        v.row("work", ui.Box { h: fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "s", 12.0, p.muted)
+            v.text("t", if secs == 0 { "Working…" } else if secs < 60 { "Working… ${secs}s" } else { "Working… ${secs / 60}m ${secs % 60}s" }, ink(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// The message being written, row by row, with its selection and its caret.
+priv fn draw_words(m: Model, p: Palette, c: Chat, place: ui.Rect, hint_text: str, rest: str, caret: bool, mut v: ui.View<Msg>) {
+    let w = c.writing
+    let (from, upto): (u64, u64) = if w.marked.is_empty() { (c.field.selection.start(), c.field.selection.end()) } else { (c.field.selection.start(), c.field.selection.start()) }
+    v.col("rows", ui.Box { w: fixed(place.w), h: fixed(place.h) }) { mut v =>
+        for r in w.top..std.num.min(w.top + w.shown(), w.rows.len()) {
+            let row: Words = w.rows[r]
+            v.stack("r$r", ui.Box { w: fixed(place.w), h: fixed(WORDS_ROW) }) { mut v =>
+                let (a, b) = (std.num.max(from, row.from), std.num.min(upto, row.to))
+                // A new line inside the selection shows as a little more of it.
+                let more: bool = upto > row.to && from <= row.to && r + 1 < w.rows.len() && w.rows[r + 1].from > row.to
+                if a < b || more {
+                    let x: f32 = w.x_of(std.num.min(a, row.to))
+                    let end: f32 = if b >= row.to { edge_of(w, r) } else { w.x_of(b) }
+                    bar(mut v, "sel", x, std.num.min(end - x + (if more { 5.0 } else { 0.0 }), place.w - x), WORDS_ROW, ui.Color.with_alpha(p.accent, 0.28))
+                }
+                if w.text.is_empty() { v.text("t", hint_text, ink(mut v, p.faint, WORDS_PT, ui.FACE_REGULAR)) }
+                else if row.from < row.to && row.to <= w.text.len() { v.text("t", w.text[row.from..row.to], ink(mut v, p.text, WORDS_PT, ui.FACE_REGULAR)) }
+                // The rest of it, faintly after the last letter: Tab takes it.
+                if !rest.is_empty() && !w.text.is_empty() && r + 1 == w.rows.len() {
+                    // A text leaves out the space it begins with, so the space is part of where it stands.
+                    let left: f32 = edge_of(w, r) + if rest.starts_with(" ") { gap_of(mut v, WORDS_PT, ui.FACE_REGULAR) } else { 0.0 }
+                    if place.w - left > 30.0 { v.row("rest", ui.Box { w: fixed(place.w), h: fixed(WORDS_ROW), pad: ui.Insets { left } }) { mut v => v.text_box("t", "${one_line(rest, 160)}  ⇥", fixed(place.w - left), .Hug, ink(mut v, p.faint, WORDS_PT, ui.FACE_REGULAR)) } }
+                }
+                if !w.marked.is_empty() && w.row_of(w.caret) == r {
+                    let left: f32 = if w.row_of(from) == r { w.x_of(from) } else { 0.0 }
+                    v.col("mark", ui.Box { h: fixed(WORDS_ROW), justify: .End }) { mut v => bar(mut v, "u", left, std.num.max(w.x_of(w.caret) - left, 2.0), 1.0, p.muted) }
+                }
+                if caret && m.focused && w.row_of(w.caret) == r { bar(mut v, "caret", std.num.min(w.x_of(w.caret), place.w - 1.5), 1.5, WORDS_ROW - 1.0, p.text) }
+            }
+        }
+    }
+}
+
+/// Where the last letter of a row ends.
+priv fn edge_of(w: Writing, r: u64) -> f32 {
+    let x: f32 = w.rows[r].x
+    for i in 0..std.num.min(w.bytes.len(), w.xs.len()) { if w.bytes[i] <= w.rows[r].to { x = w.xs[i] } }
+    x - w.rows[r].x
+}
+
+priv fn bar(mut v: ui.View<Msg>, key: str, x: f32, wide: f32, tall: f32, color: ui.Color) {
+    v.row(key, ui.Box { h: fixed(tall), pad: ui.Insets { left: x } }) { mut v => v.rect("b", ui.Box { w: fixed(wide), h: fixed(tall), style: v.style(ui.Style { bg: .Some(color) }) }) }
+}
+
+/// The rest of what is being written, as Tab would put it in.
+pub fn Model.ghost(m: Model, t: Tab) -> str {
+    let c = t.chat
+    let typed: str = from_field(c.field.value)
+    if typed.trim().len() < 2 || c.field.selection.start() != c.field.value.len() || !c.writing.marked.is_empty() { return "" }
+    let around: Vec<str> = []
+    for i in c.turns.len().saturating_sub(40)..c.turns.len() { if c.turns[i].who == .User || c.turns[i].who == .Agent { around.push(c.turns[i].text.clone()) } }
+    if m.git.get_view(t.path) is .Some(g) { for x in g.changes { around.push(x.path.clone()) } }
+    complete(typed, m.all_said(t), around)
+}
+
+/// Works out what is offered, when something it depends on changed. True when it did.
+pub fn Model.think(mut m: Model, i: u64) -> bool {
+    let of: str = {
+        let t = m.tabs[i]
+        let c = t.chat
+        let last: u64 = if c.turns.is_empty() { 0 } else { c.turns[c.turns.len() - 1].text.len() }
+        "${c.count}|$last|${c.pending.len()}|${c.sent.len()}|${t.live}|${t.exited}|${t.busy(m.now_ns)}|${t.takes_words(m.now_ns)}|${c.field.selection.start() == c.field.value.len()}|${c.writing.marked.is_empty()}|${c.field.value}"
+    }
+    if of == m.tabs[i].chat.hint.of { return false }
+    let hint: Hint = if m.tabs[i].exited { Hint { of } } else { Hint { of, ghost: m.ghost(m.tabs[i]), guess: m.guess(m.tabs[i]), steps: steps_for(m, m.tabs[i]) } }
+    m.tabs[i].chat.hint = move hint
+    true
+}
+
+/// Whether the rest of the message has room after what is typed: what isn't seen isn't taken either.
+pub fn Model.ghost_fits(m: Model, i: u64) -> bool {
+    let w = m.tabs[i].chat.writing
+    m.words_place(i).w - edge_of(w, w.rows.len() - 1) > 30.0
+}
+
+/// What was said in the other conversations, then in this one: the last ones count first.
+fn Model.all_said(m: Model, t: Tab) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in m.tabs { if x.id != t.id { for s in x.chat.said() { out.push(s.clone()) } } }
+    for s in t.chat.said() { out.push(s.clone()) }
+    out
+}
+
+/// What the empty box guesses, when the agent is done.
+pub fn Model.guess(m: Model, t: Tab) -> str {
+    if steps_for(m, t).is_empty() { return "" }
+    let said = t.chat.said()
+    let k: u64 = t.chat.turns.len()
+    while k > 0 { k -= 1; if t.chat.turns[k].who == .Agent { return likely_next(t.chat.turns[k].text, said, prefers_turkish(said)) } }
+    ""
+}
+
+/// The prompts of a conversation and those sent here, the last one last.
+pub fn Chat.said(c: Chat) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in c.turns { if t.who == .User { out.push(t.text.clone()) } }
+    for s in c.sent { out.push(s.clone()) }
+    out
+}
+
+fn steps_for(m: Model, t: Tab) -> Vec<str> {
+    let c = t.chat
+    let n: u64 = c.turns.len()
+    if t.exited || !c.field.value.is_empty() || !c.pending.is_empty() || n == 0 || t.live == ASKING || t.busy(m.now_ns) || !t.takes_words(m.now_ns) { return [] }
+    let k: u64 = n
+    while k > 0 { k -= 1; if c.turns[k].who == .User { return [] }; if c.turns[k].who == .Agent { return next_steps(c.turns[k].text, prefers_turkish(c.said())) } }
+    []
+}
+
+/// Under the message: how the agent asks for permission, the model, files, and the rest.
+priv fn draw_tools(m: Model, p: Palette, c: Chat, mut v: ui.View<Msg>) {
+    if !c.mode.is_empty() {
+        let (icon, tone, hue): (str, str, ui.Color) = match c.mode { "Bypass" => ("shield-alert", "r", p.danger), "Accept edits" => ("forward", "a", p.accent), "Plan" => ("pause", "g", p.success), _ => ("circle-dashed", "i", p.muted) }
+        v.row("mode", ui.Box { w: .Hug, h: fixed(22.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.over_srgb(p.peek, hue, 0.12)), hover_bg: .Some(ui.Color.over_srgb(p.peek, hue, 0.20)), pressed_bg: .Some(ui.Color.over_srgb(p.peek, hue, 0.28)) }) }) { mut v =>
+            v.on_click(.ChatMode)
+            v.describe_label("Next mode")
+            lucide(m, mut v, "i", icon, 12.0, 12.0, tone)
+            v.text("t", c.mode, ink(mut v, hue, SMALL_PT, ui.FACE_REGULAR))
+        }
+        hint(mut v, "Next mode  ⇧Tab", 0)
+    }
+    v.row("model", ui.Box { w: .Hug, h: fixed(22.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.strong), pressed_bg: .Some(p.hover) }) }) { mut v =>
+        v.on_click(.ChatModels)
+        v.describe_label("Switch model")
+        lucide(m, mut v, "i", "cpu", 12.0, 12.0, "i")
+        v.text("t", "Model", ink(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR))
+        lucide(m, mut v, "c", "chevron-down", 10.0, 10.0, "f")
+    }
+    hint(mut v, "Switch model", 0)
+    icon_button(m, mut v, p, "mic", "mic", "Dictate", 24.0, .ChatDictate)
+    icon_button(m, mut v, p, "attach", "paperclip", "Attach files", 24.0, .ChatAttach)
+    icon_button(m, mut v, p, "more", "ellipsis", "More", 24.0, .ChatMenu)
+}
+
+priv fn draw_chat(m: Model, p: Palette, t: Tab, pw: f32, ph: f32, mut v: ui.View<Msg>) {
+    let w: f32 = std.num.min(pw - 28.0, 860.0)
+    let side: f32 = (pw - w) / 2.0
+    let steps = t.chat.hint.steps
+    let ghost: str = t.chat.hint.ghost.clone()
+    let more: f32 = if !steps.is_empty() { 30.0 } else { 0.0 }
+    let foot: f32 = t.chat.writing.tall() + 16.0 + more + TOOLS_H
+    let slashes = if t.exited || t.agent.quiet() { [] } else { slash_matches(t.agent == .Codex, from_field(t.chat.field.value)) }
+    let at: u64 = m.index_of(t.id) ?? 0
+    v.col("chat", ui.Box { w: fixed(pw), h: fixed(ph), style: v.style(ui.Style { bg: .Some(p.card) }) }) { mut v =>
+        v.stack("page", ui.Box { w: fixed(pw), h: fixed(ph - foot) }) { mut v =>
+            v.scroll("log", ui.Box { w: fixed(pw), h: fixed(ph - foot), gap: PART_GAP, pad: ui.Insets { left: side, right: side, top: 36.0, bottom: 12.0 } }) { mut v => draw_turns(m, p, t, w, ph - foot, mut v) }
+            if !slashes.is_empty() {
+                v.col("slash", ui.Box { w: fixed(pw), h: fixed(ph - foot), justify: .End, pad: ui.Insets { left: side, bottom: 2.0 } }) { mut v =>
+                    v.scroll("box", ui.Box { w: fixed(300.0), h: fixed(std.num.min(slashes.len().to_f32() * 26.0 + 10.0, 260.0)), style: raised(mut v, p, 10.0, 4.0) }) { mut v =>
+                        for i in 0..slashes.len() {
+                            v.row_ix(i, ui.Box { h: fixed(26.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.card_press), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                                v.on_click(.ChatPut("${slashes[i].0} "))
+                                v.describe_label(slashes[i].0)
+                                v.text("c", slashes[i].0, ink(mut v, p.text, 11.0, ui.FACE_MONO))
+                                v.text_box("t", slashes[i].1, .Fill, .Hug, ink(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR))
+                            }
+                        }
+                    }
+                }
+            } else if !t.chat.follow {
+                v.col("latest", ui.Box { w: fixed(pw), h: fixed(ph - foot), justify: .End, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+                    v.row("r", ui.Box { w: fixed(pw), justify: .Center }) { mut v => text_button(mut v, p, "b", "↓ Latest", false, true, .ChatLatest) }
+                }
+            }
+        }
+        v.row("foot", ui.Box { w: fixed(pw), h: fixed(foot), pad: ui.Insets { left: side, right: side, top: 4.0 } }) { mut v =>
+            v.col("at", ui.Box { w: fixed(w), h: fixed(foot - 14.0) }) { mut v =>
+                if t.exited {
+                    v.row("gone", ui.Box { h: fixed(40.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                        v.text("t", "The agent has exited", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+                        text_button(mut v, p, "b", "Show terminal", false, true, .ShowChat { id: t.id, on: false })
+                    }
+                    return
+                }
+                let ready: bool = t.takes_words(m.now_ns)
+                let c = t.chat
+                let empty: bool = from_field(c.field.value).trim().is_empty()
+                let place: ui.Rect = m.words_place(at)
+                v.col("box", ui.Box { h: fixed(c.writing.tall() + more + TOOLS_H), style: v.style(ui.Style { radius: 12.0, bg: .Some(p.peek), border_w: 1.0, border: .Some(p.border), shadow_blur: 6.0, shadow_dy: 1.0, shadow_alpha: 0.05 }) }) { mut v =>
+                    if !steps.is_empty() {
+                        v.row("steps", ui.Box { h: fixed(30.0), gap: 4.0, align: .End, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                            for i in 0..steps.len() {
+                                v.row_ix(i, ui.Box { w: .Hug, h: fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(p.border), hover_bg: .Some(p.strong), pressed_bg: .Some(p.hover) }) }) { mut v =>
+                                    v.on_click(.ChatSay(steps[i].clone()))
+                                    v.describe_label(steps[i])
+                                    v.text("t", steps[i], ink(mut v, p.muted, SMALL_PT, ui.FACE_REGULAR))
+                                }
+                            }
+                        }
+                    }
+                    v.row("line", ui.Box { h: fixed(c.writing.tall() - 2.0), align: .End, pad: ui.Insets { left: 12.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+                        v.stack("in", ui.Box { w: fixed(place.w), h: fixed(place.h + 3.0) }) { mut v =>
+                            let hint_text: str = if t.live == ASKING { "Answer its question first" } else if ready { "Message ${t.agent.label()}" } else if t.live == 0 && t.agent == .Codex { "Write the first message in the terminal" } else { "Waiting for the agent…" }
+                            let guess: str = t.chat.hint.guess.clone()
+                            if !guess.is_empty() { hint_text = "$guess   ⇥" }
+                            let clear: ui.Color = ui.Color.with_alpha(p.peek, 0.0)
+                            // It takes the keys and the input method; what it holds is drawn below, in rows.
+                            v.text_field(CHAT_KEY, hint_text, c.field, ui.FieldSpec { w: fixed(1.0), h: fixed(1.0), style: v.style(ui.Style { color: .Some(clear), caret_ink: .Some(clear), bg: .Some(p.peek), font: ui.Font.sized(WORDS_PT, ui.FACE_REGULAR) }) }, { move c => .ChatDraft(move c) })
+                            v.on_key(.Enter, ui.Mods {}, .ChatSend)
+                            v.on_key(.Tab, ui.Mods {}, .ChatTab)
+                            v.on_key(.Enter, ui.Mods { shift: true }, .ChatBreak)
+                            v.on_key(.Enter, ui.Mods { opt: true }, .ChatBreak)
+                            v.on_key(.Up, ui.Mods {}, .ChatRecall(-1))
+                            v.on_key(.Down, ui.Mods {}, .ChatRecall(1))
+                            v.on_key(.Up, ui.Mods { shift: true }, .ChatExtend(-1))
+                            v.on_key(.Down, ui.Mods { shift: true }, .ChatExtend(1))
+                            draw_words(m, p, c, place, hint_text, ghost, m.caret_on, mut v)
+                        }
+                    }
+                    v.row("tools", ui.Box { h: fixed(TOOLS_H), gap: 4.0, align: .Start, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                        draw_tools(m, p, c, mut v)
+                        v.spacer("s", .Fill, fixed(1.0))
+                        if empty && t.live != 0 && t.busy(m.now_ns) { icon_button(m, mut v, p, "stop", "square", "Stop  Esc", 24.0, .ChatStop) }
+                        else if ready && !empty { icon_button(m, mut v, p, "send", "arrow-up", "Send  ↩", 24.0, .ChatSend) }
+                        else { v.row("off", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: 0.35 }) }) { mut v => lucide(m, mut v, "i", "arrow-up", 14.0, 14.0, "i") } }
+                    }
+                }
+            }
+        }
+    }
+}

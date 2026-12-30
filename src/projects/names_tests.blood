@@ -1,0 +1,21 @@
+/// Names, the panel that asks for them, and the apps a file opens in.
+namespace parcel
+
+test "what can't be a branch or a name" {
+    assert !bad_answer("branch", "").is_empty() && !bad_answer("from", "a b").is_empty() && bad_answer("from", "#12").is_empty() && bad_answer("branch", "feature/x").is_empty()
+    assert !bad_answer("label", "").is_empty() && bad_answer("project", "").is_empty() && bad_answer("group", "").is_empty()
+}
+
+test "the apps files open in" {
+    let l = parse_openers("Zed\x1f/Applications/Zed.app\x1f/x/Zed.png\nNova\x1f/Applications/Nova.app\x1f\nbroken\n")
+    assert l.len() == 2 && l[0].icon == "/x/Zed.png" && l[1].icon.is_empty() && l[1].name == "Nova"
+}
+
+test "hidden files of a server show when they are wanted" {
+    let f = Far { id: "x", list: [Remote { name: ".env", path: "/.env" }, Remote { name: "b", path: "/b", dir: true }, Remote { name: "a", path: "/a" }] }
+    assert f.rows(true).len() == 3 && f.rows(false).len() == 2
+    sort_remote(mut f.list, 0, true, true)
+    assert f.list[0].name == "b"
+    sort_remote(mut f.list, 0, true, false)
+    assert f.list[0].name == ".env" && f.list[1].name == "a"
+}

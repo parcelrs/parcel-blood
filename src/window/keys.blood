@@ -1,0 +1,23 @@
+/// A shortcut with a line in the menu bar may reach the window twice, as a key and as that line chosen. It counts once.
+namespace parcel
+
+priv const PAIR_NS: u64 = 150_000_000
+
+@derive(Copy) pub struct Twice { key_ns: u64 = 0, key_mods: u32 = 0, menu_ns: u64 = 0, menu_mods: u32 = 0 }
+
+/// A key arrived; false when the menu already did what it does.
+pub fn Twice.key(mut t: Twice, mods: u32, now: u64) -> bool {
+    let held: u32 = mods % 16
+    if t.menu_ns > 0 && held == t.menu_mods && now.saturating_sub(t.menu_ns) < PAIR_NS { t.menu_ns = 0; return false }
+    t.key_ns = now
+    t.key_mods = held
+    true
+}
+
+/// A line of the menu was chosen; false when its key was just taken.
+pub fn Twice.menu(mut t: Twice, mods: u32, now: u64) -> bool {
+    if t.key_ns > 0 && mods == t.key_mods && now.saturating_sub(t.key_ns) < PAIR_NS { t.key_ns = 0; return false }
+    t.menu_ns = now
+    t.menu_mods = mods
+    true
+}

@@ -1,0 +1,25 @@
+Package {
+    name: "parcel"
+    version: "0.1.0"
+    entry: "parcel.main"
+    ffi: Ffi {
+        symbols: ["parcel_dress_window", "parcel_window_views", "parcel_ink", "parcel_drop", "parcel_drop_takes", "parcel_fake_drag", "parcel_dictate", "parcel_still", "parcel_drip", "parcel_tray", "parcel_tray_news", "parcel_menu_news", "parcel_where", "parcel_child_on", "parcel_link_open", "parcel_link_close", "parcel_link_send", "parcel_link_ping", "parcel_link_due", "parcel_link_next", "parcel_qr", "parcel_vault_keep", "parcel_vault_read", "parcel_vault_drop"]
+        macos: Link { c_sources: ["native/window.c", "native/vault.c", "native/phone.c"], frameworks: ["AppKit", "CoreFoundation", "CoreGraphics", "CoreText", "Security"] }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["ui.terminal", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["ui.terminal", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

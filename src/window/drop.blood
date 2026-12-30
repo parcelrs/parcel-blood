@@ -1,0 +1,230 @@
+/// Files dragged in from another app, taken where the Rust Parcel takes them: a terminal or a message gets their paths,
+/// the sidebar makes projects of folders, a server gets them uploaded, the Files tree copies them in.
+namespace parcel
+
+@derive(Copy, Eq) pub enum Place { None, Term, Dock, Words, Far, Sidebar, Tree }
+
+/// How long a closed folder is rested on before it opens.
+priv const REST_NS: u64 = 650_000_000
+
+/// What is over the window: the place under it and its folder when that is the tree, since when.
+pub struct Drop { x: f32 = 0.0, y: f32 = 0.0, paths: Vec<str> = [], place: Place = Place.None, dir: str = "", rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0), since_ns: u64 = 0, scrolled_ns: u64 = 0, folders: bool = false }
+
+/// A path as it is typed in a shell: plain where it can be, escaped where it must.
+pub fn typed_path(path: str) -> str {
+    if path.contains("\n") || path.contains("\r") { return quoted(path) }
+    let raw: Vec<u8> = []
+    for b in std.bytes.of_str(path) {
+        let plain: bool = b >= 128u8 || b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || std.bytes.of_str("/._-+,:@%=~").contains(b)
+        if !plain { raw.push(92u8) }
+        raw.push(b)
+    }
+    let out: str = std.text.from_utf8_lossy(raw.view_of())
+    out
+}
+
+/// "phase\x1fx\x1fy\npath…", each path after a \x1e, as native/window.c tells it: 1 over the window, 2 let go, 3 gone again.
+pub fn read_drop(text: str) -> (u64, Drop) {
+    let lines: Vec<str> = text.split("\x1e")
+    let head: Vec<str> = lines[0].split("\x1f")
+    if head.len() < 3 { return (0, Drop {}) }
+    let d = Drop { x: (std.num.parse_f64(head[1]) ?? 0.0).to_f32(), y: (std.num.parse_f64(head[2]) ?? 0.0).to_f32() }
+    for i in 1..lines.len() { if lines[i].starts_with("/") { d.paths.push(lines[i].clone()) } }
+    (std.num.parse_u64(head[0]) ?? 0, move d)
+}
+
+/// A name nothing in the folder has yet: the file's own, else a copy's.
+pub fn free_name(name: str, there: Vec<str>) -> str {
+    if !there.contains(name) { return name.clone() }
+    for k in 1..1000u64 { let n: str = copy_name(name, k); if !there.contains(n) { return n } }
+    ""
+}
+
+pub fn files_page(m: Model) -> ui.Id {
+    let at: ui.Id = if m.right.open > 0.0 { ui.Id.root().child("root").child("main").child("body").child("r") } else { ui.Id.root().child("root").child("peek-r").child("card") }
+    at.child("right").child("in").child("c").child("page0${m.path}")
+}
+
+/// Where what is dragged would go, and the place it lights.
+priv fn aim(m: Model, scene: ui.Scene<Msg>, mut d: Drop, folders: bool) {
+    d.place = .None
+    d.dir = ""
+    if d.paths.is_empty() || m.menu is .Some(_) || m.sheet is .Some(_) || m.searching || m.start > 0 || m.settings > 0 || m.grid || m.updates_open || m.spend.open || m.hauls.open || m.acts.open { return }
+    let (cx, cy, cw, _) = m.card()
+    if d.y < TITLE_H || d.y > m.win_h - BOTTOM_H { return }
+    if !m.left_hidden && d.x < cx - 2.0 {
+        if !folders { return }
+        d.place = .Sidebar
+        d.rect = ui.Rect.new(0.0, TITLE_H, m.left_w, m.win_h - TITLE_H - BOTTOM_H)
+        return
+    }
+    if !m.right_hidden && d.x > cx + cw + 2.0 {
+        if m.right_page() != 0 || m.asking == 3 { return }
+        let page: ui.Id = files_page(m)
+        let .Some(all) = scene.rect_of(page) else { return }
+        if !all.contains(d.x, d.y) { return }
+        d.place = .Tree
+        d.dir = m.path.clone()
+        d.rect = all
+        for f in m.files {
+            let .Some(r) = scene.rect_of(page.child("f${f.path}")) else { continue }
+            if d.y < r.y || d.y >= r.y + r.h { continue }
+            // On a file: into the folder it is in.
+            let dir: str = if f.dir { f.path.clone() } else { f.path[0u64..(f.path.len() - f.name.len() - 1u64)].clone() }
+            d.dir = dir.clone()
+            if dir != m.path {
+                let at: ui.Rect = r
+                if !f.dir { if scene.rect_of(page.child("f$dir")) is .Some(up) { at = up } }
+                let top: f32 = std.num.max(at.y, all.y)
+                d.rect = ui.Rect.new(at.x, top, at.w, std.num.max(std.num.min(at.y + at.h, all.y + all.h) - top, 0.0))
+            }
+            return
+        }
+        return
+    }
+    if m.dock_tab() is .Some(i) {
+        let (x, y, w, h) = m.dock_pane()
+        if d.x >= x && d.x < x + w && d.y >= y && d.y < y + h { if !m.tabs[i].exited && !m.tabs[i].flat() { d.place = .Dock; d.rect = ui.Rect.new(x, y, w, h) }; return }
+    }
+    if m.goals || m.disk.open || d.y < cy { return }
+    let .Some(i) = m.active() else { return }
+    let (x, y, w, h) = m.pane()
+    if d.x < x || d.x >= x + w || d.y < y || d.y >= y + h { return }
+    d.rect = ui.Rect.new(x, y, w, h)
+    if m.tabs[i].exited || m.tabs[i].asleep && m.tabs[i].far is .None { return }
+    if m.tabs[i].far is .Some(f) { if f.state == 2 { d.place = .Far } }
+    else if m.tabs[i].chat.on { d.place = .Words }
+    else if !m.tabs[i].flat() && m.tabs[i].edit is .None { d.place = .Term }
+}
+
+/// The light over the place that would take it. A terminal types only, so it stays as it is.
+priv fn draw_drop(p: Palette, d: Drop, mut v: ui.View<Msg>) {
+    if d.place == .None || d.place == .Term || d.place == .Dock || d.rect.h < 1.0 { return }
+    let strength: f32 = if d.place == .Sidebar { 0.05 } else if d.place == .Tree && d.rect.h < 40.0 { 0.22 } else { 0.10 }
+    let ink: ui.Color = if d.place == .Sidebar { p.text } else { p.accent }
+    v.col("drop", ui.Box { h: .Fill, pad: ui.Insets { left: d.rect.x, top: d.rect.y }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.rect("in", ui.Box { w: fixed(d.rect.w), h: fixed(d.rect.h), style: v.style(ui.Style { radius: if d.rect.h < 40.0 { 6.0 } else { 10.0 }, bg: .Some(ui.Color.with_alpha(ink, strength)) }) })
+    }
+}
+
+/// Folders chosen for the workspace shown become its projects; the first one comes next.
+priv fn take_folders(mut m: Model, mut side: Side, paths: Vec<str>) needs { std.sys.Fs } {
+    if paths.is_empty() { return }
+    if m.ws > 0 {
+        let k: u64 = keep_space(mut m.spaces, m.workspaces[m.ws])
+        for p in paths { if !m.spaces[k].folders.contains(p) { m.spaces[k].folders.push(p.clone()) } }
+        reload(mut m)
+    } else {
+        for p in paths { if !m.added.contains(p) { m.added.push(p.clone()) } }
+        add_projects(mut m)
+    }
+    for w in m.workspaces { for pr in w.projects { want_in(mut side, pr.icon) } }
+    m.queue.push(.Go { path: paths[0].clone(), tab: 0 })
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.kind is .Dir, .None => false } }
+
+/// It was let go: done at once, or asked first where that is what a server needs.
+priv fn land(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, d: Drop, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let words: str = ""
+    for p in d.paths { if !words.is_empty() { words.push(" ") }; words.push(typed_path(p)) }
+    match d.place {
+        .None => {}
+        .Term | .Dock => if (if d.place == .Dock { m.dock_tab() } else { m.active() }) is .Some(i) {
+            let acts: Vec<ui.terminal.PaneAction> = []
+            m.tabs[i].pane.handle_input(ui.terminal.PaneInput.Paste(words), now, mut acts)
+            m.in_dock = d.place == .Dock
+            run_actions(mut m, mut ss, i, sh, move acts, true, now)
+        }
+        .Words => if m.active() is .Some(i) { let _ = m.tabs[i].chat.field.paste(to_field("$words ")) }
+        .Sidebar => { let dirs: Vec<str> = []; for p in d.paths { if is_dir(p) { dirs.push(p.clone()) } }; take_folders(mut m, mut side, dirs) }
+        .Tree => {
+            let there: Vec<str> = []
+            for e in (try std.sys.Fs.list(d.dir)).ok() ?? [] { there.push(e.name.clone()) }
+            m.note = ""
+            for p in d.paths {
+                if d.dir == p || d.dir.starts_with("$p/") { m.note = "A folder can't go into itself"; continue }
+                let name: str = free_name(base_name(p), there)
+                if name.is_empty() { continue }
+                there.push(name.clone())
+                side.tasks.push(("copy", "$p\x1f${d.dir}/$name"))
+            }
+            if d.dir != m.path { side.open.insert(d.dir.clone(), true) }
+        }
+        .Far => if m.active() is .Some(i) {
+            let .Some(f) = m.tabs[i].far else { return }
+            let .Some(s) = m.server(f.id) else { return }
+            let into: Server = s.clone()
+            into.path = f.dir.clone()
+            match plan_drop(into, f.dir, d.paths) {
+                .Err(e) => say(mut m, e, true, now)
+                .Ok(sends) => ask_upload(mut m, mut side, into, move sends, now)
+            }
+        }
+    }
+    m.dirty = true
+}
+
+/// Every file of what was dropped, for the folder a server shows; links stay, and so does what the server ignores inside folders.
+pub fn plan_drop(s: Server, dir: str, paths: Vec<str>) -> Result<Vec<Send>, str> needs { std.sys.Fs } {
+    let out: Vec<Send> = []
+    let left: Vec<(str, str)> = []
+    for p in paths { left.push((p.clone(), base_name(p))) }
+    while !left.is_empty() {
+        let .Some((p, rel)) = left.try_remove(left.len() - 1) else { break }
+        if rel.contains("\n") || rel.contains("/") && s.ignores(rel) || (try std.sys.Fs.read_link(p)).ok() is .Some(_) { continue }
+        let .Some(st) = (try std.sys.Fs.stat(p)).ok() else { continue }
+        if st.kind is .Dir { for e in (try std.sys.Fs.list(p)).ok() ?? [] { left.push(("$p/${e.name}", "$rel/${e.name}")) }; continue }
+        if !(st.kind is .File) { continue }
+        out.push(Send { local: p.clone(), remote: joined(dir, rel), rel })
+        if out.len() > 1000 { return .Err("That is more than 1000 files. Drop smaller folders.") }
+    }
+    if out.is_empty() { return .Err("Nothing there to upload") }
+    out.sort_by { a, b => if a.rel < b.rel { .Less } else { .Greater } }
+    .Ok(move out)
+}
+
+/// What the window said of a drag, and what a drag that rests does: a closed folder opens, the list goes on at its edges.
+priv fn look_at_drop(mut m: Model, mut side: Side, mut ss: Vec<Session>, mut scene: ui.Scene<Msg>, sh: ui.Window, mut hand: Hand, text: str, now: u64)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let (phase, d) = read_drop(text)
+    if phase > 0 {
+        d.x = d.x / m.drawn
+        d.y = d.y / m.drawn
+        let was: Drop = m.drop.clone()
+        let folders: bool = was.folders
+        if was.paths != d.paths { folders = false; for p in d.paths { if is_dir(p) { folders = true } } }
+        d.folders = folders
+        if phase == 3 { m.drop = Drop {}; m.dirty = true; return }
+        aim(m, scene, mut d, folders)
+        if phase == 2 { m.drop = Drop {}; land(mut m, mut side, mut ss, sh, d, now); refresh_files(mut m, mut side); return }
+        d.since_ns = if was.place == d.place && was.dir == d.dir && was.since_ns > 0 { was.since_ns } else { now }
+        d.scrolled_ns = was.scrolled_ns
+        if was.place != d.place || was.dir != d.dir || was.rect.y != d.rect.y { m.dirty = true }
+        m.drop = move d
+    }
+    if m.drop.place != .Tree { return }
+    let dir: str = m.drop.dir.clone()
+    if dir != m.path && !side.open.contains(dir) && now.saturating_sub(m.drop.since_ns) >= REST_NS {
+        side.open.insert(dir, true)
+        refresh_files(mut m, mut side)
+        m.dirty = true
+    }
+    let .Some(all) = scene.rect_of(files_page(m)) else { return }
+    let y: f32 = m.drop.y
+    let way: i32 = if y < all.y + 28.0 { 1 } else if y > all.y + all.h - 28.0 { -1 } else { 0 }
+    if way == 0 || now.saturating_sub(m.drop.scrolled_ns) < 16_000_000 { return }
+    let before: f32 = scene.scroll_of(files_page(m))
+    let (ax, ay) = ((m.drop.x * 16.0).to_i32(), (y * 16.0).to_i32())
+    route(mut m, mut ss, mut scene, sh, mut hand, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: ax, b: ay, t_ns: now }, now)
+    route(mut m, mut ss, mut scene, sh, mut hand, ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: way * 112, t_ns: now }, now)
+    m.drop.scrolled_ns = now
+    if scene.scroll_of(files_page(m)) != before {
+        let d: Drop = m.drop.clone()
+        aim(m, scene, mut d, d.folders)
+        if d.dir != m.drop.dir { d.since_ns = now }
+        m.drop = move d
+        m.dirty = true
+    }
+}

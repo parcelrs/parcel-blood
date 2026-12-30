@@ -1,0 +1,102 @@
+/// Tells the person what happened behind the window.
+namespace parcel
+
+/// Notes that an agent waits or finished, unless the person is looking.
+priv fn tell(m: Model, mut side: Side, i: u64, done: bool, now: u64) needs { std.sys.Fs } {
+    if m.tabs[i].asleep || !m.prefs.on(if done { "notify_done" } else { "notify_waiting" }) { return }
+    if m.focused && (m.prefs.on("notify_background_only") || m.active() == .Some(i) || m.dock_tab() == .Some(i)) { return }
+    let who: str = if m.tabs[i].agent == .Claude { "Claude Code" } else { m.tabs[i].agent.label() }
+    let body: str = if done { "$who finished" } else if m.tabs[i].ask.is_empty() { "$who needs your approval" } else { "$who: ${one_line(m.tabs[i].ask, 200)}" }
+    if done {
+        // It says what it did, from its own log.
+        let file: str = if m.tabs[i].agent == .Codex { m.tabs[i].live_file.clone() } else { claude_file(m.home, m.tabs[i].session) }
+        if !file.is_empty() {
+            let (text, _) = read_from(file, 0, 200_000)
+            let c = Chat {}
+            c.feed(text, m.tabs[i].agent == .Codex)
+            let said: str = ""
+            for t in c.turns { if t.who == .Agent { said = t.text.clone() } }
+            if !said.is_empty() { body = "$body: ${one_line(said, 160)}" }
+        }
+    }
+    let _ = side.notes.add(Note { tab: m.tabs[i].id, done, title: m.tabs[i].title.clone(), body }, now)
+}
+
+/// Something that isn't an agent's: told when it is wanted and the person isn't looking.
+priv fn tell_of(m: Model, mut side: Side, key: str, kind: u64, title: str, body: str, now: u64) {
+    if !m.prefs.on(key) || m.focused && m.prefs.on("notify_background_only") { return }
+    let _ = side.notes.add(Note { tab: std.u64.MAX - kind, done: true, title: title.clone(), body: body.clone(), kind }, now)
+}
+
+/// Sends what is due, takes back what was seen, and goes to the tab of the one that was clicked.
+priv fn send_notes(mut m: Model, mut side: Side, now: u64) needs { ui.desktop.Host } {
+    for n in side.notes.due(now) {
+        let sent = try ui.desktop.notify(ui.desktop.Notification { title: n.title.clone(), body: n.body.clone(), identifier: .Some("tab-${n.tab}") })
+        side.note_said = match sent { .Ok(_) => "sent", .Err(e) => "$e" }
+        if n.tab == 0 { m.note_said = match sent { .Ok(_) => "Handed to macOS. If nothing showed, look in System Settings › Notifications › Parcel Blood.", .Err(e) => "Didn't go: $e" }; m.dirty = true }
+        if sent is .Ok(_) && m.prefs.on("notify_sound") { side.tasks.push(("sound", m.home.clone())) }
+        if sent is .Ok(_) { side.notes.out.retain { t => t != n.tab }; side.notes.out.push(n.tab) }
+    }
+    if side.notes.out.is_empty() { return }
+    if ((try ui.desktop.poll_notification_click()).ok() ?? .None) is .Some(id) {
+        let tab: u64 = if id.starts_with("tab-") { std.num.parse_u64(id[4u64..id.len()].clone()) ?? 0 } else { 0 }
+        if m.index_of(tab) is .Some(i) { m.queue.push(.GoTab(m.tabs[i].id)) }
+        side.notes.out.retain { t => t != tab }
+        m.dirty = true
+    }
+    if m.focused && m.active() is .Some(i) {
+        let id: u64 = m.tabs[i].id
+        if side.notes.out.contains(id) { let _ = try ui.desktop.dismiss_notification("tab-$id"); side.notes.out.retain { t => t != id } }
+    }
+}
+
+/// Reads on in the conversation in front.
+/// The last lines on a tab's screen that say something.
+priv fn foot_of(t: Tab) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    let r: u64 = t.pane.term.rows()
+    while r > 0 && n < 12 { r -= 1; let l: str = t.pane.term.row_text(r); if !l.trim().is_empty() { n += 1; out = "$l $out" } }
+    out
+}
+
+/// Everything on a tab's screen now.
+priv fn screen_of(t: Tab) -> str {
+    let out: str = ""
+    for r in 0..t.pane.term.rows() { out = "$out${t.pane.term.row_text(r)}\n" }
+    out
+}
+
+/// What the session under the pointer said last: from its conversation, else the end of its screen.
+priv fn look_at_act(mut m: Model) needs { std.sys.Fs } {
+    if !m.acts.open || m.acts.over == 0 || m.acts.read { return }
+    m.acts.read = true
+    m.dirty = true
+    let .Some(i) = m.index_of(m.acts.over) else { return }
+    let codex: bool = m.tabs[i].agent == .Codex
+    let file: str = if codex { m.tabs[i].live_file.clone() } else { claude_file(m.home, m.tabs[i].session) }
+    if !codex && file.is_empty() { file = claude_file(m.home, m.tabs[i].origin) }
+    let said: str = ""
+    if !file.is_empty() {
+        let c = Chat {}
+        c.restart(file, 400_000)
+        let (text, _) = read_from(file, 0, 400_000)
+        c.feed(text, codex)
+        for t in c.turns { if t.who == .Agent && !t.text.trim().is_empty() { said = t.text.clone() } }
+    }
+    if said.is_empty() {
+        let n: u64 = 0
+        let r: u64 = m.tabs[i].pane.term.rows()
+        while r > 0 && n < 8 { r -= 1; let l: str = m.tabs[i].pane.term.row_text(r); if !l.trim().is_empty() { n += 1; said = if said.is_empty() { l.trim_end() } else { "${l.trim_end()}\n$said" } } }
+    }
+    m.acts.text = cut_words(said, 420)
+}
+
+/// Agents that wait for the person, on the app's icon in the Dock.
+priv fn show_badge(m: Model, mut side: Side) needs { ui.desktop.Host } {
+    let n: u64 = 0
+    for t in m.tabs { if t.live == ASKING && !t.exited && !t.asleep { n += 1 } }
+    if n == side.badge { return }
+    side.badge = n
+    let _ = try ui.desktop.set_dock_badge(if n == 0 { .None } else { .Some("$n") })
+}

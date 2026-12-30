@@ -1,0 +1,40 @@
+namespace parcel
+
+test "an icon's name without its size and variant" {
+    assert icon_stem("Parcel-1024@2x") == "parcel" && icon_stem("icon-512-maskable") == "icon" && icon_stem("ic_launcher_round") == "iclauncher" && icon_stem("128x128") == ""
+    assert icon_rank("trendyol-logo", ["shop"]) == 0 && icon_rank("shop-logo", ["shop"]) == 60 && icon_rank("favicon-32x32", []) == 40
+    assert path_in("/a/b", "../c/./d.png") == "/a/c/d.png"
+}
+
+test "what the project says comes before what a file is called" {
+    provide { std.sys.MemFs } {
+        let d: str = "/tmp/parcel-blood-f1"
+        put_file("$d/web/index.html", "<html><link rel=\"icon\" href=\"/mark.svg?v=2\"><link rel='stylesheet' href='x.css'>")
+        put_file("$d/web/public/mark.svg", "<svg/>")
+        put_file("$d/logo.svg", "<svg/>")
+        assert icon_in(d, ["web/index.html", "web/public/mark.svg", "logo.svg"]) == "$d/web/public/mark.svg"
+        // A script that packages the app names its icon, which is surer still.
+        put_file("$d/bundle.sh", "cp \"$$ROOT/assets/F1.icns\" \"$$APP/Contents/Resources\"\ncp assets/vendor.png x")
+        put_file("$d/assets/F1.icns", "icns")
+        put_file("$d/Cargo.toml", "[package]\nname = \"f1-app\"\n[package.metadata.bundle]\nname = \"F1.\"\n")
+        put_file("$d/package.json", "{\"name\":\"f1icons\",\"build\":{\"icon\":\"assets/F1.icns\"}}")
+        assert icon_in(d, ["web/index.html", "logo.svg"]) == "$d/assets/F1.icns"
+    }
+}
+
+test "a project without a picture gets the logo of what it is built with" {
+    provide { std.sys.MemFs } {
+        let d: str = "/tmp/parcel-blood-f2"
+        put_file("$d/package.json", "{\"dependencies\":{\"react\":\"1\",\"next\":\"1\"}}")
+        assert icon_in(d, []).is_empty() && stack_logo(d) == "next"
+        put_file("$d-b/Cargo.toml", "[package]")
+        assert stack_logo("$d-b") == "rust" && stack_logo("/tmp/parcel-blood-none").is_empty()
+    }
+}
+
+test "a margin goes and full corners get round" {
+    let px: Vec<u8> = Vec.filled(40 * 40 * 4, 255u8)
+    for y in 5..35u64 { for x in 5..35u64 { px[(y * 40 + x) * 4] = 10u8 } }
+    let t = tidy_icon(image.Image { w: 40u32, h: 40u32, pixels: move px })
+    assert t.w == 30u32 && t.h == 30u32 && t.pixels[3] == 0u8 && t.pixels[(15 * 30 + 15) * 4 + 3] == 255u8 && t.pixels[(15 * 30 + 15) * 4] == 10u8
+}

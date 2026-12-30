@@ -1,0 +1,98 @@
+/// Which tab and project is in front, and their order.
+namespace parcel
+
+/// The project's own page comes to the front. One tab is used for it, first in the bar, whichever project it shows.
+priv fn open_home(mut m: Model, mut next: u64) {
+    m.grid = false
+    m.goals = false; m.disk.open = false
+    let title: str = name_of(m, m.path)
+    for i in 0..m.tabs.len() {
+        if !m.tabs[i].home { continue }
+        let (id, was) = (m.tabs[i].id, m.tabs[i].path.clone())
+        if was != m.path { if m.front.lookup(was) == .Some(id) { let _ = m.front.remove(was) } }
+        m.tabs[i].path = m.path.clone()
+        m.tabs[i].title = title
+        m.front.insert(m.path.clone(), id)
+        return
+    }
+    m.front.insert(m.path.clone(), next)
+    let _ = try m.tabs.insert(0, Tab { id: next, path: m.path.clone(), title, agent: .Viewer, home: true, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+    next += 1
+}
+
+/// A project always has something in front: the tab used last there, else its own page.
+priv fn fill_front(mut m: Model, mut next: u64) {
+    if m.path.is_empty() || m.path.starts_with("dock:") { return }
+    if m.front.lookup(m.path) is .Some(id) { if m.index_of(id) is .Some(_) { return } }
+    let best: Option<u64> = .None
+    let used: u64 = 0
+    // One the other Parcel has open is only started by hand.
+    for t in m.tabs { if t.path == m.path && !t.home && !(t.asleep && !t.origin.is_empty()) && (best is .None || t.used >= used) { best = .Some(t.id); used = t.used } }
+    if best is .Some(id) { m.front.insert(m.path.clone(), id) } else {
+        let (grid, goals) = (m.grid, m.goals)
+        open_home(mut m, mut next)
+        m.grid = grid
+        m.goals = goals
+    }
+}
+
+priv fn select_project(mut m: Model, i: u64) {
+    if i < m.workspaces[m.ws].projects.len() { m.path = m.workspaces[m.ws].projects[i].path.clone() }
+}
+
+/// The places in `m.tabs` of the project's own tabs, in their order.
+priv fn own_tabs(m: Model) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..m.tabs.len() { if m.tabs[i].path == m.path { ids.push(i) } }
+    ids
+}
+
+priv fn move_tab(mut m: Model, id: u64, slot: u64) {
+    let ids: Vec<u64> = own_tabs(m)
+    let at: u64 = 0
+    let found: bool = false
+    for k in 0..ids.len() { if m.tabs[ids[k]].id == id { at = k; found = true } }
+    if !found || slot >= ids.len() { return }
+    while at < slot { m.tabs.swap(ids[at], ids[at + 1]); at += 1 }
+    while at > slot { m.tabs.swap(ids[at], ids[at - 1]); at -= 1 }
+}
+
+priv fn move_project(mut m: Model, path: str, slot: u64) {
+    let n: u64 = m.workspaces[m.ws].projects.len()
+    let at: u64 = n
+    for i in 0..n { if m.workspaces[m.ws].projects[i].path == path { at = i } }
+    if at == n || slot >= n || at == slot { return }
+    while at < slot { m.workspaces[m.ws].projects.swap(at, at + 1); at += 1 }
+    while at > slot { m.workspaces[m.ws].projects.swap(at, at - 1); at -= 1 }
+    let name: str = m.workspaces[m.ws].name.clone()
+    m.workspaces[m.ws].own = paths_in(m.workspaces[m.ws].projects)
+    m.workspaces[m.ws].how = "Own"
+    if !m.ordered.contains(name) { m.ordered.push(name.clone()) }
+    if !m.resorted.contains(name) { m.resorted.push(name) }
+}
+
+priv fn step_tab(mut m: Model, step: i64) {
+    let ids: Vec<u64> = own_tabs(m)
+    if ids.is_empty() { return }
+    let n: i64 = ids.len().to_i64()
+    let at: i64 = if step > 0 { -1 } else { 0 }
+    for k in 0..ids.len() { if m.active() == .Some(ids[k]) { at = k.to_i64() } }
+    let id: u64 = m.tabs[ids[((at + step + n) % n).to_u64()]].id
+    m.front.insert(m.path.clone(), id)
+}
+
+/// The project in front was used now: a list sorted by that moves it up.
+priv fn touch(mut m: Model, at: u64) {
+    m.used_here.insert(m.path.clone(), at)
+    for i in 0..m.workspaces.len() {
+        for pr in mut m.workspaces[i].projects { if pr.path == m.path { pr.used = at } }
+        if m.workspaces[i].how == "RecentActivity" { m.workspaces[i].arrange() }
+    }
+}
+
+/// Brings a project to the front, in a workspace that has it when this one doesn't.
+priv fn show_project(mut m: Model, path: str) {
+    m.path = path.clone()
+    for p in m.workspaces[m.ws].projects { if p.path == path { return } }
+    for w in 0..m.workspaces.len() { for p in m.workspaces[w].projects { if p.path == path { m.ws = w; return } } }
+}

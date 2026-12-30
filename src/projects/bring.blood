@@ -1,0 +1,325 @@
+/// Projects other programs on this computer know: what editors opened, the folders agents worked in, Orca's groups,
+/// local site managers, and any folder looked through for git repositories. Those programs are only read.
+namespace parcel
+
+/// A program's list. One that is `live` changes as the program is used, and following it makes sense.
+pub struct Origin { key: str, name: str, live: bool, sets: Vec<OriginSet> = [], missing: Vec<str> = [] }
+pub struct OriginSet { id: str, title: str, folders: Vec<(str, str)> = [] }
+
+/// A workspace taken from another program: the one it became here (empty when it was left out), the folders put in
+/// it, and all the program had then, so only what is new there comes by itself later.
+@derive(std.Json) pub struct Brought { key: str, id: str, put: Vec<str> = [], seen: Vec<str> = [] }
+
+pub struct Bring {
+    origins: Vec<Origin> = []
+    reading: bool = false
+    read: bool = false
+    picked: Map<str, bool> = Map.new()
+    open: Map<str, bool> = Map.new()
+}
+
+pub enum BringDo { Read, Scan, Fold(str), Tick(str), All { key: str, on: bool }, Take, Show }
+
+pub fn Origin.count(o: Origin) -> u64 { let n: u64 = 0; for s in o.sets { n += s.folders.len() }; n }
+
+/// What a tick is kept under.
+pub fn tick_key(origin: str, path: str) -> str { "$origin|$path" }
+
+/// `$$1` "all", "scan" (asks for a folder) or "sync".
+pub const BRING_SCRIPT: str = r##"at=
+if [ "$1" = scan ]; then
+  if [ -n "$PARCEL_BLOOD_PICK" ]; then at=$PARCEL_BLOOD_PICK; else at=$(osascript -e 'POSIX path of (choose folder with prompt "Scan a folder for git repositories")' 2>/dev/null); fi
+  [ -n "$at" ] || { printf '\036'; exit 0; }
+fi
+/usr/bin/perl - "$1" "$at" <<'PARCEL'
+use strict; use JSON::PP; use Cwd (); use File::Temp ();
+my ($what, $at) = @ARGV; my $home = $ENV{HOME}; my $app = "$home/Library/Application Support"; my %done;
+sub b { my $s = shift; utf8::encode($s) if utf8::is_utf8($s); $s }
+sub slurp { my ($f, $n) = @_; open(my $h, '<:raw', $f) or return undef; local $/; my $t; if ($n) { read($h, $t, $n) } else { $t = <$h> } $t }
+sub js { my $t = shift; return undef unless defined $t; my $v = eval { JSON::PP->new->utf8->relaxed->decode($t) }; $v }
+sub list { my $v = shift; ref $v eq 'ARRAY' ? @$v : () }
+sub hash { my $v = shift; ref $v eq 'HASH' ? $v : {} }
+sub full { my $p = b(shift); $p =~ s/^~(?=\/)/$home/; $p =~ s/\$USER_HOME\$/$home/g; $p }
+sub base { my $p = shift; $p =~ s,/+$,,; $p =~ s,.*/,,; $p }
+sub kids { my $d = shift; opendir(my $h, $d) or return (); map { "$d/$_" } sort grep { !/^\.\.?$/ } readdir $h }
+sub query { my ($db, $sql) = @_; return undef unless -f $db;
+  my $t = File::Temp->newdir; my $c = "$t/db.sqlite";
+  for my $x ('', '-wal', '-shm') { next unless -f "$db$x"; system('/bin/cp', '-c', "$db$x", "$c$x") == 0 or system('/bin/cp', "$db$x", "$c$x") }
+  open(my $h, '-|', 'sqlite3', $c, $sql) or return undef; local $/; my $o = <$h>; close $h or return undef; $o =~ s/\n+$// if defined $o; length($o // '') ? $o : undef }
+sub uri { my $u = b(shift // ''); $u =~ s,^file://(localhost)?,, or return (); $u =~ s/%([0-9a-fA-F]{2})/chr hex $1/ge; ($u) }
+sub folders { my (%s, @out, @gone); for my $x (@_) { my ($p, $n) = ref $x ? @$x : ($x); next if !defined $p || $p !~ m,^/, || $p =~ /[\x00-\x1f]/;
+    if (!-d $p) { push @gone, $p; next } my $r = Cwd::realpath($p) // $p; next if $r eq '/' || $s{$r}++; push @out, [$r, $n // base($r)] } (\@out, \@gone) }
+sub clean { my $s = shift; $s =~ s/[\x00-\x1f]/ /g; $s }
+sub tell_all { my ($key, $name, $live, @sets) = @_; return if $done{$key}; my (@w, @gone);
+  for my $s (@sets) { my ($id, $title, @p) = @$s; my ($f, $g) = folders(@p); push @gone, @$g; push @w, [$id, $title, $f] if @$f }
+  return unless @w; $done{$key} = 1; print join("\x1f", 'S', $key, $name, $live), "\n";
+  for my $w (@w) { print join("\x1f", 'W', clean($w->[0]), clean($w->[1])), "\n"; print join("\x1f", 'P', clean($_->[1]), $_->[0]), "\n" for @{$w->[2]} }
+  print "M\x1f$_\n" for @gone }
+
+if ($what eq 'scan') {
+  $at =~ s,(?<=.)/+$,,; my @found;
+  my $walk; $walk = sub { my ($d, $deep) = @_; if (-e "$d/.git") { push @found, $d; return } return if $deep >= 3;
+    for my $k (kids($d)) { my $n = base($k); next if $n =~ /^\./ || $n =~ /^(node_modules|vendor|target|build|dist|Pods|DerivedData)$/ || -l $k || !-d $k; $walk->($k, $deep + 1) } };
+  $walk->($at, 0); tell_all("folder:$at", base($at), 0, ["folder:$at", base($at), sort @found]); print "E\x1f$at\n" unless @found; exit }
+
+if ($what eq 'all') {
+  for my $e (['Code', 'vscode', 'VS Code'], ['Code - Insiders', 'vscode-insiders', 'VS Code Insiders'], ['Cursor', 'cursor', 'Cursor'], ['Windsurf', 'windsurf', 'Windsurf'],
+      ['Antigravity IDE', 'antigravity', 'Antigravity'], ['Antigravity', 'antigravity', 'Antigravity'], ['VSCodium', 'vscodium', 'VSCodium']) {
+    my ($dir, $key, $name) = @$e; next if $done{$key};
+    my $v = hash(js(query("$app/$dir/User/globalStorage/state.vscdb", "select value from ItemTable where key='history.recentlyOpenedPathsList'"))); my (@f, @w);
+    for my $x (list($v->{entries})) { $x = hash($x); push @f, uri($x->{folderUri}) if $x->{folderUri};
+      my ($file) = uri(hash($x->{workspace})->{configPath}); next unless $file; my $c = hash(js(slurp($file))); (my $dirn = $file) =~ s,/[^/]*$,,; my $t = base($file); $t =~ s/\.[^.]*$//;
+      push @w, [$file, $t, map { my $p = full($_); $p =~ m,^/, ? $p : "$dirn/$p" } grep { defined } map { hash($_)->{path} } list($c->{folders})] }
+    tell_all($key, $name, 0, [$key, $name, @f], @w) }
+
+  my @jb; for my $d (kids("$app/JetBrains")) { my $t = slurp("$d/options/recentProjects.xml") // next; push @jb, map { my $k = $_; $k =~ s/&amp;/&/g; full($k) } $t =~ /entry key="([^"]*)"/g }
+  tell_all('jetbrains', 'JetBrains IDEs', 0, ['jetbrains', 'JetBrains IDEs', @jb]);
+
+  my ($zed) = grep { -f } map { "$app/Zed/db/0-$_/db.sqlite" } qw(stable preview);
+  if ($zed) { my (@f, @w); for my $row (list(js(query($zed, "select json_group_array(paths) from (select paths from workspaces where remote_connection_id is null and paths != '' order by timestamp desc)")))) {
+      my @p = grep { m,^/, } split /[\n\0]/, b($row); my ($ok) = folders(@p);
+      if (@$ok > 1) { push @w, ['zed:' . join('|', @p), join(' + ', map { $_->[1] } @$ok), @p] } else { push @f, @p } }
+    tell_all('zed', 'Zed', 0, ['zed', 'Zed', @f], @w) }
+
+  my ($sub) = grep { -f } map { "$app/$_/Local/Session.sublime_session" } ('Sublime Text', 'Sublime Text 3');
+  if ($sub) { my $v = hash(js(slurp($sub))); my @f = list($v->{folder_history});
+    for my $w (list($v->{windows})) { $w = hash($w); push @f, hash(hash($w->{workspace})->{project}) ? () : (), list($w->{folders}) }
+    tell_all('sublime', 'Sublime Text', 0, ['sublime', 'Sublime Text', map { b($_) } grep { defined && !ref } @f]) }
+
+  if (-f "$app/SourceTree/browser.plist") { open(my $h, '-|', '/usr/bin/plutil', '-convert', 'xml1', '-o', '-', "$app/SourceTree/browser.plist"); local $/; my $t = <$h> // '';
+    my @f = map { my $s = $_; $s =~ s/&lt;/</g; $s =~ s/&gt;/>/g; $s =~ s/&amp;/&/g; $s } $t =~ m,<string>(/[^<]*)</string>,g;
+    tell_all('sourcetree', 'SourceTree', 0, ['sourcetree', 'SourceTree', grep { -e "$_/.git" } @f]) }
+
+  my $cwd = sub { my $t = slurp($_[0], 16384) // return (); $t =~ /"cwd":("(?:[^"\\]|\\.)*")/ or return (); my $v = eval { JSON::PP->new->utf8->allow_nonref->decode($1) }; defined $v ? (b($v)) : () };
+  my $main = sub { grep { index($_, "$home/.parcel/worktrees/") && index($_, "$home/.superconductor/worktrees/") } @_ };
+  my @cl; for my $d (kids(($ENV{CLAUDE_CONFIG_DIR} || "$home/.claude") . '/projects')) { my ($l) = grep { /\.jsonl$/ } kids($d); push @cl, $cwd->($l) if $l }
+  tell_all('claude', 'Claude Code', 0, ['claude', 'Claude Code', $main->(@cl)]);
+  my (@cx, @go); @go = (($ENV{CODEX_HOME} || "$home/.codex") . '/sessions'); while (defined(my $d = pop @go)) { for my $k (kids($d)) { if (-d $k) { push @go, $k } elsif ($k =~ /\.jsonl$/) { push @cx, $cwd->($k) } } }
+  tell_all('codex', 'Codex', 0, ['codex', 'Codex', $main->(@cx)]) }
+
+if (-d "$app/Orca") { my $root = "$app/Orca"; my @pr = map { [b($_->{id}), b($_->{name} // 'Personal'), "$root/profiles/" . b($_->{id})] } grep { defined $_->{id} } map { hash($_) } list(hash(js(slurp("$root/orca-profile-index.json")))->{profiles});
+  @pr = (['local-default', 'Personal', "$root/profiles/local-default"]) unless @pr; @pr = (['legacy', 'Personal', $root]) unless grep { -d $_->[2] } @pr; my @sets;
+  for my $p (@pr) { my ($id, $name, $dir) = @$p; my $many = @pr > 1; my ($repos, $groups);
+    if (-f "$dir/profile-state.db") { ($repos, $groups) = map { js(query("$dir/profile-state.db", "SELECT payload FROM profile_state_documents WHERE domain = '$_'")) } qw(repos projectGroups) }
+    else { my $v = hash(js(slurp("$dir/orca-data.json"))); ($repos, $groups) = ($v->{repos}, $v->{projectGroups}) }
+    my %g = map { ($_->{id} // '') => $_ } map { hash($_) } list($groups); my $lead = $many ? $name : 'Orca'; my @s = ([$id, $lead]); my (%slot, %had);
+    for my $r (list($repos)) { $r = hash($r); next if length($r->{connectionId} // '') || ($r->{executionHostId} // 'local') ne 'local' || !length($r->{path} // ''); my $f = full($r->{path}); next if $had{$f}++;
+      my $n = b($r->{displayName} // ''); my $x = [$f, $n =~ /\S/ ? $n : undef]; my $gid = $r->{projectGroupId} // '';
+      if (!length $gid) { push @{$s[0]}, $x; next }
+      if (!$slot{$gid}) { my (@t, $c); $c = $gid; for (1 .. 8) { my $q = $g{$c // ''} or last; unshift @t, b($q->{name} // 'Group'); $c = $q->{parentGroupId} } my $t = join(' / ', @t); $t = 'Group' unless length $t; push @s, ["$id/" . b($gid), $many ? "$lead \xc2\xb7 $t" : $t]; $slot{$gid} = $#s }
+      push @{$s[$slot{$gid}]}, $x }
+    push @sets, @s }
+  tell_all('orca', 'Orca', 1, @sets) }
+
+my $lo = hash(js(slurp("$app/Local/sites.json"))); tell_all('local', 'Local', 1, ['local', 'Local', map { full($_) } grep { defined } map { hash($lo->{$_})->{path} } sort keys %$lo]);
+for my $h (["$app/Herd/config/valet", 'herd', 'Laravel Herd'], ["$home/.config/valet", 'valet', 'Laravel Valet']) { my ($d, $key, $name) = @$h; my $v = js(slurp("$d/config.json")) or next; my @f;
+  for my $p (list(hash($v)->{paths})) { push @f, grep { -d && base($_) !~ /^\./ } kids(full($p)) } for my $l (kids("$d/Sites")) { my $t = readlink $l; push @f, $t if defined $t }
+  tell_all($key, $name, 1, [$key, $name, @f]) }
+my $dd = slurp("$home/.ddev/global_config.yaml") // ''; tell_all('ddev', 'DDEV', 1, ['ddev', 'DDEV', map { s/^["']|["']$//gr } $dd =~ /^\s*approot:\s*(.*?)\s*$/mg]);
+PARCEL
+printf '\036'"##
+
+pub fn parse_origins(text: str) -> Vec<Origin> {
+    let out: Vec<Origin> = []
+    for line in text.split("\n") {
+        let f: Vec<str> = line.split("\x1f")
+        let n: u64 = out.len()
+        if f[0] == "S" && f.len() == 4 { out.push(Origin { key: f[1].clone(), name: f[2].clone(), live: f[3] == "1" }) }
+        if n == 0 { continue }
+        if f[0] == "W" && f.len() == 3 { out[n - 1].sets.push(OriginSet { id: f[1].clone(), title: f[2].clone() }) }
+        if f[0] == "M" && f.len() == 2 { out[n - 1].missing.push(f[1].clone()) }
+        let s: u64 = out[n - 1].sets.len()
+        if f[0] == "P" && f.len() == 3 && s > 0 { out[n - 1].sets[s - 1].folders.push((f[1].clone(), f[2].clone())) }
+    }
+    out
+}
+
+/// A name no workspace in `used` has: a number follows when it is taken.
+priv fn free_space_name(used: Vec<str>, wanted: str) -> str {
+    let name: str = if wanted.trim().is_empty() { "Workspace" } else { wanted.trim() }
+    if !used.contains(name) { return name }
+    let k: u64 = 2
+    while used.contains("$name $k") { k += 1 }
+    "$name $k"
+}
+
+/// Takes from `o` what `wants` says yes to: a workspace for each of its own, made or added to. `names` are the ones in
+/// use. Returns how many were made and how many grew.
+pub fn take_origin(mut ours: Vec<OwnSpace>, mut brought: Vec<Brought>, names: Vec<str>, o: Origin, picked: Map<str, bool>) -> (u64, u64) {
+    let made: u64 = 0
+    let grown: u64 = 0
+    let used: Vec<str> = names.clone()
+    for s in o.sets {
+        let key: str = "${o.key}:${s.id}"
+        let all: Vec<str> = []
+        let take: Vec<str> = []
+        for f in s.folders { all.push(f.1.clone()); if picked.contains(tick_key(o.key, f.1)) { take.push(f.1.clone()) } }
+        let at: Option<u64> = .None
+        for i in 0..brought.len() { if brought[i].key == key { at = .Some(i) } }
+        let i: u64 = match at { .Some(i) => i, .None => { brought.push(Brought { key: key.clone(), id: "" }); brought.len() - 1 } }
+        brought[i].seen = move all
+        if take.is_empty() { continue }
+        let here: Option<u64> = .None
+        for k in 0..ours.len() { if ours[k].id == brought[i].id && !ours[k].gone { here = .Some(k) } }
+        let k: u64 = match here { .Some(k) => k, .None => {
+            let name: str = free_space_name(used, s.title)
+            brought[i].id = new_space(mut ours, name)
+            brought[i].put = []
+            used.push(name)
+            made += 1
+            ours.len() - 1
+        } }
+        let more: bool = false
+        for p in take {
+            if !ours[k].folders.contains(p) { ours[k].folders.push(p.clone()); more = true }
+            if !brought[i].put.contains(p) { brought[i].put.push(p.clone()) }
+        }
+        if more && here is .Some(_) { grown += 1 }
+    }
+    (made, grown)
+}
+
+/// Follows a list something was taken from: what is new there comes, what went from there goes. What was left out by
+/// hand stays out, what was added here stays, and a folder that is only not there now (a disk) isn't taken away.
+pub fn follow(mut ours: Vec<OwnSpace>, mut brought: Vec<Brought>, names: Vec<str>, o: Origin) -> bool {
+    let changed: bool = false
+    let used: Vec<str> = names.clone()
+    let taken: bool = false
+    for b in brought { if b.key.starts_with("${o.key}:") && !b.id.is_empty() { taken = true } }
+    if !taken || !o.live { return false }
+    let everything: Vec<str> = o.missing.clone()
+    for s in o.sets { for f in s.folders { everything.push(f.1.clone()) } }
+    for i in 0..brought.len() {
+        if !brought[i].key.starts_with("${o.key}:") || brought[i].id.is_empty() { continue }
+        let now: Vec<str> = o.missing.clone()
+        for s in o.sets { if "${o.key}:${s.id}" == brought[i].key { for f in s.folders { now.push(f.1.clone()) } } }
+        let gone: Vec<str> = []
+        for p in brought[i].put { if !now.contains(p) { gone.push(p.clone()) } }
+        for k in 0..ours.len() { if ours[k].id == brought[i].id { for p in gone { if ours[k].folders.contains(p) { ours[k].folders.retain { f => f != p }; changed = true } } } }
+        brought[i].put.retain { f => !gone.contains(f) }
+    }
+    for s in o.sets {
+        let key: str = "${o.key}:${s.id}"
+        let at: Option<u64> = .None
+        for i in 0..brought.len() { if brought[i].key == key { at = .Some(i) } }
+        if at is .None {
+            // A group made there since. One whose folders only moved from another group is new as well.
+            let id: str = new_space(mut ours, free_space_name(used, s.title))
+            let k: u64 = ours.len() - 1
+            used.push(ours[k].name.clone())
+            let put: Vec<str> = []
+            for f in s.folders { put.push(f.1.clone()) }
+            ours[k].folders = put.clone()
+            brought.push(Brought { key: key.clone(), id, put: put.clone(), seen: put })
+            changed = true
+            continue
+        }
+        let .Some(i) = at else { continue }
+        let place: Option<u64> = .None
+        for k in 0..ours.len() { if ours[k].id == brought[i].id { place = .Some(k) } }
+        for f in s.folders {
+            if brought[i].seen.contains(f.1) { continue }
+            if place is .Some(k) {
+                if !ours[k].folders.contains(f.1) { ours[k].folders.push(f.1.clone()); brought[i].put.push(f.1.clone()); changed = true }
+            }
+            brought[i].seen.push(f.1.clone())
+        }
+        brought[i].seen.retain { p => everything.contains(p) }
+    }
+    changed
+}
+
+/// Whether anything here came from a list that can be followed.
+pub fn can_follow(brought: Vec<Brought>) -> bool {
+    for b in brought { if !b.id.is_empty() { for k in ["orca:", "local:", "herd:", "valet:", "ddev:"] { if b.key.starts_with(k) { return true } } } }
+    false
+}
+
+pub fn brought_words(folders: u64, made: u64, grown: u64) -> str {
+    if made + grown == 0 { return "Those folders are here already" }
+    if grown == 0 { return "Imported ${plural(folders, "folder")} into ${plural(made, "workspace")}" }
+    if made == 0 { return "Added ${plural(folders, "folder")} to ${plural(grown, "workspace")}" }
+    "Imported into $made new and $grown existing workspaces"
+}
+
+priv fn origin_icon(key: str) -> str {
+    if key.starts_with("folder:") { return "folder-search" }
+    match key { "sourcetree" => "git-branch", "claude" | "codex" | "orca" => "bot", "local" | "herd" | "valet" | "ddev" => "globe", _ => "app-window" }
+}
+
+/// Every program with projects to bring in, each opened to its folders. Nothing is ticked until the user does.
+priv fn draw_bring(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let b = m.bring
+    let here: Map<str, bool> = Map.new()
+    for s in m.workspaces { for f in s.folders { here.insert(f.clone(), true) }; for pr in s.projects { here.insert(pr.path.clone(), true) } }
+    v.col("bring", ui.Box { gap: 8.0 }) { mut v =>
+        v.col("list", ui.Box { w: fixed(w), pad: ui.Insets.all(1.0), style: v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.border), bg: .Some(p.card), clip_children: true }) }) { mut v =>
+            if b.origins.is_empty() {
+                v.row("none", ui.Box { h: fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    if b.read && !b.reading { v.text("t", "No apps with project lists were found. Scan a folder for git repositories instead.", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+                    else { ui.kit.spinner(mut v, "s", 12.0, p.icon); v.text("t", "Looking at the apps on this Mac…", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+                }
+            }
+            for i in 0..b.origins.len() {
+                if i > 0 { divider(mut v, p, b.origins[i].key) }
+                draw_origin(m, p, b.origins[i], here, mut v)
+            }
+        }
+        v.row("foot", ui.Box { w: fixed(w), h: fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+            let n: u64 = b.picked.len()
+            text_button(mut v, p, "go", if n == 0 { "Import" } else { "Import ${plural(n, "folder")}" }, false, n > 0, .Bring(.Take))
+            v.row("scan", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                v.on_click(.Bring(.Scan))
+                v.describe_label("Scan a folder for git repositories")
+                v.text("t", "Scan a folder…", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+            }
+            v.space()
+            if b.reading { v.row("spin", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "s", 12.0, p.icon) } }
+            else { icon_button(m, mut v, p, "again", "refresh-cw", "Look again", 22.0, .Bring(.Read)) }
+        }
+    }
+}
+
+priv fn draw_origin(m: Model, p: Palette, o: Origin, here: Map<str, bool>, mut v: ui.View<Msg>) {
+    let total: u64 = o.count()
+    let picked: u64 = 0
+    for s in o.sets { for f in s.folders { if m.bring.picked.contains(tick_key(o.key, f.1)) { picked += 1 } } }
+    let open: bool = m.bring.open.contains(o.key)
+    let all: bool = picked == total
+    v.row("o ${o.key}", ui.Box { h: fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+        v.on_click(.Bring(.Fold(o.key.clone())))
+        v.describe_label("${o.name}, ${plural(total, "folder")}")
+        v.row("all", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+            v.on_click(.Bring(.All { key: o.key.clone(), on: !all }))
+            v.describe_label("Select all of ${o.name}")
+            part_box(m, p, mut v, all, picked > 0)
+        }
+        lucide(m, mut v, "i", origin_icon(o.key), 14.0, 14.0, "i")
+        v.text("n", o.name, ink(mut v, p.text, 13.0, ui.FACE_MEDIUM))
+        v.text_box("c", if o.sets.len() == 1 { plural(total, "folder") } else { "${o.sets.len()} workspaces · ${plural(total, "folder")}" }, .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+        if picked > 0 { v.text("p", "$picked picked", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+        lucide(m, mut v, "v", if open { "chevron-down" } else { "chevron-right" }, 14.0, 13.0, "f")
+    }
+    if !open { return }
+    for s in o.sets {
+        if o.sets.len() > 1 {
+            v.row("s ${o.key} ${s.id}", ui.Box { h: fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 40.0, right: 12.0 }, style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.card, p.text, 0.025)) }) }) { mut v =>
+                v.text("t", s.title, ink(mut v, p.muted, 12.0, ui.FACE_MEDIUM))
+                v.text("n", "${s.folders.len()}", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+            }
+        }
+        for f in s.folders {
+            let key: str = tick_key(o.key, f.1)
+            let had: bool = here.contains(f.1)
+            v.row("f ${s.id} $key", ui.Box { h: fixed(28.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 40.0, right: 12.0 }, style: v.style(ui.Style { opacity: if had { 0.55 } else { 1.0 }, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                v.on_click(.Bring(.Tick(key.clone())))
+                v.describe_label(f.0)
+                part_box(m, p, mut v, m.bring.picked.contains(key), false)
+                lucide(m, mut v, "i", "folder", 14.0, 13.0, "i")
+                v.text("n", f.0, ink(mut v, p.text, 12.0, ui.FACE_REGULAR))
+                v.text_box("p", short_path(f.1, m.home), .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+            }
+            hint(mut v, if had { "Already in Parcel" } else { f.1.clone() }, 0)
+        }
+    }
+}

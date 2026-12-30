@@ -1,0 +1,173 @@
+/// What changed, file by file: git's diff read into lines, and the rows the Changes view shows of it.
+namespace parcel
+
+/// A line of a file's diff: 0 where a change starts ("@@ …"), 1 unchanged, 2 added, 3 removed, 4 lines left out (`old` counts them).
+pub struct DiffLine { kind: u64, old: u64 = 0, new: u64 = 0, text: str = "" }
+pub struct FileDiff { path: str, status: str = "M", lines: Vec<DiffLine> = [], added: u64 = 0, removed: u64 = 0, binary: bool = false }
+
+/// A file's row: its header, the note of a binary file, the space under its lines, or a line (two when side by side).
+pub const HEADER: u64 = 1_000_000_000
+pub const BINARY: u64 = 1_000_000_001
+pub const FOOTER: u64 = 1_000_000_002
+pub const NONE: u64 = 1_000_000_003
+@derive(Copy) pub struct DiffRow { file: u64, left: u64, right: u64 }
+
+/// Rows a changed picture takes.
+pub const PICTURE_ROWS: u64 = 10
+
+/// Which of a picture's rows this is, when it is one.
+pub fn DiffRow.picture(r: DiffRow) -> Option<u64> { if r.left == BINARY && r.right < PICTURE_ROWS { .Some(r.right) } else { .None } }
+
+pub const DIFF_LINES: u64 = 3000
+pub const DIFF_ROW: f32 = 21.0
+
+/// The Changes view of a project: everything not committed (0), staged (1), not staged (2), what the branch committed (3), or one commit.
+pub struct Diff {
+    scope: u64 = 0
+    hash: str = ""
+    subject: str = ""
+    files: Vec<FileDiff> = []
+    folded: Vec<str> = []
+    /// Files ticked off, with the counts they had then: one that changes again counts as new.
+    seen: Map<str, str> = Map.new()
+    rows: Vec<DiffRow> = []
+    loading: bool = true
+    /// The file to go to once it is read.
+    focus: str = ""
+    /// A slide of the list under way: from where, to where, since when.
+    from: f32 = 0.0
+    to: f32 = -1.0
+    since_ns: u64 = 0
+}
+
+/// `$$1` the project, `$$2` which changes, `$$3` a commit, `$$4` the branch this one merges into.
+pub const DIFF_SCRIPT: str = r#"cd "$1" || exit 0
+d() { git -c core.quotePath=false --no-pager "$@" 2>/dev/null; }
+o='--no-color --no-ext-diff --no-textconv -U3 --no-renames --relative'
+{
+  if [ -n "$3" ]; then d show --first-parent --format= -p $o "$3" --
+  else case $2 in
+    1) d diff --cached $o ;;
+    2) d diff $o ;;
+    3) b=$4; [ -n "$b" ] || b=$(d symbolic-ref --short refs/remotes/origin/HEAD); [ -n "$b" ] || b=main
+       n=$(d branch --show-current); r=
+       if [ "$n" != "${b#origin/}" ]; then for x in "${b#origin/}" "$b" "origin/${b#origin/}"; do if d rev-parse -q --verify "$x" >/dev/null; then r=$x...HEAD; break; fi; done; fi
+       [ -n "$r" ] || { d rev-parse -q --verify '@{u}' >/dev/null && r='@{u}..HEAD'; }
+       [ -z "$r" ] || d diff $o "$r" ;;
+    *) if d rev-parse -q --verify HEAD >/dev/null; then d diff $o HEAD; else d diff --cached $o; fi ;;
+  esac
+  case $2 in 0|2) d ls-files -o --exclude-standard -z | head -c 20000 | xargs -0 -n 1 sh -c '[ -z "$1" ] || git -c core.quotePath=false --no-pager diff --no-index --no-color -U3 -- /dev/null "$1" 2>/dev/null; :' sh ;; esac
+  fi
+} | head -c 4000000 | tr '\036' ' '; printf '\036'"#
+
+priv fn cut(line: str, n: u64) -> str { if line.len() > n { line[n..line.len()].clone() } else { "" } }
+
+/// The number a place like "-10,6" starts at.
+priv fn start_of(place: str) -> u64 { std.num.parse_u64(cut(place, 1).split(",")[0]) ?? 0 }
+
+pub fn parse_diff(raw: str) -> Vec<FileDiff> {
+    let files: Vec<FileDiff> = []
+    let (old, new): (u64, u64) = (0, 0)
+    let (kept, left): (u64, u64) = (0, 0)
+    // Inside a change every line is the file's own: a removed "-- note" reads "--- note" there.
+    let inside: bool = false
+    for line in raw.split("\n") {
+        if line.starts_with("diff --git ") {
+            if left > 0 { let k: u64 = files.len() - 1; files[k].lines.push(DiffLine { kind: 4, old: left }) }
+            let halves = line.split(" b/")
+            files.push(FileDiff { path: if halves.len() > 1 { halves[halves.len() - 1].clone() } else { "" } })
+            kept = 0
+            left = 0
+            inside = false
+            continue
+        }
+        if files.is_empty() || line.is_empty() { continue }
+        let k: u64 = files.len() - 1
+        if line.starts_with("@@") {
+            inside = true
+            let f = line.split(" ")
+            if f.len() > 2 { old = start_of(f[1]); new = start_of(f[2]) }
+            if kept < DIFF_LINES { files[k].lines.push(DiffLine { kind: 0, text: line.clone() }) }
+            continue
+        }
+        if !inside {
+            if line.starts_with("new file mode") { files[k].status = "A" }
+            else if line.starts_with("deleted file mode") { files[k].status = "D" }
+            else if line.starts_with("Binary files ") { files[k].binary = true }
+            else if line.starts_with("+++ b/") { files[k].path = cut(line, 6).trim_end() }
+            else if line.starts_with("--- a/") { if files[k].status == "D" { files[k].path = cut(line, 6).trim_end() } }
+            continue
+        }
+        let kind: u64 = if line.starts_with("+") { 2 } else if line.starts_with("-") { 3 } else if line.starts_with(" ") { 1 } else { continue }
+        if kind == 2 { files[k].added += 1 }
+        if kind == 3 { files[k].removed += 1 }
+        if kept < DIFF_LINES { kept += 1; files[k].lines.push(DiffLine { kind, old, new, text: std.text.replace(cut(line, 1), "\t", "    ") }) } else { left += 1 }
+        if kind != 2 { old += 1 }
+        if kind != 3 { new += 1 }
+    }
+    if left > 0 { let k: u64 = files.len() - 1; files[k].lines.push(DiffLine { kind: 4, old: left }) }
+    files.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    files
+}
+
+/// "Lines 12–20" and what git says they sit in, from "@@ -a,b +c,d @@ context".
+pub fn hunk_label(h: str) -> (str, str) {
+    let f = h.split(" ")
+    if f.len() < 3 || !f[2].starts_with("+") { return (h.clone(), "") }
+    let n = cut(f[2], 1).split(",")
+    let start: u64 = std.num.parse_u64(n[0]) ?? 0
+    let count: u64 = if n.len() > 1 { std.num.parse_u64(n[1]) ?? 1 } else { 1 }
+    let ends = h.split(" @@")
+    let context: str = if ends.len() > 1 { cut(h, ends[0].len() + 3).trim() } else { "" }
+    (if count <= 1 { "Line $start" } else { "Lines $start–${start + count - 1}" }, context)
+}
+
+priv fn stamp(f: FileDiff) -> str { "${f.added}/${f.removed}" }
+pub fn Diff.is_seen(d: Diff, f: FileDiff) -> bool { d.seen.lookup(f.path) == .Some(stamp(f)) }
+
+/// Ticks a file off and folds it away, or takes that back.
+pub fn Diff.tick(mut d: Diff, i: u64) {
+    if i >= d.files.len() { return }
+    let path: str = d.files[i].path.clone()
+    d.folded.retain { p => p != path }
+    if d.is_seen(d.files[i]) { let _ = d.seen.remove(path) } else { let s: str = stamp(d.files[i]); d.seen.insert(path.clone(), s); d.folded.push(path) }
+}
+
+/// Works out the rows: one column, or old and new side by side.
+pub fn Diff.lay(mut d: Diff, split: bool) {
+    let rows: Vec<DiffRow> = []
+    for i in 0..d.files.len() {
+        rows.push(DiffRow { file: i, left: HEADER, right: HEADER })
+        if d.folded.contains(d.files[i].path) { continue }
+        let n: u64 = d.files[i].lines.len()
+        if d.files[i].binary && d.hash.is_empty() && d.files[i].status != "D" && family_of(d.files[i].path) == .Image { for band in 0..PICTURE_ROWS { rows.push(DiffRow { file: i, left: BINARY, right: band }) } }
+        else if d.files[i].binary { rows.push(DiffRow { file: i, left: BINARY, right: BINARY }) }
+        else if !split { for l in 0..n { rows.push(DiffRow { file: i, left: l, right: NONE }) } }
+        else {
+            let l: u64 = 0
+            while l < n {
+                let kind: u64 = d.files[i].lines[l].kind
+                if kind != 2 && kind != 3 { rows.push(DiffRow { file: i, left: l, right: l }); l += 1; continue }
+                let gone: u64 = l
+                while l < n && d.files[i].lines[l].kind == 3 { l += 1 }
+                let came: u64 = l
+                while l < n && d.files[i].lines[l].kind == 2 { l += 1 }
+                let (a, b): (u64, u64) = (came - gone, l - came)
+                for k in 0..std.num.max(a, b) { rows.push(DiffRow { file: i, left: if k < a { gone + k } else { NONE }, right: if k < b { came + k } else { NONE } }) }
+            }
+        }
+        rows.push(DiffRow { file: i, left: FOOTER, right: FOOTER })
+    }
+    d.rows = move rows
+}
+
+/// The row a file starts at.
+pub fn Diff.header_row(d: Diff, path: str) -> Option<u64> {
+    for k in 0..d.rows.len() { if d.rows[k].left == HEADER && d.files[d.rows[k].file].path == path { return .Some(k) } }
+    .None
+}
+
+pub fn Diff.title(d: Diff) -> str {
+    if !d.hash.is_empty() { return d.hash.clone() }
+    match d.scope { 1 => "Staged", 2 => "Uncommitted", 3 => "Committed", _ => "Changes" }
+}

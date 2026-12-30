@@ -1,0 +1,111 @@
+/// The message being written to an agent. A text field holds it as one line, with a letter of its own standing for a
+/// new line; here it is laid out as rows, and the pointer and the arrows find their way in them.
+namespace parcel
+
+/// Stands for a new line in the field.
+pub const BREAK: str = "\u{e000}"
+pub const WORDS_PT: f32 = 13.0
+pub const WORDS_ROW: f32 = 18.0
+/// Past this many rows the box scrolls.
+pub const WORDS_MOST: u64 = 8
+
+/// One row: which bytes stand in it, and where it begins in the text laid out as one line.
+@derive(Copy) pub struct Words { from: u64, to: u64, x: f32 }
+
+pub struct Writing {
+    rows: Vec<Words> = [Words { from: 0, to: 0, x: 0.0 }]
+    /// What was laid out, and how wide; where each letter ends.
+    text: str = ""
+    width: f32 = 0.0
+    bytes: Vec<u64> = [0]
+    xs: Vec<f32> = [0.0]
+    /// What an input method is still putting together.
+    marked: str = ""
+    top: u64 = 0
+    caret: u64 = 0
+    /// Where the arrows came from, and for which place of the caret that holds.
+    want: f32 = 0.0
+    want_at: u64 = std.u64.MAX
+}
+
+pub fn to_field(text: str) -> str { std.text.replace(std.text.replace(text, "\r\n", "\n"), "\n", BREAK) }
+pub fn from_field(text: str) -> str { std.text.replace(text, BREAK, "\n") }
+
+/// Breaks a line into rows no wider than `width`, after a space where there is one.
+pub fn wrap(text: str, bytes: Vec<u64>, xs: Vec<f32>, width: f32) -> Vec<Words> {
+    let out: Vec<Words> = []
+    let start: u64 = 0
+    let space: u64 = 0
+    let n: u64 = std.num.min(bytes.len(), xs.len())
+    if n == 0 { return [Words { from: 0, to: text.len(), x: 0.0 }] }
+    for i in 0..n - 1 {
+        let a: u64 = bytes[i]
+        if bytes[i + 1] - a == 3 && text.byte(a) == 0xeeu8 && text.byte(a + 1) == 0x80u8 && text.byte(a + 2) == 0x80u8 {
+            out.push(Words { from: bytes[start], to: a, x: xs[start] })
+            start = i + 1
+            space = start
+            continue
+        }
+        // Spaces may hang over the edge.
+        if text.byte(a) == 32u8 { space = i + 1; continue }
+        if xs[i + 1] - xs[start] > width && i > start {
+            let cut: u64 = if space > start { space } else { i }
+            out.push(Words { from: bytes[start], to: bytes[cut], x: xs[start] })
+            start = cut
+            space = cut
+        }
+    }
+    out.push(Words { from: bytes[start], to: text.len(), x: xs[start] })
+    out
+}
+
+pub fn Writing.row_of(w: Writing, byte: u64) -> u64 {
+    let r: u64 = 0
+    for i in 0..w.rows.len() { if w.rows[i].from <= byte { r = i } }
+    r
+}
+
+/// How far into its row a letter begins.
+pub fn Writing.x_of(w: Writing, byte: u64) -> f32 {
+    let x: f32 = 0.0
+    for i in 0..std.num.min(w.bytes.len(), w.xs.len()) { if w.bytes[i] <= byte { x = w.xs[i] } }
+    std.num.max(x - w.rows[w.row_of(byte)].x, 0.0)
+}
+
+/// The place in the text nearest to `x` in row `r`.
+pub fn Writing.near(w: Writing, r: u64, x: f32) -> u64 {
+    let row: Words = w.rows[std.num.min(r, w.rows.len() - 1)]
+    let best: u64 = row.from
+    let far: f32 = 1.0e9
+    // The end of a row that goes on in the next one belongs to that one.
+    let goes_on: bool = r + 1 < w.rows.len() && w.rows[r + 1].from == row.to
+    for i in 0..std.num.min(w.bytes.len(), w.xs.len()) {
+        let b: u64 = w.bytes[i]
+        if b < row.from || b > row.to || (goes_on && b == row.to) { continue }
+        let d: f32 = std.f32.abs(w.xs[i] - row.x - x)
+        if d < far { far = d; best = b }
+    }
+    best
+}
+
+/// A row up or down. None past the first and the last.
+pub fn Writing.climb(mut w: Writing, caret: u64, down: bool) -> Option<u64> {
+    let r: u64 = w.row_of(caret)
+    if !down && r == 0 || down && r + 1 >= w.rows.len() { return .None }
+    if w.want_at != caret { w.want = w.x_of(caret) }
+    let to: u64 = w.near(if down { r + 1 } else { r - 1 }, w.want)
+    w.want_at = to
+    .Some(to)
+}
+
+pub fn Writing.shown(w: Writing) -> u64 { std.num.clamp(w.rows.len(), 1, WORDS_MOST) }
+/// How tall the box is.
+pub fn Writing.tall(w: Writing) -> f32 { 24.0 + WORDS_ROW * w.shown().to_f32() }
+
+/// The rows that are in sight follow the caret.
+pub fn Writing.reveal(mut w: Writing, caret: u64) {
+    let r: u64 = w.row_of(caret)
+    if r < w.top { w.top = r }
+    if r >= w.top + WORDS_MOST { w.top = r + 1 - WORDS_MOST }
+    w.top = std.num.min(w.top, w.rows.len() - w.shown())
+}

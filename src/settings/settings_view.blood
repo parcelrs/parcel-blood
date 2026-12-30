@@ -1,0 +1,557 @@
+/// The settings as a page of the window, after the Rust Parcel's: the pages in the sidebar's place, grouped rows on
+/// the card. Only what does something here is listed.
+namespace parcel
+
+pub const PAGES: [(str, str); 12] = [("General", "settings"), ("Workspaces", "layout-grid"), ("Appearance", "palette"), ("Panels", "panel-left"), ("Terminal", "square-terminal"), ("Actions", "route"), ("Notifications", "bell"), ("Connections", "server"), ("Phone", "smartphone"), ("Keyboard", "keyboard"), ("Updates", "download"), ("About", "info")]
+
+/// The number a page is opened by.
+pub fn page_no(name: str) -> u64 { for i in 0..PAGES.len() { if PAGES[i].0 == name { return i + 1 } }; 1 }
+
+/// What the keys do, as `shortcut` in main.blood has them.
+priv const KEYS: [(str, str); 32] = [
+    ("Search tabs, projects and actions", "⌘K"), ("Add a project folder", "⌘O"), ("New tab, the kind opened last", "⌘T")
+    ("Next tab", "⇧⌘]"), ("Previous tab", "⇧⌘["), ("Go to tab 1–9", "⌘1 … ⌘9"), ("Close tab", "⌘W"), ("Reopen closed tab", "⇧⌘T")
+    ("Next project", "⌥⌘↓"), ("Previous project", "⌥⌘↑"), ("Next session waiting for you", "⌥⌘↩"), ("All agents on one screen", "⌥⌘O")
+    ("Agent tab as chat or terminal", "⇧⌘J"), ("New line in a message", "⇧↩"), ("Stop the agent, in its chat", "Esc")
+    ("Toggle left sidebar", "⌘B"), ("Toggle right panel", "⌥⌘B"), ("Toggle terminal", "⌃`")
+    ("Save file", "⌘S"), ("Find in file", "⌘F"), ("Undo", "⌘Z"), ("Redo", "⇧⌘Z")
+    ("Larger text", "⌘+"), ("Smaller text", "⌘−"), ("Text at its own size", "⌘0"), ("Go to folder, on a server", "⇧⌘G"), ("Goals", "⌥⌘G"), ("Disk cleanup", "⌥⌘D"), ("Add a note", "⇧⌘N"), ("New window", "⌥⌘N"), ("Settings", "⌘,"), ("Quit", "⌘Q")
+]
+
+/// The categories, laid out like the sidebar they stand in for.
+priv fn draw_pages(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    v.col("pages", ui.Box { w: fixed(m.left_w), h: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.row("head", ui.Box { h: fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", "Settings", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) }
+        for i in 0..PAGES.len() {
+            let on: bool = m.settings == i + 1
+            let st = v.style(ui.Style { radius: 9.0, bg: if on { .Some(p.row_active) } else { .None }, hover_bg: .Some(if on { p.row_active } else { p.row_hover }), pressed_bg: .Some(p.row_active) })
+            v.row_ix(i, ui.Box { h: fixed(34.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                v.on_click(.Settings(i + 1))
+                v.describe_label(PAGES[i].0)
+                lucide(m, mut v, "i", PAGES[i].1, 15.0, 15.0, if on { "t" } else { "i" })
+                v.text_box("t", PAGES[i].0, .Fill, .Hug, ink(mut v, if on { p.text } else { p.muted }, 13.0, if on { ui.FACE_REGULAR } else { ui.FACE_REGULAR }))
+            }
+        }
+    }
+}
+
+priv fn draw_settings(m: Model, p: Palette, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border), clip_children: true, shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.05 })
+    let page: u64 = std.num.clamp(m.settings, 1, PAGES.len())
+    let inner: f32 = std.num.min(w - 2.0, 680.0) - 48.0
+    v.col("settings", ui.Box { w: fixed(w), h: fixed(h), pad: ui.Insets.all(1.0), style: st }) { mut v =>
+        v.scroll("page$page", ui.Box { h: .Fill, pad: ui.Insets { left: (w - 2.0 - inner) / 2.0, top: 20.0, bottom: 28.0 } }) { mut v =>
+            v.col("in", ui.Box { w: fixed(inner), gap: 18.0 }) { mut v =>
+                v.row("top", ui.Box { h: fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+                    v.row("all", ui.Box { w: .Hug, h: fixed(22.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                        v.on_click(.Settings(1))
+                        v.describe_label("Settings")
+                        v.text("t", "Settings", ink(mut v, p.muted, 14.0, ui.FACE_REGULAR))
+                    }
+                    lucide(m, mut v, "c", "chevron-right", 14.0, 13.0, "f")
+                    v.text("t", PAGES[page - 1].0, ink(mut v, p.text, 14.0, ui.FACE_BOLD))
+                    v.space()
+                    icon_button(m, mut v, p, "x", "x", "Close settings  Esc", 24.0, .Settings(0))
+                }
+                v.col("body", ui.Box { w: fixed(inner), gap: 18.0, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+                    match PAGES[page - 1].0 {
+                        "General" => page_general(m, p, inner, mut v)
+                        "Workspaces" => page_spaces(m, p, inner, mut v)
+                        "Appearance" => page_look(m, p, inner, mut v)
+                        "Panels" => page_panels(m, p, inner, mut v)
+                        "Terminal" => page_terminal(m, p, inner, mut v)
+                        "Actions" => page_actions(m, p, inner, mut v)
+                        "Notifications" => page_notes(m, p, inner, mut v)
+                        "Connections" => page_servers(m, p, inner, mut v)
+                        "Phone" => page_phone(m, p, inner, mut v)
+                        "Keyboard" => page_keys(p, inner, mut v)
+                        "Updates" => page_renew(m, p, inner, mut v)
+                        _ => page_about(m, p, inner, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A title over a frame of rows.
+priv fn group(mut v: ui.View<Msg>, p: Palette, title: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col("group $title", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("t", ui.Box { h: fixed(14.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text("t", title, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+        v.col("rows", ui.Box { pad: ui.Insets.all(1.0), style: v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.border), clip_children: true }) }) { mut v => body(mut v) }
+    }
+}
+
+priv fn divider(mut v: ui.View<Msg>, p: Palette, key: str) { v.rect("$key line", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) }) }
+
+/// What it is, what that means, and its control, which takes `room` at the end.
+priv fn setting(mut v: ui.View<Msg>, p: Palette, w: f32, first: bool, label: str, about: str, room: f32, control: |mut ui.View<Msg>| -> ()) {
+    if !first { divider(mut v, p, label) }
+    v.row(label, ui.Box { gap: 12.0, align: .Center, min_h: 40.0, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+        let wide: f32 = std.num.max(w - 26.0 - (if room > 0.0 { room + 12.0 } else { 0.0 }), 80.0)
+        v.col("t", ui.Box { w: fixed(wide), gap: 2.0 }) { mut v =>
+            v.text_box("a", label, fixed(wide), .Hug, prose(mut v, p.text, 13.0, ui.FACE_REGULAR, 18.0))
+            if !about.is_empty() { v.text_box("b", about, fixed(wide), .Hug, prose(mut v, p.faint, 12.0, ui.FACE_REGULAR, 16.0)) }
+        }
+        if room > 0.0 { v.row("c", ui.Box { w: fixed(room), justify: .End, align: .Center }) { mut v => control(mut v) } }
+    }
+}
+
+/// A switch: the knob slides, the ground follows it.
+priv fn toggle(mut v: ui.View<Msg>, p: Palette, label: str, key: str, on: bool) { knob(mut v, p, label, on, true, .Choose { key: key.clone(), value: if on { "false" } else { "true" } }) }
+
+priv fn knob(mut v: ui.View<Msg>, p: Palette, label: str, on: bool, live: bool, msg: Msg) {
+    let off: ui.Color = ui.Color.over_srgb(p.card, p.text, if p.dark { 0.22 } else { 0.16 })
+    v.row("toggle", ui.Box { w: fixed(34.0), h: fixed(20.0), pad: ui.Insets.all(2.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(if on { p.accent } else { off }), opacity: if live { 1.0 } else { 0.45 } }) }) { mut v =>
+        if live { v.on_click(msg.clone()) }
+        v.describe_label(label)
+        let at: f32 = v.spring("x", if on { 14.0 } else { 0.0 }, motion.SWIFT)
+        v.spacer("gap", fixed(std.num.clamp(at, 0.0, 14.0)), fixed(16.0))
+        v.rect("knob", ui.Box { w: fixed(16.0), h: fixed(16.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.18 }) })
+    }
+}
+
+priv fn switch_row(m: Model, p: Palette, w: f32, first: bool, label: str, about: str, key: str, mut v: ui.View<Msg>) {
+    setting(mut v, p, w, first, label, about, 34.0) { mut v => toggle(mut v, p, label, key, m.prefs.on(key)) }
+}
+
+/// − value +, for a number; a side that can't go on is faint.
+priv fn stepper(m: Model, mut v: ui.View<Msg>, p: Palette, label: str, value: str, less: Option<Msg>, more: Option<Msg>) {
+    v.row("step", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: v.style(ui.Style { radius: 7.0, border_w: 1.0, border: .Some(p.border), clip_children: true }) }) { mut v =>
+        for side in [false, true] {
+            if side { v.row("n", ui.Box { w: fixed(30.0), justify: .Center }) { mut v => v.text("t", value, ink(mut v, p.text, 12.0, ui.FACE_REGULAR)) } }
+            let msg: Option<Msg> = if side { more } else { less }
+            let live: bool = msg is .Some(_)
+            v.row(if side { "more" } else { "less" }, ui.Box { w: fixed(28.0), h: fixed(26.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: if live { 1.0 } else { 0.35 }, hover_bg: if live { .Some(p.card_hover) } else { .None }, pressed_bg: if live { .Some(p.card_press) } else { .None } }) }) { mut v =>
+                if msg is .Some(x) { v.on_click(x.clone()) }
+                v.describe_label(if side { "$label: more" } else { "$label: less" })
+                lucide(m, mut v, "i", if side { "plus" } else { "minus" }, 14.0, 12.0, "i")
+            }
+        }
+    }
+}
+
+/// The app's sliding choice, on a ground of its own.
+priv fn choice(mut v: ui.View<Msg>, p: Palette, labels: Vec<str>, chosen: u64, send: |u64| -> Msg) {
+    tracked(mut v, p, "choice", 12.0, ui.Color.over_srgb(p.card, p.text, 0.035), labels, chosen, send)
+}
+
+priv fn choice_w(mut v: ui.View<Msg>, labels: Vec<str>) -> f32 {
+    let sum: f32 = 4.0
+    for i in 0..labels.len() { sum += v.measure_text(labels[i], ui.Font.sized(12.0, ui.FACE_REGULAR)) + 16.0 + (if i > 0 { 4.0 } else { 0.0 }) }
+    sum + 1.0
+}
+
+priv fn entry(mut v: ui.View<Msg>, p: Palette, key: str, empty: str, f: ui.TextField, ok: bool, send: (move ui.FieldChange) -> Msg) {
+    let st = v.style(ui.Style {
+        radius: 7.0, pad: ui.Insets.xy(8.0, 5.0), border_w: 1.0, border: .Some(if ok { p.border } else { p.danger }), bg: .Some(p.card)
+        color: .Some(if f.value.is_empty() && f.marked_line.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_REGULAR), focus_for: v.scope_id().child(key)
+    })
+    v.text_field(key, empty, f, ui.FieldSpec { h: fixed(28.0), style: st }, send)
+}
+
+priv fn page_general(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(mut v, p, "Setup") { mut v =>
+        setting(mut v, p, w, true, "Set up Parcel", "Projects, servers, the look and your coding agents, step by step.", 60.0) { mut v => text_button(mut v, p, "open", "Open", false, true, .Start(3)) }
+    }
+    group(mut v, p, "Menu bar") { mut v =>
+        switch_row(m, p, w, true, "Show dev processes in the menu bar", "Dev servers, watchers, running lint and test checks and the programs using the most memory, one click away. The other Parcel has an item like it. Also under More › Dev Processes.", "dev_menu_bar", mut v)
+    }
+    group(mut v, p, "Sleep") { mut v =>
+        setting(mut v, p, w, true, "Keep the Mac awake while agents work", "Closing the lid doesn't stop a working agent, and the Mac sleeps again soon after it finishes. It gets warm, so not in a bag. Asks for your Mac password once (the window says \"osascript\"); the phone can switch it too.", 34.0) { mut v => knob(mut v, p, "Keep the Mac awake while agents work", m.prefs.on("keep_awake"), !m.awake.busy, .Awake(.Toggle)) }
+        if m.awake.ready { setting(mut v, p, w, false, "Allowed without a password", "Parcel can change only the sleep setting, without asking again. Removing it asks for your password once more.", 70.0) { mut v => text_button(mut v, p, "forget", "Remove", false, !m.awake.busy, .Awake(.Forget)) } }
+    }
+    group(mut v, p, "Goals") { mut v =>
+        let n: i64 = m.prefs.number("max_open_goals").to_i64()
+        setting(mut v, p, w, true, "Open goals at once", "Across projects. Another one can be set once one of them is reached.", 90.0) { mut v =>
+            stepper(m, mut v, p, "Open goals at once", "$n", if n > 1 { .Some(Msg.Nudge { key: "max_open_goals", by: -1 }) } else { .None }, if n < 10 { .Some(Msg.Nudge { key: "max_open_goals", by: 1 }) } else { .None })
+        }
+        let labels: Vec<str> = ["All workspaces", "This workspace"]
+        let room: f32 = choice_w(mut v, labels)
+        setting(mut v, p, w, false, "Deck", "Projects with agents running peek out behind the card.", room) { mut v =>
+            choice(mut v, p, labels, if m.prefs.text("deck_scope") == "workspace" { 1 } else { 0 }, { i => Msg.Choose { key: "deck_scope", value: if i == 1 { "workspace" } else { "all" } } })
+        }
+        let most: u64 = m.recents_most()
+        setting(mut v, p, w, false, "Recent sessions", "How many the agents list's Recent shows, the one used last on top.", 90.0) { mut v =>
+            stepper(m, mut v, p, "Recent sessions", "$most", if most > 1 { .Some(Msg.Nudge { key: "recent_count", by: -1 }) } else { .None }, if most < 50 { .Some(Msg.Nudge { key: "recent_count", by: 1 }) } else { .None })
+        }
+    }
+    group(mut v, p, "Data") { mut v =>
+        let dir: str = "${m.home}/Library/Application Support/Parcel Blood"
+        setting(mut v, p, w, true, "Settings folder", short_path(dir, m.home), 60.0) { mut v => text_button(mut v, p, "show", "Show", false, true, .ShowInFinder("$dir/tabs.json")) }
+        setting(mut v, p, w, false, "The other Parcel", "A setting not changed here follows the other Parcel's. Nothing is written to its files.", 0.0) { _v => }
+    }
+}
+
+priv fn page_look(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(mut v, p, "Theme") { mut v =>
+        let labels: Vec<str> = ["System", "Light", "Dark"]
+        let room: f32 = choice_w(mut v, labels)
+        setting(mut v, p, w, true, "Appearance", "", room) { mut v =>
+            choice(mut v, p, labels, match m.mode { "light" => 1, "dark" => 2, _ => 0 }, { i => Msg.Mode(match i { 1 => "light", 2 => "dark", _ => "system" }) })
+        }
+        divider(mut v, p, "preview")
+        draw_mock(p, w - 2.0, mut v)
+    }
+    group(mut v, p, "File icons") { mut v =>
+        let labels: Vec<str> = ["Default", "Symbols"]
+        let room: f32 = choice_w(mut v, labels)
+        setting(mut v, p, w, true, "Icon theme", "Symbols are colorful file and folder icons.", room) { mut v =>
+            choice(mut v, p, labels, if m.prefs.text("file_icons") == "default" { 0 } else { 1 }, { i => Msg.Choose { key: "file_icons", value: if i == 0 { "default" } else { "symbols" } } })
+        }
+        divider(mut v, p, "samples")
+        v.row("samples", ui.Box { h: fixed(40.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            for s in m.samples {
+                v.row(s.0, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    picture(m, mut v, "i", s.1, 15.0)
+                    v.text("t", s.0, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+                }
+            }
+        }
+    }
+    group(mut v, p, "Text") { mut v =>
+        let n: i64 = m.prefs.number("ui_font_size").to_i64()
+        setting(mut v, p, w, true, "Interface text size", "Sidebar, tabs, file lists.", 90.0) { mut v =>
+            stepper(m, mut v, p, "Interface text size", "$n", if n > 11 { .Some(Msg.Choose { key: "ui_font_size", value: "${n - 1}" }) } else { .None }, if n < 18 { .Some(Msg.Choose { key: "ui_font_size", value: "${n + 1}" }) } else { .None })
+        }
+        divider(mut v, p, "text")
+        v.row("text", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+            v.row("a", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, bg: .Some(p.card_press) }) }) { mut v => v.text("t", "A", ink(mut v, p.muted, 11.0, ui.FACE_REGULAR)) }
+            v.col("t", ui.Box { gap: 7.0 }) { mut v =>
+                v.text("a", "Acme Store", ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                v.text("b", "SFTP · deploy@example.com", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+priv fn page_panels(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(mut v, p, "Sidebars") { mut v =>
+        switch_row(m, p, w, true, "Auto-hide sidebars", "Hidden sidebars slide in when the pointer reaches the window edge.", "auto_hide_sidebars", mut v)
+        setting(mut v, p, w, false, "Resize", "Drag the edge between panels. Double-click it to reset.", 0.0) { _v => }
+    }
+}
+
+priv fn mock_line(mut v: ui.View<Msg>, key: str, w: f32, c: ui.Color, a: f32) { v.rect(key, ui.Box { w: fixed(w), h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.with_alpha(c, a)) }) }) }
+
+/// The window in small, in the colours in use.
+priv fn draw_mock(p: Palette, w: f32, mut v: ui.View<Msg>) {
+    v.row("mock", ui.Box { w: fixed(w), h: fixed(124.0), gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(p.window) }) }) { mut v =>
+        v.col("l", ui.Box { w: fixed(110.0), gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            mock_line(mut v, "a", 54.0, p.muted, 0.5)
+            v.row("on", ui.Box { h: fixed(18.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 5.0, bg: .Some(p.row_active) }) }) { mut v => mock_line(mut v, "b", 70.0, p.text, 0.6) }
+            v.row("c", ui.Box { pad: ui.Insets.xy(6.0, 0.0) }) { mut v => mock_line(mut v, "c", 60.0, p.muted, 0.4) }
+            v.row("d", ui.Box { pad: ui.Insets.xy(6.0, 0.0) }) { mut v => mock_line(mut v, "d", 48.0, p.muted, 0.4) }
+        }
+        v.col("m", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(9.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+            v.row("t", ui.Box { gap: 8.0 }) { mut v => mock_line(mut v, "a", 40.0, p.text, 0.6); mock_line(mut v, "b", 30.0, p.muted, 0.4) }
+            v.rect("line", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+            mock_line(mut v, "c", 140.0, p.muted, 0.35)
+            mock_line(mut v, "d", 110.0, p.muted, 0.35)
+            mock_line(mut v, "e", 125.0, p.muted, 0.35)
+        }
+        v.col("r", ui.Box { w: fixed(70.0), gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v => mock_line(mut v, "a", 50.0, p.muted, 0.4); mock_line(mut v, "b", 40.0, p.muted, 0.4); mock_line(mut v, "c", 55.0, p.muted, 0.4) }
+    }
+}
+
+priv fn page_terminal(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(mut v, p, "Agents") { mut v =>
+        switch_row(m, p, w, true, "Bypass CLI permissions", "Start Claude Code, Codex, Antigravity and other CLI agents with permission prompts bypassed by default (--dangerously-skip-permissions, --dangerously-bypass-approvals-and-sandbox, --yolo…).", "bypass_permissions", mut v)
+        let n: i64 = m.prefs.number("review_rounds").to_i64()
+        setting(mut v, p, w, false, "Second opinion rounds", "After a second opinion, the review goes back to the agent and its answer to the reviewer, by themselves, until the reviewer has nothing left. Past this many reviews they stop and ask you.", 90.0) { mut v =>
+            stepper(m, mut v, p, "Second opinion rounds", "$n", if n > 1 { .Some(Msg.Nudge { key: "review_rounds", by: -1 }) } else { .None }, if n < 10 { .Some(Msg.Nudge { key: "review_rounds", by: 1 }) } else { .None })
+        }
+        switch_row(m, p, w, false, "Agent icons on tabs", "Tabs running a CLI agent show its icon before their name. Off, the name gets the room and a dot still shows when the agent works or waits.", "tab_agent_icons", mut v)
+        switch_row(m, p, w, false, "Reopen tabs on launch", "Every tab comes back as it was: terminals in their folders and each agent in its own conversation, started when it is first shown. Off, Parcel starts without tabs.", "restore_session", mut v)
+        switch_row(m, p, w, false, "Hide agent credits in commits", "Removes lines like “Co-Authored-By: Claude …” and “Generated with Claude Code” from messages you commit in Parcel, and Claude tabs started from now on leave them out themselves.", "hide_agent_credits", mut v)
+        switch_row(m, p, w, false, "Clean hidden characters", "Removes zero-width spaces, bidi controls and odd spaces from commit messages and from the files a commit stages. Emoji are kept.", "clean_hidden_chars", mut v)
+        let who: Vec<str> = ["Claude", "Codex", "OpenCode", "Off"]
+        let room: f32 = choice_w(mut v, who)
+        let now: str = m.prefs.text("commit_agent")
+        let at: u64 = 0
+        for i in 0..WRITERS.len() { if WRITERS[i].0 == now { at = i } }
+        setting(mut v, p, w, false, "Commit messages", "The agent that drafts a message when you commit. It reads the diff in the project folder.", room) { mut v => choice(mut v, p, who, at, { i => Msg.Choose { key: "commit_agent", value: WRITERS[i].0.clone() } }) }
+        let ways: Vec<str> = ["Project's style", "Conventional"]
+        let wide: f32 = choice_w(mut v, ways)
+        let conventional: bool = m.prefs.text("commit_style") == "conventional"
+        setting(mut v, p, w, false, "Commit message style", "The project's style follows its recent commits; Conventional Commits writes feat:, fix:, chore: and so on.", wide) { mut v => choice(mut v, p, ways, if conventional { 1 } else { 0 }, { i => Msg.Choose { key: "commit_style", value: if i == 1 { "conventional" } else { "repo" } } }) }
+        draw_message(m, p, conventional, mut v)
+    }
+    group(mut v, p, "Terminal") { mut v =>
+        setting(mut v, p, w, true, "Font size", "", 90.0) { mut v =>
+            stepper(m, mut v, p, "Font size", "${m.font_pt.to_i64()}", if m.font_pt > 8.0 { .Some(Msg.Font(-1)) } else { .None }, if m.font_pt < 28.0 { .Some(Msg.Font(1)) } else { .None })
+        }
+        setting(mut v, p, w, false, "Font family", if m.font_ok { "Empty uses Menlo." } else { "No monospaced font of that name here; Menlo is used." }, 210.0) { mut v => entry(mut v, p, "font", "Menlo", m.font_name, m.font_ok, { move c => .FontName(move c) }) }
+        setting(mut v, p, w, false, "Shell", if m.shell_ok { "Empty uses your login shell. Counts for new tabs." } else { "There is no program there; your login shell is used." }, 210.0) { mut v => entry(mut v, p, "shell", "Login shell", m.shell_name, m.shell_ok, { move c => .ShellName(move c) }) }
+        divider(mut v, p, "sample")
+        v.col("sample", ui.Box { gap: 4.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+            v.row("a", ui.Box { gap: 10.0 }) { mut v =>
+                v.text("d", "~/project", prose(mut v, p.success, m.font_pt / m.ui_size(), ui.FACE_USER, m.font_pt / m.ui_size() * 1.3))
+                v.text("c", "ls -la", prose(mut v, p.text, m.font_pt / m.ui_size(), ui.FACE_USER, m.font_pt / m.ui_size() * 1.3))
+            }
+            v.text("b", "drwxr-xr-x  12 deploy  staff   384 Nov  1 13:20 public", prose(mut v, p.muted, m.font_pt / m.ui_size(), ui.FACE_USER, m.font_pt / m.ui_size() * 1.3))
+        }
+    }
+}
+
+/// How a commit message comes out with these settings.
+priv fn draw_message(m: Model, p: Palette, conventional: bool, mut v: ui.View<Msg>) {
+    let hide: bool = m.prefs.on("hide_agent_credits")
+    divider(mut v, p, "message")
+    v.col("message", ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0, 13.0) }) { mut v =>
+        v.text("a", if conventional { "feat(auth): add sign-in with a magic link" } else { "Add sign-in with a magic link" }, prose(mut v, p.text, 12.0, ui.FACE_USER, 16.0))
+        v.text("b", "Sends a one-time link by email instead of asking for a password.", prose(mut v, p.muted, 12.0, ui.FACE_USER, 16.0))
+        v.row("c", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.stack("t", ui.Box { w: .Hug, h: fixed(16.0) }) { mut v =>
+                let words: str = "Co-Authored-By: Claude <noreply@anthropic.com>"
+                v.text("t", words, prose(mut v, if hide { p.faint } else { p.muted }, 12.0, ui.FACE_USER, 16.0))
+                if hide { v.col("line", ui.Box { pad: ui.Insets { top: 8.0 } }) { mut v => v.rect("l", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.faint) }) }) } }
+            }
+            if hide { v.row("gone", ui.Box { w: .Hug, h: fixed(16.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(p.card_press) }) }) { mut v => v.text("t", "removed", ink(mut v, p.muted, 11.0, ui.FACE_REGULAR)) } }
+        }
+    }
+}
+
+/// Every step with how it goes now; the chosen one is changed in the frame under it.
+priv fn page_actions(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let at: u64 = std.num.min(m.route_at, ACTIONS.len() - 1)
+    let writer: str = writer_name(m.prefs.text("commit_agent"))
+    let note = prose(mut v, p.faint, 12.0, ui.FACE_REGULAR, 17.0)
+    v.col("steps", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("t", ui.Box { h: fixed(14.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text("t", "Ship steps", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+        v.row("d", ui.Box { pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text_box("t", "What the ship button does for steps an agent can take on. Reuse tab works in the agent already open in the project (prepare puts the prompt there for you to send with Return); New tab starts the agent below. Dialog keeps Parcel's own commit and pull request windows.", fixed(w - 8.0), .Hug, note) }
+        v.col("rows", ui.Box { pad: ui.Insets.all(1.0), style: v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.border), clip_children: true }) }) { mut v =>
+            for i in 0..ACTIONS.len() {
+                let r = m.route(ACTIONS[i].0)
+                let on: bool = i == at
+                if i > 0 { divider(mut v, p, "r$i") }
+                v.row("step$i", ui.Box { h: fixed(35.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: if on { .Some(p.row_active) } else { .None }, hover_bg: .Some(if on { p.row_active } else { p.row_hover }), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+                    v.on_click(.Routing(i))
+                    v.describe_label(ACTIONS[i].1)
+                    v.text_box("n", ACTIONS[i].1, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                    v.text("h", "${mode_name(r.click)} · ${if r.agent.is_empty() { "Commit agent" } else { kind_named(r.agent).full() }}${if m.route_here(ACTIONS[i].0) is .Some(_) { " · this project" } else { "" }}", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+                }
+            }
+        }
+    }
+    let action: str = ACTIONS[at].0.clone()
+    let r = m.route(action)
+    let own: bool = m.route_here(action) is .Some(_)
+    group(mut v, p, "Route selected action") { mut v =>
+        v.row("head", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+            v.row("i", ui.Box { w: fixed(32.0), h: fixed(32.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(p.border), bg: .Some(p.card_hover) }) }) { mut v => lucide(m, mut v, "i", "route", 15.0, 15.0, "i") }
+            v.col("t", ui.Box { gap: 7.0 }) { mut v =>
+                v.text("a", "ROUTE SELECTED ACTION", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                v.text("b", ACTIONS[at].1, ink(mut v, p.text, 14.0, ui.FACE_BOLD))
+            }
+            v.row("s", ui.Box { w: .Hug, h: fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(p.border) }) }) { mut v => v.text("t", if own { "THIS PROJECT" } else { "GLOBAL" }, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+        }
+        let keys: Vec<str> = [""]
+        let names: Vec<str> = ["Default ($writer)"]
+        for a in m.kinds() { if keys.len() < 6 { keys.push(agent_name(a)); names.push(a.label()) } }
+        let there: bool = keys.contains(r.agent)
+        if !there { keys.push(r.agent.clone()); names.push(kind_named(r.agent).label()) }
+        route_line(mut v, p, w, "Agent", names, place_of(keys, r.agent), { i => Msg.Reroute { action: action.clone(), part: "agent", value: keys[i].clone() } })
+        let ids: Vec<str> = [""]
+        let models: Vec<str> = ["Default"]
+        for k in route_models(if r.agent.is_empty() { m.prefs.text("commit_agent") } else { r.agent }) { ids.push(k.0.clone()); models.push(k.1.clone()) }
+        if !ids.contains(r.model) { ids.push(r.model.clone()); models.push(r.model.clone()) }
+        if ids.len() > 1 { route_line(mut v, p, w, "Model", models, place_of(ids, r.model), { i => Msg.Reroute { action: action.clone(), part: "model", value: ids[i].clone() } }) }
+        else { setting(mut v, p, w, false, "Model", "The agent's own default", 0.0) { _v => } }
+        let ways: Vec<str> = []
+        let says: Vec<str> = []
+        for k in MODES { if k.0 != "dialog" || has_window(action) { ways.push(k.0.clone()); says.push(k.1.clone()) } }
+        route_line(mut v, p, w, "Click", says, place_of(ways, r.click), { i => Msg.Reroute { action: action.clone(), part: "click", value: ways[i].clone() } })
+        route_line(mut v, p, w, "⌘Click", says, place_of(ways, r.cmd), { i => Msg.Reroute { action: action.clone(), part: "cmd", value: ways[i].clone() } })
+        let scopes: Vec<str> = ["Global", "This project (${name_of(m, project_path(m.path))})"]
+        route_line(mut v, p, w, "Scope", scopes, if own { 1 } else { 0 }, { i => Msg.RouteScope { action: action.clone(), here: i == 1 } })
+    }
+}
+
+priv fn place_of(all: Vec<str>, one: str) -> u64 { for i in 0..all.len() { if all[i] == one { return i } }; 0 }
+
+priv fn route_line(mut v: ui.View<Msg>, p: Palette, w: f32, label: str, labels: Vec<str>, chosen: u64, send: |u64| -> Msg) {
+    divider(mut v, p, label)
+    v.row("line $label", ui.Box { h: fixed(47.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        let room: f32 = choice_w(mut v, labels)
+        v.text_box("t", label, .Fill, .Hug, ink(mut v, p.muted, 13.0, ui.FACE_REGULAR))
+        v.row("c", ui.Box { w: fixed(std.num.min(room, w - 90.0)), justify: .End, align: .Center }) { mut v => choice(mut v, p, labels, chosen, send) }
+    }
+}
+
+/// The connections of every project and of this one, and when a transfer is looked over first.
+priv fn page_servers(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(mut v, p, "Transfers") { mut v =>
+        let labels: Vec<str> = ["When needed", "Always", "Never"]
+        let room: f32 = choice_w(mut v, labels)
+        setting(mut v, p, w, true, "Review before transferring", "“When needed” asks for large batches and for downloads that replace local files. Sensitive files such as .env and keys are always shown first.", room) { mut v =>
+            choice(mut v, p, labels, match m.prefs.text("confirm_transfers") { "always" => 1, "never" => 2, _ => 0 }, { i => Msg.Choose { key: "confirm_transfers", value: match i { 1 => "always", 2 => "never", _ => "smart" } } })
+        }
+    }
+    let every = m.globals()
+    server_rows(m, p, w, "Connections for every project", every, "No global connections", "Global connections work with any project; transfers use the selected project's folder.", mut v)
+    v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        text_button(mut v, p, "new", "Add connection", false, true, .Srv(.New("")))
+        text_button(mut v, p, "import", "Import…", false, true, .Srv(.Import))
+    }
+    let at: str = project_path(m.path)
+    let near = m.near(at)
+    server_rows(m, p, w, "${name_of(m, at)} · .vscode/sftp.json", near, "No .vscode/sftp.json connections", "Add one for this project only.", mut v)
+    v.row("add2", ui.Box { gap: 8.0, align: .Center }) { mut v => text_button(mut v, p, "new", "Add to project", false, true, .Srv(.New(at.clone()))) }
+}
+
+priv fn server_rows(m: Model, p: Palette, w: f32, title: str, list: Vec<Server>, none: str, about: str, mut v: ui.View<Msg>) {
+    group(mut v, p, title) { mut v =>
+        if list.is_empty() { setting(mut v, p, w, true, none, about, 0.0) { _v => } }
+        for i in 0..list.len() {
+            let s = list[i]
+            if i > 0 { divider(mut v, p, "s$i") }
+            v.row("server${s.id}", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+                lucide(m, mut v, "i", if s.root.is_empty() { "globe" } else { "server" }, 15.0, 15.0, "i")
+                v.col("t", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                    v.text_box("n", s.name, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                    v.text_box("d", "${s.line()} · ${s.path}", .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+                }
+                text_button(mut v, p, "open", "Open", false, true, .Srv(.Open(s.id.clone())))
+                if s.own { text_button(mut v, p, "edit", "Edit", false, true, .Srv(.Edit(s.id.clone()))); text_button(mut v, p, "drop", "Delete", false, true, .Srv(.Drop(s.id.clone()))) }
+            }
+        }
+    }
+}
+
+priv fn page_notes(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(mut v, p, "Tell me when") { mut v =>
+        switch_row(m, p, w, true, "An agent needs me", "It asks for approval or has a question.", "notify_waiting", mut v)
+        switch_row(m, p, w, false, "An agent finishes", "A turn that ran for a while; the notification shows what it said last.", "notify_done", mut v)
+        switch_row(m, p, w, false, "A long command fails", "Commands that ran for 30 seconds or more, such as builds and deploys.", "notify_failed", mut v)
+        switch_row(m, p, w, false, "An upload or download finishes", "", "notify_uploads", mut v)
+        switch_row(m, p, w, false, "GitHub has news", "The branch's checks finish, your pull request is reviewed, or someone asks you for a review. Read with the gh CLI.", "notify_github", mut v)
+        switch_row(m, p, w, false, "A plan limit is almost used up", "Once per window, at 90%.", "notify_limits", mut v)
+    }
+    group(mut v, p, "How") { mut v =>
+        switch_row(m, p, w, true, "Only when Parcel is in the background", "Off: also while Parcel is in front, except for the tab you're looking at.", "notify_background_only", mut v)
+        switch_row(m, p, w, false, "Play a sound", "", "notify_sound", mut v)
+        setting(mut v, p, w, false, "Grouping", "Several at once arrive as one (“3 agents need you”), and the same tab says the same thing at most once a minute. Clicking a notification opens its tab.", 0.0) { _v => }
+        setting(mut v, p, w, false, "Try it", if m.note_said.is_empty() { "The first one makes macOS ask whether Parcel Blood may send notifications." } else { m.note_said }, 90.0) { mut v => text_button(mut v, p, "try", "Send one", false, true, .TryNote) }
+    }
+    group(mut v, p, "Preview") { mut v =>
+        let sample: str = ""
+        for k in [("notify_limits", "Claude weekly limit: 10% left"), ("notify_github", "Checks passed on main"), ("notify_uploads", "Uploaded 12 files to Production"), ("notify_failed", "Failed with status 1 after 2 min"), ("notify_done", "Claude Code finished: the tests pass now"), ("notify_waiting", "Claude Code needs your approval")] { if m.prefs.on(k.0) { sample = k.1.clone() } }
+        v.col("p", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            if sample.is_empty() { v.text("none", "Nothing above is on, so Parcel sends no notifications.", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) }
+            else {
+                draw_sample(m, p, "one", "my-app", sample, mut v)
+                if m.prefs.on("notify_waiting") { draw_sample(m, p, "two", "3 agents need you", "api, web, docs", mut v) }
+                v.text("how", "${if m.prefs.on("notify_background_only") { "Only while Parcel is in the background" } else { "Also while Parcel is in front (not for the tab on screen)" }}, ${if m.prefs.on("notify_sound") { "with a sound" } else { "silently" }}.", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+priv fn draw_sample(m: Model, p: Palette, key: str, title: str, text: str, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: fixed(340.0), gap: 10.0, align: .Center, pad: ui.Insets.all(10.0), style: v.style(ui.Style { radius: 12.0, bg: .Some(p.peek), border_w: 1.0, border: .Some(p.border), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.10 }) }) { mut v =>
+        picture(m, mut v, "logo", "logo", 30.0)
+        v.col("t", ui.Box { gap: 7.0 }) { mut v =>
+            v.row("a", ui.Box { }) { mut v => v.text_box("t", title, .Fill, .Hug, ink(mut v, p.text, 12.0, ui.FACE_BOLD)); v.text("n", "now", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+            v.text_box("b", text, .Fill, .Hug, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+priv fn page_keys(p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(mut v, p, "Shortcuts") { mut v =>
+        for i in 0..KEYS.len() {
+            let room: f32 = v.measure_text(KEYS[i].1, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 17.0
+            setting(mut v, p, w, i == 0, KEYS[i].0, "", room) { mut v =>
+                v.row("k", ui.Box { w: .Hug, h: fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 5.0, bg: .Some(p.card_press) }) }) { mut v => v.text("t", KEYS[i].1, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+            }
+        }
+    }
+}
+
+/// Phone: the relay to go through, how the link stands, and pairing by a code to scan.
+priv fn page_phone(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    v.text_box("intro", "Send prompts, read what agents say and answer their questions from the Parcel iPhone app. Parcel keeps one outgoing connection to a relay you run; nothing listens on this Mac, the relay serves no page, and every message is encrypted end to end with a key only your phone and this Mac have.", fixed(w), .Hug, prose(mut v, p.muted, 12.0, ui.FACE_REGULAR, 17.0))
+    let set: bool = !m.prefs.text("relay_url").trim().is_empty()
+    let (word, tone): (str, ui.Color) = if !set { ("No relay set", p.muted) } else if !m.phone.paired { ("Pair a phone to start", p.muted) } else if m.phone.online { ("Connected to the relay", p.success) } else if !m.phone.error.is_empty() { ("Can't reach the relay: ${m.phone.error}", p.danger) } else { ("Connecting…", p.warning) }
+    group(mut v, p, "Relay") { mut v =>
+        setting(mut v, p, w, true, "Relay address", "Run parcel-relay (in the repository's relay folder) behind TLS and put its address here.", 260.0) { mut v => entry(mut v, p, "relay", "wss://relay.example.com", m.phone.relay, true, { move c => Msg.RelayName(move c) }) }
+        setting(mut v, p, w, false, "Status", "", 420.0) { mut v =>
+            v.row("s", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: fixed(8.0), h: fixed(8.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(tone) }) })
+                v.text("t", word, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+    if !set { return }
+    group(mut v, p, "Phone") { mut v =>
+        setting(mut v, p, w, true, if m.phone.paired { "Pairing" } else { "Pair a phone" }, if m.phone.paired { "Your phone has the key. Pair again to show the code once more, or forget it to cut every phone off." } else { "Shows a QR code; scan it in the Parcel iPhone app (Pair with Parcel)." }, if m.phone.paired { 160.0 } else { 100.0 }) { mut v =>
+            v.row("b", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                text_button(mut v, p, "pair", if m.phone.qr { "Hide code" } else if m.phone.paired { "Show code" } else { "Pair a phone" }, false, true, .Phone(.Code))
+                if m.phone.paired { text_button(mut v, p, "forget", "Forget", false, true, .Phone(.Forget)) }
+            }
+        }
+        if m.phone.qr && m.phone.side > 0 {
+            divider(mut v, p, "code")
+            v.col("code", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(12.0) }) { mut v =>
+                v.row("q", ui.Box { w: fixed(244.0), h: fixed(244.0), pad: ui.Insets.all(12.0), style: v.style(ui.Style { radius: 10.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border) }) }) { mut v => picture(m, mut v, "i", "phone code", 220.0) }
+                v.text("t", "The link holds the key: only scan or copy it on devices you trust.", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                text_button(mut v, p, "copy", "Copy link", false, true, .Phone(.Copy))
+            }
+        }
+    }
+}
+
+/// The app's own updates: where they stand, the one step that comes next, and what the new version brings.
+priv fn page_renew(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let r = m.renew
+    let word: str = match r.stage {
+        .Idle => "Not checked yet"
+        .Checking => "Checking…"
+        .Latest => "Parcel Blood is up to date"
+        .Available => "Version ${r.version} is available"
+        .Downloading => "Downloading ${r.version}…"
+        .Ready => "Version ${r.version} is ready"
+        .Failed => r.error.clone()
+    }
+    let next: (str, RenewDo) = match r.stage { .Available => ("Download", .Download), .Ready => ("Restart to update", .Restart), .Failed => ("Try again", .Check), _ => ("Check now", .Check) }
+    let busy: bool = r.stage == .Checking || r.stage == .Downloading
+    group(mut v, p, "Updates") { mut v =>
+        setting(mut v, p, w, true, "Version $VERSION", if r.why.is_empty() { word } else { r.why.clone() }, if r.why.is_empty() { 140.0 } else { 0.0 }) { mut v =>
+            if busy { ui.kit.spinner(mut v, "s", 14.0, p.muted) } else { text_button(mut v, p, "go", next.0, r.stage == .Ready, true, .Renew(next.1.clone())) }
+        }
+        switch_row(m, p, w, false, "Check automatically", "Once a day. A new version is downloaded in the background and installed when you restart.", "auto_update", mut v)
+        setting(mut v, p, w, false, "Channel", "Nightly gets new builds first.", 150.0) { mut v =>
+            segmented(mut v, p, 12.0, ["Stable", "Nightly"], if m.prefs.text("update_channel") == "nightly" { 1 } else { 0 }) { k => .Choose { key: "update_channel", value: if k == 1 { "nightly" } else { "stable" } } }
+        }
+    }
+    if !r.notes.is_empty() {
+        group(mut v, p, "New in ${r.version}") { mut v =>
+            for i in 0..r.notes.len() { setting(mut v, p, w, i == 0, r.notes[i].0, r.notes[i].1, 0.0) { _v => } }
+        }
+    }
+}
+
+priv fn page_about(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    v.row("app", ui.Box { gap: 16.0, align: .Center, pad: ui.Insets.all(16.0), style: v.style(ui.Style { radius: 12.0, border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+        picture(m, mut v, "logo", "logo", 56.0)
+        v.col("t", ui.Box { gap: 9.0 }) { mut v =>
+            v.row("n", ui.Box { gap: 8.0, align: .End }) { mut v =>
+                v.text("a", "Parcel Blood", ink(mut v, p.text, 18.0, ui.FACE_BOLD))
+                v.text("b", "Version $VERSION", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+            }
+            v.text("d", "Parcel, written again in Blood.", ink(mut v, p.muted, 13.0, ui.FACE_REGULAR))
+            v.row("l", ui.Box { gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                text_button(mut v, p, "git", "GitHub", true, true, .OpenOutside("https://github.com/parcelrs/parcel"))
+                text_button(mut v, p, "site", "insya.com", false, true, .OpenOutside("https://insya.com/en"))
+            }
+        }
+    }
+    group(mut v, p, "What Parcel does") { mut v =>
+        setting(mut v, p, w, true, "Projects and agents", "Your projects side by side, with Claude Code and Codex in tabs that come back where you left them.", 0.0) { _v => }
+        setting(mut v, p, w, false, "Chat or terminal", "Every agent tab can be read and written as a conversation.", 0.0) { _v => }
+        setting(mut v, p, w, false, "Ship", "Stage, commit, push and switch branches from Changes.", 0.0) { _v => }
+        setting(mut v, p, w, false, "Usage", "What your agents cost, and how much of each plan limit is left.", 0.0) { _v => }
+    }
+    v.text("c", "MIT License © Insya", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+}

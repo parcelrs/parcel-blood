@@ -1,0 +1,628 @@
+/// What runs for development on this Mac, after the Rust Parcel's `servers.rs`: servers (whatever listens on a port),
+/// watchers and checks (no port), and the programs using the most memory and CPU. A hidden command says what runs; the
+/// rest is told from that here, without touching anything.
+namespace parcel
+
+/// `$$1` is "look" (all of it), "cwd" (the folders the processes `$$2` work in) or "stop" (each further pair is a
+/// process and its command line; one that is something else by now is left alone).
+pub const DEV_SCRIPT: str = r##"case "$1" in
+look)
+  printf '\035L\n'; lsof -nP -iTCP -sTCP:LISTEN -Fpn 2>/dev/null
+  printf '\035P\n'; ps -Aww -o pid=,ppid=,rss=,%cpu=,etime=,comm=
+  printf '\035A\n'; ps -Aww -o pid=,args=
+  printf '\035M\n'; sysctl -n hw.memsize hw.ncpu; vm_stat
+  printf '\035Z\n' ;;
+cwd) lsof -a -d cwd -Fpn -p "$2" 2>/dev/null ;;
+stop)
+  shift
+  under() { for c in $(pgrep -P "$1"); do echo "$c"; under "$c"; done; }
+  all=
+  while [ $# -gt 1 ]; do
+    if [ "$1" -gt 1 ] && [ "$(ps -ww -o args= -p "$1" | sed 's/ *$//')" = "$2" ]; then all="$all $1 $(under "$1")"; fi
+    shift 2
+  done
+  [ -n "$all" ] || exit 0
+  kill -TERM $all 2>/dev/null
+  # What is still there after two seconds is ended for good, also when the window is gone by then.
+  trap '' HUP
+  ( sleep 2; for p in $all; do kill -0 "$p" 2>/dev/null && kill -KILL "$p"; done ) </dev/null >/dev/null 2>&1 & ;;
+esac
+"##
+
+pub struct Proc { pid: u64, ppid: u64 = 0, rss: u64 = 0, cpu: f32 = 0.0, up: u64 = 0, name: str = "", args: str = "", deep: u64 = 0 }
+
+@derive(std.Eq) pub enum DevKind { Watcher, Check }
+
+/// Something that listens. `top` is the command the person's shell started, `above` the processes over it, nearest first.
+pub struct DevServer {
+    port: u64, pid: u64, top: u64, name: str, project: str = "", root: str = "", branch: str = "", cwd: str = "", command: str = "", run: str = ""
+    up: u64 = 0, rss: u64 = 0, cpu: f32 = 0.0, procs: Vec<Proc> = [], above: Vec<u64> = []
+}
+
+pub struct DevJob { kind: DevKind, pid: u64, project: str, command: str, run: str, up: u64, rss: u64, cpu: f32, procs: Vec<Proc>, above: Vec<u64> }
+
+/// The processes of one program together: what a browser or a language server costs as a whole.
+pub struct Heavy { name: str, rss: u64 = 0, cpu: f32 = 0.0, count: u64 = 0 }
+
+pub struct Devs { servers: Vec<DevServer> = [], jobs: Vec<DevJob> = [], heavy: Vec<Heavy> = [], total: u64 = 0, used: u64 = 0, cpu: f32 = 0.0 }
+
+/// One look as it was told, before anything is made of it.
+pub struct DevTable { ports: Vec<(u64, u64)> = [], procs: Vec<Proc> = [], place: Map<u64, u64> = Map.new(), total: u64 = 0, free: u64 = 0, cores: u64 = 1, whole: bool = false }
+
+/// `[[dd-]hh:]mm:ss` in seconds.
+pub fn elapsed(s: str) -> u64 {
+    let halves = s.split("-")
+    let days: u64 = if halves.len() > 1 { std.num.parse_u64(halves[0]) ?? 0 } else { 0 }
+    let sum: u64 = 0
+    for part in halves[halves.len() - 1].split(":") { sum = sum * 60 + (std.num.parse_u64(part) ?? 0) }
+    days * 86400 + sum
+}
+
+/// The next word of `line` from `at`: where it begins and ends.
+fn next_word(line: str, at: u64) -> (u64, u64) {
+    let a: u64 = at
+    while a < line.len() && line.byte(a) <= 32u8 { a += 1 }
+    let b: u64 = a
+    while b < line.len() && line.byte(b) > 32u8 { b += 1 }
+    (a, b)
+}
+
+fn number_in(line: str, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for i in a..b { let c: u8 = line.byte(i); if c < 48u8 || c > 57u8 { return n }; n = n * 10 + (c - 48u8).to_u64() }
+    n
+}
+
+const PYTHON_APP: str = "/Python.app/Contents/MacOS/Python"
+
+/// The Python of Xcode, python.org and Homebrew runs inside a small app of its own; it is a program like any other.
+fn no_wrap(path: str) -> str { if path.ends_with(PYTHON_APP) { "python3" } else { path.clone() } }
+
+/// A command line as it is shown: that long path to Python is just its name.
+fn shown_line(run: str) -> str {
+    let w = run.split(PYTHON_APP)
+    if w.len() < 2 || w[0].contains(" ") { return run.clone() }
+    "python3${run[(w[0].len() + PYTHON_APP.len())..run.len()]}"
+}
+
+/// "12.5", or "12,5" where that is how numbers are written.
+fn decimal_in(line: str, a: u64, b: u64) -> f32 {
+    let (n, by): (f32, f32) = (0.0, 0.0)
+    for i in a..b {
+        let c: u8 = line.byte(i)
+        if c == 46u8 || c == 44u8 { by = 1.0; continue }
+        if c < 48u8 || c > 57u8 { break }
+        n = n * 10.0 + (c - 48u8).to_f32()
+        by *= 10.0
+    }
+    if by > 1.0 { n / by } else { n }
+}
+
+pub fn parse_devs(text: str) -> DevTable {
+    let t = DevTable {}
+    let (part, pid, nth): (str, u64, u64) = ("", 0, 0)
+    let page: u64 = 16384
+    for raw in text.split("\n") {
+        if raw.starts_with("\x1d") { part = raw.trim(); part = part[1u64..part.len()].clone(); nth = 0; if part == "Z" { t.whole = true }; continue }
+        if raw.is_empty() { continue }
+        match part {
+            "L" => {
+                if raw.starts_with("p") { pid = number_in(raw, 1, raw.len()) }
+                else if raw.starts_with("n") {
+                    let line: str = raw.trim()
+                    let i: u64 = line.len()
+                    while i > 0 && line.byte(i - 1) != 58u8 { i -= 1 }
+                    let port: u64 = number_in(line, i, line.len())
+                    if port > 0 && !t.ports.any({ x => x.0 == port && x.1 == pid }) { t.ports.push((port, pid)) }
+                }
+            }
+            "P" => {
+                let at: u64 = 0
+                let p = Proc { pid: 0 }
+                for k in 0..5u64 {
+                    let (a, b) = next_word(raw, at)
+                    at = b
+                    match k {
+                        0 => p.pid = number_in(raw, a, b)
+                        1 => p.ppid = number_in(raw, a, b)
+                        2 => p.rss = number_in(raw, a, b) * 1024
+                        3 => p.cpu = decimal_in(raw, a, b)
+                        _ => p.up = elapsed(raw[a..b])
+                    }
+                }
+                p.name = no_wrap(raw[at..raw.len()].trim())
+                if p.pid > 0 { t.place.insert(p.pid, t.procs.len()); t.procs.push(move p) }
+            }
+            "A" => {
+                let (a, b) = next_word(raw, 0)
+                if t.place.lookup(number_in(raw, a, b)) is .Some(i) { t.procs[i].args = raw[b..raw.len()].trim() }
+            }
+            "M" => {
+                let line: str = raw.trim()
+                nth += 1
+                if nth == 1 { t.total = number_in(line, 0, line.len()); continue }
+                if nth == 2 { t.cores = std.num.max(number_in(line, 0, line.len()), 1); continue }
+                if line.contains("page size of ") { let w = line.split("page size of "); page = std.num.max(number_in(w[1], 0, w[1].len()), 1); continue }
+                for k in ["Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"] {
+                    if !line.starts_with(k) { continue }
+                    let w = line.split(":")
+                    let n: str = w[w.len() - 1].trim()
+                    t.free += number_in(n, 0, n.len()) * page
+                }
+            }
+            _ => {}
+        }
+    }
+    t.free = std.num.min(t.free, t.total)
+    t
+}
+
+/// What `lsof` said about folders: "p12" and then "n/a/folder".
+pub fn parse_cwds(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let pid: u64 = 0
+    for raw in text.split("\n") {
+        let line: str = raw.trim()
+        if line.starts_with("p") { pid = number_in(line, 1, line.len()) } else if line.starts_with("n/") { out.push((pid, line[1u64..line.len()].clone())) }
+    }
+    out
+}
+
+/// Apps and the system's own services listen too, and are nobody's dev server.
+fn of_system(path: str) -> bool {
+    path.contains(".app/Contents") || path.starts_with("/System/") || path.starts_with("/usr/libexec/") || path.starts_with("/usr/sbin/") || path.starts_with("/sbin/") || path.starts_with("/Library/Apple/")
+}
+
+const DEV_TOOLS: str = " node bun deno npm npx pnpm yarn workerd wrangler vite next nuxt astro python python3 uvicorn gunicorn flask hypercorn ruby rails puma bundle php php-fpm frankenphp cargo trunk go air java gradle mvn dotnet hugo jekyll elixir beam.smp mix caddy docker-proxy "
+
+fn word_in(all: str, word: str) -> bool { !word.is_empty() && !word.contains(" ") && all.contains(" $word ") }
+
+/// Programs that run dev servers. Something that listens counts only when it, or what is between it and the shell, is
+/// one of these; that keeps apps and agents with ports of their own out.
+fn dev_tool(path: str) -> bool {
+    let name: str = base_name(path).lower()
+    word_in(DEV_TOOLS, name) || name.starts_with("python3.") || name.starts_with("php8") || name.starts_with("node")
+}
+
+fn shell_like(path: str) -> bool {
+    let name: str = base_name(if path.starts_with("-") { path[1u64..path.len()].clone() } else { path.clone() })
+    word_in(" zsh bash sh fish dash nu pwsh login tmux screen parcel ", name)
+}
+
+/// This app or the other one.
+fn a_parcel(path: str) -> bool { let n: str = base_name(path).lower(); n == "parcel" || n == "parcel blood" || n == "parcel-dev" }
+
+const DEV_AGENTS: str = " claude codex opencode copilot cursor-agent droid qwen kimi grok agy kiro-cli antigravity cursor gemini aider amp goose crush hermes kiro factory opencode-pty "
+
+fn stem(path: str) -> str {
+    let name: str = base_name(path)
+    let i: u64 = name.len()
+    while i > 1 { i -= 1; if name.byte(i) == 46u8 { return name[0u64..i].clone() } }
+    name
+}
+
+/// An agent, as a program of its own or run by node or bun ("node /…/bin/codex").
+fn an_agent(p: Proc) -> bool {
+    if word_in(DEV_AGENTS, stem(p.name)) { return true }
+    let at: u64 = 0
+    for _k in 0..2u64 {
+        let (a, b) = next_word(p.args, at)
+        if b > a && word_in(DEV_AGENTS, stem(p.args[a..b])) { return true }
+        at = b
+    }
+    false
+}
+
+/// The words that say what a command line is: small letters, folders and script endings off, flags whole.
+pub fn dev_words(args: str, name: str) -> Vec<str> {
+    let line: str = if args.trim().is_empty() { name.clone() } else { args.clone() }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while out.len() < 32 {
+        let (a, b) = next_word(line, at)
+        if b == a { break }
+        at = b
+        let w: str = line[a..b].lower()
+        if w.starts_with("-") { out.push(w); continue }
+        let base: str = base_name(w)
+        for end in [".js", ".mjs", ".cjs", ".ts"] { if base.ends_with(end) { base = base[0u64..(base.len() - end.len())].clone(); break } }
+        out.push(base)
+    }
+    out
+}
+
+/// Programs that run another program or a script.
+fn launcher(w: str) -> bool {
+    if word_in(" node nodejs deno tsx ts-node npx bunx pnpx python python3 ruby php ", w) || w.starts_with("python3.") { return true }
+    if !w.starts_with("node") { return false }
+    for i in 4..w.len() { let c: u8 = w.byte(i); if c != 46u8 && (c < 48u8 || c > 57u8) { return false } }
+    true
+}
+
+const WATCHING: str = " tsc eslint vitest jest webpack rollup esbuild sass tailwindcss parcel gulp tsx nodemon vite next nuxt astro swc babel less stylus svelte-check "
+
+/// What a script of package.json is by its name.
+fn script_kind(script: str) -> Option<DevKind> {
+    let s: str = script.lower()
+    if s.contains("watch") { return .Some(.Watcher) }
+    let first: str = s.split(":")[0].clone()
+    if word_in(" dev serve start develop ", first) { return .Some(.Watcher) }
+    if word_in(" test tests lint typecheck type-check tsc check verify ci build e2e format fmt prettier coverage spec validate compile unit integration bench ", first) { return .Some(.Check) }
+    .None
+}
+
+/// What a command line is when it listens on no port: something that goes on rebuilding, or a check that runs once.
+pub fn dev_kind(args: str, name: str) -> Option<DevKind> { kind_in(dev_words(args, name), 0) }
+
+fn plain_word(w: Vec<str>, from: u64) -> str { for i in from..w.len() { if !w[i].starts_with("-") { return w[i].clone() } }; "" }
+
+fn kind_in(w: Vec<str>, from: u64) -> Option<DevKind> {
+    if from >= w.len() { return .None }
+    let prog: str = w[from].clone()
+    let watch: bool = false
+    for i in from..w.len() {
+        if w[i] == "--watch" || w[i] == "--watchall" || w[i].starts_with("--watch=") && !w[i].ends_with("=false") { watch = true }
+        // `cargo watch`, `gulp watch`: near the program.
+        if w[i] == "watch" && i > from && i < from + 4 { watch = true }
+    }
+    if watch && (dev_tool(prog) || launcher(prog) || word_in(WATCHING, prog)) { return .Some(.Watcher) }
+    let i: u64 = from
+    while i < w.len() && launcher(w[i]) { i += 1; while i < w.len() && w[i].starts_with("-") { i += 1 } }
+    if i >= w.len() { return .None }
+    let tool: str = w[i].clone()
+    let sub: str = plain_word(w, i + 1)
+    let short: bool = false
+    let service: bool = false
+    for k in (i + 1)..w.len() { if w[k] == "-w" { short = true }; if w[k].starts_with("--service") { service = true } }
+    if short && word_in(" tsc rollup webpack tailwindcss sass esbuild ", tool) { return .Some(.Watcher) }
+    if word_in(" nodemon watchexec cargo-watch ", tool) { return .Some(.Watcher) }
+    // The helper other tools keep around, not a build.
+    if tool == "esbuild" && service { return .None }
+    if word_in(" pnpm npm yarn bun ", tool) {
+        let k: u64 = i + 1
+        // A flag that takes a value goes with it.
+        while k < w.len() && w[k].starts_with("-") { k += if word_in(" --filter -f --cwd -c --prefix --workspace ", w[k]) { 2 } else { 1 } }
+        if k >= w.len() { return .None }
+        if word_in(" exec dlx x ", w[k]) { return kind_in(w, k + 1) }
+        if word_in(" run run-script ", w[k]) { return script_kind(plain_word(w, k + 1)) }
+        if word_in(" test t tst ", w[k]) { return .Some(.Check) }
+        return script_kind(w[k])
+    }
+    let check: bool = if word_in(" tsc vue-tsc eslint vitest jest mocha ava prettier stylelint biome oxlint svelte-check xcodebuild swiftc rustc pytest ruff mypy pyright flake8 rubocop rspec phpunit phpstan psalm gradle gradlew mvn mvnw ", tool) { true }
+        else { match tool {
+            "cargo" => word_in(" build b check c test t clippy fmt nextest bench doc ", sub)
+            "go" => word_in(" test build vet ", sub)
+            "swift" | "dotnet" => word_in(" build test publish ", sub)
+            "next" | "nuxt" | "astro" => word_in(" build lint check ", sub)
+            "vite" | "parcel" => sub == "build"
+            "playwright" => sub == "test"
+            "cypress" => sub == "run"
+            "turbo" | "nx" => word_in(" run build test lint ", sub)
+            // These run once unless they were told to watch; `webpack serve` is a server.
+            "webpack" | "rollup" | "esbuild" | "sass" | "tailwindcss" => sub != "serve"
+            _ => false
+        } }
+    if check { .Some(.Check) } else { .None }
+}
+
+/// The same for a line somebody typed ("cd web && CI=1 pnpm test"): any command in it that is a check.
+pub fn is_check(line: str) -> bool {
+    for part in std.text.replace(std.text.replace(line, "&", ";"), "|", ";").split(";") {
+        let at: u64 = 0
+        loop {
+            let (a, b) = next_word(part, at)
+            if b == a { break }
+            let w: str = part[a..b].clone()
+            if w == "time" || w.contains("=") && !w.starts_with("-") { at = b; continue }
+            if dev_kind(part[a..part.len()], "") is .Some(k) { if k == .Check { return true } }
+            break
+        }
+    }
+    false
+}
+
+/// A process and everything under it, a parent before its children.
+fn tree_of(t: DevTable, kids: Map<u64, Vec<u64>>, top: u64) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    let todo: Vec<(u64, u64)> = [(top, 0)]
+    while !todo.is_empty() {
+        let .Some(x) = todo.try_remove(todo.len() - 1) else { break }
+        if t.place.lookup(x.0) is .Some(i) { let c = t.procs[i].clone(); c.deep = x.1; out.push(move c) }
+        if out.len() > 400 { break }
+        if kids.get_view(x.0) is .Some(l) {
+            let own: Vec<u64> = []
+            for k in l { own.push(k) }
+            own.sort_by { a, b => b.cmp(a) }
+            for k in own { todo.push((k, x.1 + 1)) }
+        }
+    }
+    out
+}
+
+fn parents_of(t: DevTable, pid: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = match t.place.lookup(pid) { .Some(i) => i, .None => return out }
+    while out.len() <= 32 {
+        let up: u64 = t.procs[i].ppid
+        if up <= 1 { break }
+        out.push(up)
+        let .Some(k) = t.place.lookup(up) else { break }
+        i = k
+    }
+    out
+}
+
+/// The command a process belongs to: what the person's shell, an agent or Parcel started. A shell a dev tool started
+/// itself (the `sh -c` npm runs its scripts through) is part of the command.
+fn top_of(t: DevTable, pid: u64, above: Vec<u64>) -> u64 {
+    let top: u64 = pid
+    for i in 0..above.len() {
+        let .Some(k) = t.place.lookup(above[i]) else { break }
+        let pr = t.procs[k]
+        if of_system(pr.name) || pr.name.contains(".app/") || an_agent(pr) { break }
+        if shell_like(pr.name) || a_parcel(pr.name) {
+            if a_parcel(pr.name) || i + 1 >= above.len() { break }
+            let .Some(n) = t.place.lookup(above[i + 1]) else { break }
+            if !dev_tool(t.procs[n].name) || an_agent(t.procs[n]) { break }
+        }
+        top = above[i]
+    }
+    top
+}
+
+fn kids_of(t: DevTable) -> Map<u64, Vec<u64>> {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    for p in t.procs { let l: Vec<u64> = out.remove(p.ppid) ?? []; l.push(p.pid); out.insert(p.ppid, move l) }
+    out
+}
+
+/// The processes whose folder has to be known, and the ones among them that may be watchers or checks.
+pub fn dev_wants(t: DevTable) -> (Vec<u64>, Vec<(u64, DevKind)>) {
+    let pids: Vec<u64> = []
+    let jobs: Vec<(u64, DevKind)> = []
+    for x in t.ports { if !pids.contains(x.1) { if t.place.lookup(x.1) is .Some(i) { if !of_system(t.procs[i].name) { pids.push(x.1) } } } }
+    for p in t.procs {
+        if of_system(p.name) || p.name.contains(".app/") { continue }
+        if dev_kind(p.args, p.name) is .Some(k) { jobs.push((p.pid, k)); if !pids.contains(p.pid) { pids.push(p.pid) } }
+    }
+    (pids, jobs)
+}
+
+/// Everything told from one look. `cwds` are the folders by process, `homes` the project each folder is in: its own
+/// folder, name and branch.
+pub fn make_devs(t: DevTable, jobs: Vec<(u64, DevKind)>, cwds: Map<u64, str>, homes: Map<str, (str, str, str)>) -> Devs {
+    let out = Devs { total: t.total, used: t.total.saturating_sub(t.free), heavy: heaviest(t.procs) }
+    for p in t.procs { out.cpu += p.cpu }
+    out.cpu = std.num.min(out.cpu / t.cores.to_f32(), 100.0)
+    let kids = kids_of(t)
+    for x in t.ports {
+        let (port, pid): (u64, u64) = (x.0, x.1)
+        let .Some(at) = t.place.lookup(pid) else { continue }
+        let path: str = t.procs[at].name.clone()
+        if of_system(path) || out.servers.any({ s => s.port == port }) { continue }
+        let cwd: str = cwds.lookup(pid) ?? ""
+        if cwd.is_empty() || cwd == "/" { continue }
+        let above = parents_of(t, pid)
+        let top: u64 = top_of(t, pid, above)
+        let own: u64 = 0
+        for i in 0..above.len() { if above[i] == top { own = i + 1 } }
+        // A port opened by a child of something that listens too belongs to that one's row.
+        let inner: bool = false
+        for i in 0..own { for y in t.ports { if y.1 == above[i] { inner = true } } }
+        if inner { continue }
+        let .Some(k) = t.place.lookup(top) else { continue }
+        if an_agent(t.procs[k]) { continue }
+        let home: (str, str, str) = homes.lookup(cwd) ?? ("", "", "")
+        // From a terminal anything counts; else only a known tool or a program of the project itself.
+        let counts: bool = dev_tool(path) || !home.0.is_empty() && path.starts_with(home.0)
+        if own < above.len() { if t.place.lookup(above[own]) is .Some(u) { if shell_like(t.procs[u].name) || a_parcel(t.procs[u].name) || an_agent(t.procs[u]) { counts = true } } }
+        for i in 0..own { if t.place.lookup(above[i]) is .Some(u) { if dev_tool(t.procs[u].name) { counts = true } } }
+        if !counts { continue }
+        let tree = tree_of(t, kids, top)
+        let s = DevServer { port, pid, top, name: base_name(path), root: home.0.clone(), project: home.1.clone(), branch: home.2.clone(), cwd: cwd.clone(), run: t.procs[k].args.clone(), up: t.procs[k].up, above: parents_of(t, top) }
+        s.command = if s.run.is_empty() { t.procs[k].name.clone() } else { shown_line(s.run) }
+        for p in tree { s.rss += p.rss; s.cpu += p.cpu }
+        s.procs = move tree
+        out.servers.push(move s)
+    }
+    out.servers.sort_by { a, b => a.port.cmp(b.port) }
+    let taken: Map<u64, bool> = Map.new()
+    for s in out.servers { for p in s.procs { taken.insert(p.pid, true) } }
+    let groups: Vec<(u64, Vec<(u64, DevKind)>)> = []
+    for j in jobs {
+        let .Some(at) = t.place.lookup(j.0) else { continue }
+        if taken.contains(j.0) || an_agent(t.procs[at]) { continue }
+        let top: u64 = top_of(t, j.0, parents_of(t, j.0))
+        if taken.contains(top) { continue }
+        let known: bool = false
+        for g in mut groups { if g.0 == top { g.1.push(j.clone()); known = true } }
+        if !known { groups.push((top, [j.clone()])) }
+    }
+    for g in groups {
+        let .Some(at) = t.place.lookup(g.0) else { continue }
+        let cwd: str = ""
+        for x in g.1 { if cwd.is_empty() { cwd = cwds.lookup(x.0) ?? "" } }
+        let home: (str, str, str) = homes.lookup(cwd) ?? ("", "", "")
+        if home.1.is_empty() { continue }
+        // As the command reads ("pnpm verify"), else what it started: a watcher wins over a check.
+        let kind: DevKind = g.1[0].1
+        for x in g.1 { if x.1 == .Watcher { kind = .Watcher } }
+        if dev_kind(t.procs[at].args, t.procs[at].name) is .Some(k) { kind = k }
+        let tree = tree_of(t, kids, g.0)
+        let (rss, cpu): (u64, f32) = (0, 0.0)
+        for p in tree { rss += p.rss; cpu += p.cpu }
+        let run: str = t.procs[at].args.clone()
+        out.jobs.push(DevJob { kind, pid: g.0, project: home.1.clone(), command: if run.is_empty() { t.procs[at].name.clone() } else { shown_line(run) }, run, up: t.procs[at].up, rss, cpu, procs: move tree, above: parents_of(t, g.0) })
+    }
+    // By project, the one started last first: rows stay where they are from one look to the next.
+    out.jobs.sort_by { a, b =>
+        if a.project != b.project { return if a.project < b.project { .Less } else { .Greater } }
+        if a.up != b.up { a.up.cmp(b.up) } else { a.pid.cmp(b.pid) }
+    }
+    out
+}
+
+/// The package a script lies in ("…/node_modules/@scope/pkg/bin/x.js" is "@scope/pkg").
+fn node_package(arg: str) -> str {
+    let w = arg.split("node_modules/")
+    if w.len() < 2 { return "" }
+    let part = w[w.len() - 1].split("/")
+    if part[0].starts_with("@") { return if part.len() > 1 { "${part[0]}/${part[1]}" } else { "" } }
+    if part[0] == ".bin" { return if part.len() > 1 { stem_js(part[1]) } else { "" } }
+    part[0].clone()
+}
+fn stem_js(s: str) -> str { if s.ends_with(".js") { s[0u64..(s.len() - 3u64)].clone() } else { s.clone() } }
+
+/// What a process counts as for who uses the memory: its app, the package a node script comes from, or the program.
+pub fn dev_label(p: Proc) -> str {
+    for s in [p.name.clone(), shown_line(p.args)] {
+        let w = s.split(".app/")
+        if w.len() > 1 { let app: str = base_name(w[0]); if !app.is_empty() { return app } }
+    }
+    let base: str = base_name(p.name)
+    // Only something that runs others hides what it runs.
+    if !launcher(base.lower()) { return base }
+    for w in p.args.split(" ") { let k: str = node_package(w); if !k.is_empty() { return k } }
+    let w = dev_words(p.args, p.name)
+    let i: u64 = 0
+    while i < w.len() && launcher(w[i]) { i += 1; while i < w.len() && w[i].starts_with("-") { i += 1 } }
+    if i < w.len() { w[i].clone() } else { base }
+}
+
+/// The six programs using the most memory and up to four busy ones more.
+pub fn heaviest(procs: Vec<Proc>) -> Vec<Heavy> {
+    let at: Map<str, u64> = Map.new()
+    let all: Vec<Heavy> = []
+    for p in procs {
+        if p.rss == 0 && p.cpu <= 0.0 { continue }
+        let name: str = dev_label(p)
+        let i: u64 = match at.lookup(name) { .Some(i) => i, .None => { at.insert(name.clone(), all.len()); all.push(Heavy { name: name.clone() }); all.len() - 1 } }
+        all[i].rss += p.rss
+        all[i].cpu += p.cpu
+        all[i].count += 1
+    }
+    all.sort_by { a, b => if a.rss != b.rss { b.rss.cmp(a.rss) } else if a.name < b.name { .Less } else { .Greater } }
+    let keep: Vec<Heavy> = []
+    let hot: Vec<Heavy> = []
+    for i in 0..all.len() { if i < 6 { keep.push(all[i].clone()) } else if all[i].cpu >= 5.0 { hot.push(all[i].clone()) } }
+    hot.sort_by { a, b => if a.cpu > b.cpu { .Less } else { .Greater } }
+    for i in 0..std.num.min(hot.len(), 4) { keep.push(hot[i].clone()) }
+    keep.sort_by { a, b => if a.rss != b.rss { b.rss.cmp(a.rss) } else if a.name < b.name { .Less } else { .Greater } }
+    keep
+}
+
+/// The project a folder is in: its folder and name, looked for upwards but not in home itself.
+pub fn dev_home(cwd: str, home: str) -> (str, str, str) needs { std.sys.Fs } {
+    let dir: str = cwd.clone()
+    while dir.len() > 1 && dir != home {
+        if (try std.sys.Fs.read_text("$dir/package.json")).ok() is .Some(text) {
+            let name: str = ""
+            if (try std.json.decode<std.json.Value>(text)).ok() is .Some(j) { if j.get_view("name") is .Some(n) { name = n.as_str() ?? "" } }
+            return (dir.clone(), if name.is_empty() { base_name(dir) } else { name }, repo_branch(dir))
+        }
+        for f in ["Cargo.toml", ".git", "pyproject.toml", "go.mod", "composer.json"] {
+            if (try std.sys.Fs.exists("$dir/$f")).ok() ?? false { return (dir.clone(), base_name(dir), repo_branch(dir)) }
+        }
+        dir = parent_of(dir)
+        if dir == "/" || dir.is_empty() { break }
+    }
+    ("", "", "")
+}
+
+/// The branch of the repository a folder is in, however deep.
+fn repo_branch(from: str) -> str needs { std.sys.Fs } {
+    let dir: str = from.clone()
+    for _k in 0..12u64 {
+        if dir.len() < 2 { break }
+        let b: str = read_branch(dir)
+        if !b.is_empty() { return b }
+        dir = parent_of(dir)
+    }
+    ""
+}
+
+/// Up for half a day and using next to nothing: likely forgotten.
+pub fn forgotten(up: u64, cpu: f32) -> bool { up >= 43200 && cpu < 1.0 }
+
+pub fn mem_text(bytes: u64) -> str {
+    let m: f64 = bytes.to_f64() / 1048576.0
+    if m >= 1024.0 { return "${fixed_of(m / 1024.0, 2)} GB" }
+    if m > 0.0 && m < 1.0 { "<1 MB" } else { "${fixed_of(m, 0)} MB" }
+}
+
+pub fn cpu_text(c: f32) -> str { if c <= 0.0 { "0%" } else if c < 0.1 { "<0.1%" } else { "${fixed_of(c.to_f64(), 1)}%" } }
+
+fn fixed_of(x: f64, places: u64) -> str {
+    let by: u64 = if places == 2 { 100 } else if places == 1 { 10 } else { 1 }
+    let n: u64 = (x * by.to_f64() + 0.5).to_u64()
+    if places == 0 { return "$n" }
+    let rest: u64 = n % by
+    "${n / by}.${if places == 2 && rest < 10 { "0" } else { "" }}$rest"
+}
+
+pub fn up_text(s: u64) -> str {
+    if s < 60 { "<1m" } else if s < 3600 { "${s / 60}m" } else if s < 86400 { "${s / 3600}h ${s % 3600 / 60}m" } else { "${s / 86400}d ${s % 86400 / 3600}h" }
+}
+
+pub fn Devs.counts(d: Devs) -> (u64, u64, u64) {
+    let (w, c): (u64, u64) = (0, 0)
+    for j in d.jobs { if j.kind == .Watcher { w += 1 } else { c += 1 } }
+    (d.servers.len(), w, c)
+}
+
+/// Memory and CPU of everything listed. Two commands may share processes; each counts once.
+pub fn Devs.weight(d: Devs) -> (u64, f32) {
+    let seen: Map<u64, bool> = Map.new()
+    let (rss, cpu): (u64, f32) = (0, 0.0)
+    for s in d.servers { for p in s.procs { if !seen.contains(p.pid) { seen.insert(p.pid, true); rss += p.rss; cpu += p.cpu } } }
+    for j in d.jobs { for p in j.procs { if !seen.contains(p.pid) { seen.insert(p.pid, true); rss += p.rss; cpu += p.cpu } } }
+    (rss, cpu)
+}
+
+/// What the servers with these ports use together.
+pub fn Devs.picked(d: Devs, ports: Vec<u64>) -> u64 {
+    let seen: Map<u64, bool> = Map.new()
+    let sum: u64 = 0
+    for s in d.servers { if ports.contains(s.port) { for p in s.procs { if !seen.contains(p.pid) { seen.insert(p.pid, true); sum += p.rss } } } }
+    sum
+}
+
+pub fn dev_tip(c: (u64, u64, u64)) -> str {
+    let out: str = ""
+    for x in [(c.0, "server"), (c.1, "watcher"), (c.2, "check")] { if x.0 > 0 { out = "$out${if out.is_empty() { "" } else { ", " }}${x.0} ${x.1}${if x.0 == 1 { "" } else { "s" }}" } }
+    if out.is_empty() { "Parcel Blood · Nothing running" } else { "Parcel Blood · $out running" }
+}
+
+/// The rows of a process tree that are shown, and whether each has some under it. What is under a folded one is left out.
+pub fn shown_procs(procs: Vec<Proc>, folded: Vec<u64>) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    let under: Option<u64> = .None
+    for i in 0..procs.len() {
+        if under is .Some(d) { if procs[i].deep > d { continue } }
+        under = .None
+        let kids: bool = i + 1 < procs.len() && procs[i + 1].deep > procs[i].deep
+        out.push((i, kids))
+        if kids && folded.contains(procs[i].pid) { under = .Some(procs[i].deep) }
+    }
+    out
+}
+
+/// A check that ended. `code` is -1 when only its going was seen.
+pub struct DevEnd { command: str, project: str, secs: u64, code: i64 = -1, at_ns: u64 }
+
+pub const DEV_KEEP_NS: u64 = 600_000_000_000
+
+/// The checks that ended lately, the last one first. One that was seen going and one a terminal told of are the same when
+/// their lines hold each other and their ends are close: the terminal's knows how it ended.
+pub fn dev_ends(all: Vec<DevEnd>, now: u64) -> Vec<DevEnd> {
+    let out: Vec<DevEnd> = []
+    for e in all {
+        if now.saturating_sub(e.at_ns) >= DEV_KEEP_NS { continue }
+        let told: bool = false
+        if e.code < 0 { for o in all { if o.code >= 0 && std.num.max(o.at_ns, e.at_ns) - std.num.min(o.at_ns, e.at_ns) < 20_000_000_000 && (o.command.contains(e.command) || e.command.contains(o.command)) { told = true } } }
+        if !told { out.push(e.clone()) }
+    }
+    out.sort_by { a, b => b.at_ns.cmp(a.at_ns) }
+    while out.len() > 8 { let _ = out.try_remove(out.len() - 1) }
+    out
+}

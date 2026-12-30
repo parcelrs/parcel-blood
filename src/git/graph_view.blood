@@ -1,0 +1,243 @@
+/// The Commit Graph: History opened up in the content area. A row for each commit with its lane, branches and tags,
+/// message, author, what it changed, when and its hash; a search that dims what doesn't match, so the graph stays whole;
+/// and the picked commit's details beside it, each of its files opening its changes.
+namespace parcel
+
+pub const GRAPH_ROW: f32 = 30.0
+/// Commits read at first, and how many more "Load more" brings.
+pub const GRAPH_PAGE: u64 = 400
+priv const GRAPH_SIDE: f32 = 330.0
+priv const GRAPH_BAR: f32 = 44.0
+priv const GRAPH_HEAD: f32 = 28.0
+
+pub struct Graph {
+    all: bool = false, limit: u64 = GRAPH_PAGE, loading: bool = true
+    commits: Vec<Commit> = [], rows: Vec<GraphRow> = [], lanes: u64 = 0
+    /// Files, lines added and lines removed, by hash.
+    stats: Map<str, (u64, u64, u64)> = Map.new()
+    /// The picked commit, all of its message and its files.
+    picked: str = "", text: str = "", files: Vec<Change> = []
+    finding: bool = false, words: ui.TextField = ui.TextField {}
+    /// Where the list is to go; below 0 nowhere.
+    to: f32 = -1.0
+}
+
+pub enum GraphDo { Open, Read, All(bool), More, Pick(str), Step(i64), Find, Words(ui.FieldChange), Shut, Copy(str) }
+
+/// `$$1` the project, `$$2` 1 for every branch, `$$3` how many.
+pub const GRAPH_SCRIPT: str = r#"cd "$1" || exit 0
+r=; [ "$2" = 1 ] && r='--branches --remotes --tags'
+git --no-pager rev-list --abbrev-commit -2000 '@{u}..HEAD' 2>/dev/null; printf '\035'
+git --no-pager log --date-order -n "$3" --date=format-local:'%Y-%m-%d %H:%M' --format='%h%x1f%ct%x1f%s%x1f%an%x1f%p%x1f%D%x1f%cd%x1f%H%x1f%ae' HEAD $r -- 2>/dev/null; printf '\035'
+date +%s; printf '\036'"#
+
+/// What each of them changed; it takes git longer.
+pub const GRAPH_STATS: str = r#"cd "$1" || exit 0
+r=; [ "$2" = 1 ] && r='--branches --remotes --tags'
+git --no-pager log --date-order -n "$3" --format='%x1d%h' --shortstat HEAD $r -- 2>/dev/null; printf '\036'"#
+
+pub fn parse_graph(text: str) -> Vec<Commit> {
+    let part = text.split("\x1d")
+    if part.len() < 3 { return [] }
+    let waiting: Map<str, bool> = Map.new()
+    for l in part[0].split("\n") { if !l.trim().is_empty() { waiting.insert(l.trim(), true) } }
+    parse_commits(part[1], waiting, std.num.parse_u64(part[2].trim()) ?? 0)
+}
+
+pub fn parse_stats(text: str) -> Map<str, (u64, u64, u64)> {
+    let out: Map<str, (u64, u64, u64)> = Map.new()
+    for block in text.split("\x1d") {
+        let lines = block.split("\n")
+        let t: (u64, u64, u64) = (0, 0, 0)
+        for i in 1..lines.len() { for x in lines[i].split(",") {
+            let n: u64 = std.num.parse_u64(x.trim().split(" ")[0]) ?? 0
+            if x.contains("file") { t.0 = n } else if x.contains("insertion") { t.1 = n } else if x.contains("deletion") { t.2 = n }
+        } }
+        if !lines[0].trim().is_empty() { out.insert(lines[0].trim(), t) }
+    }
+    out
+}
+
+pub fn Graph.has(c: Commit, word: str) -> bool {
+    if word.is_empty() || c.subject.lower().contains(word) || c.author.lower().contains(word) || c.hash.starts_with(word) || c.whole.starts_with(word) { return true }
+    for r in c.refs { if r.lower().contains(word) { return true } }
+    false
+}
+
+pub fn Graph.place(g: Graph, hash: str) -> Option<u64> { for i in 0..g.commits.len() { if g.commits[i].hash == hash { return .Some(i) } }; .None }
+
+pub fn Model.graph_front(m: Model) -> Option<u64> { let .Some(i) = m.active() else { return .None }; if m.tabs[i].graph is .Some(_) { .Some(i) } else { .None } }
+
+pub fn graph_log(id: u64) -> ui.Id { pane_root(id).child("graph").child("page").child("log") }
+pub fn graph_field(id: u64) -> ui.Id { pane_root(id).child("graph").child("page").child("bar").child("find").child("words") }
+
+/// A branch or a tag, tinted like its lane.
+priv fn ref_pill(m: Model, p: Palette, mut v: ui.View<Msg>, key: str, r: str, hue: ui.Color) {
+    let tag: bool = r.starts_with("tag: ")
+    let name: str = if tag { r[5u64..r.len()].clone() } else { r.clone() }
+    let w: f32 = std.num.min(v.measure_text(name, ui.Font.sized(11.0, ui.FACE_REGULAR)) + 1.0, 139.0)
+    v.row(key, ui.Box { w: .Hug, h: fixed(18.0), gap: 3.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.with_alpha(hue, 0.14)) }) }) { mut v =>
+        lucide(m, mut v, "i", if tag { "tag" } else { "git-branch" }, 10.0, 10.0, "i")
+        v.text_box("t", name, fixed(w), .Hug, ink(mut v, p.text, 11.0, ui.FACE_REGULAR))
+    }
+}
+
+/// The columns after the message, for a list `w` wide: a narrow one keeps the message readable.
+priv fn graph_columns(w: f32) -> (bool, bool, bool) { (w >= 640.0, w >= 760.0, w >= 500.0) }
+
+priv fn draw_graph_row(m: Model, p: Palette, g: Graph, k: u64, w: f32, gw: f32, word: str, mut v: ui.View<Msg>) {
+    let c = g.commits[k]
+    let on: bool = g.picked == c.hash
+    let (who, what, day) = graph_columns(w)
+    let look = ui.Style { bg: if on { .Some(p.card_press) } else { .None }, hover_bg: if on { .None } else { .Some(p.card_hover) }, opacity: if Graph.has(c, word) { 1.0 } else { 0.35 }, clip_children: true }
+    v.row_ix(k, ui.Box { w: fixed(w), h: fixed(GRAPH_ROW), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(look) }) { mut v =>
+        v.on_click(.Graph(.Pick(c.hash.clone())))
+        v.on_right_click(.CommitMenu(c.hash.clone()))
+        v.describe_label(c.subject)
+        v.row("g", ui.Box { w: fixed(gw), h: .Fill }) { mut v => if k < g.rows.len() { draw_graph(mut v, g.rows[k], g.lanes, GRAPH_ROW / 2.0, GRAPH_ROW, false, p.dark, p.card) } }
+        v.row("m", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            if c.head { v.rect("h", ui.Box { w: fixed(6.0), h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.accent) }) }) }
+            let hue: ui.Color = if k < g.rows.len() { lane_color(g.rows[k].hue, p.dark) } else { p.muted }
+            for r in 0..std.num.min(c.refs.len(), if w >= 640.0 { 4 } else { 2 }) { ref_pill(m, p, mut v, "r$r", c.refs[r], hue) }
+            v.text_box("t", c.subject, .Fill, .Hug, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+            if c.unpushed { v.row("up", ui.Box { w: fixed(12.0), h: fixed(12.0) }) { mut v => lucide(m, mut v, "i", "circle-arrow-up", 12.0, 12.0, "s"); hint(mut v, "Not pushed yet", 0) } }
+        }
+        if who { v.text_box("a", c.author, fixed(140.0), .Hug, ink(mut v, p.muted, 11.5, ui.FACE_REGULAR)) }
+        if what {
+            v.row("c", ui.Box { w: fixed(96.0), h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                if g.stats.lookup(c.hash) is .Some(s) && s.0 > 0 {
+                    v.row("f", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v => v.text("n", "${s.0}", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)); lucide(m, mut v, "i", "file", 10.0, 10.0, "f") }
+                    if s.1 > 0 { v.text("a", "+${s.1}", ink(mut v, p.success, 11.0, ui.FACE_REGULAR)) }
+                    if s.2 > 0 { v.text("r", "−${s.2}", ink(mut v, p.danger, 11.0, ui.FACE_REGULAR)) }
+                }
+            }
+        }
+        if day { v.text_box("d", c.day, fixed(118.0), .Hug, ink(mut v, p.muted, 11.5, ui.FACE_REGULAR)) }
+        v.text_box("h", c.hash, fixed(64.0), .Hug, ink(mut v, p.faint, 11.0, ui.FACE_MONO))
+    }
+}
+
+priv fn draw_graph_tab(m: Model, p: Palette, t: Tab, g: Graph, pw: f32, ph: f32, mut v: ui.View<Msg>) {
+    let word: str = if g.finding { g.words.value.trim().lower() } else { "" }
+    let picked: Option<u64> = g.place(g.picked)
+    let side: f32 = if picked is .Some(_) { std.num.min(GRAPH_SIDE, pw * 0.5) } else { 0.0 }
+    let w: f32 = pw - side
+    let gw: f32 = std.num.max(lanes_wide(g.lanes), 28.0)
+    v.row("graph", ui.Box { w: fixed(pw), h: fixed(ph), style: v.style(ui.Style { bg: .Some(p.card) }) }) { mut v =>
+        v.col("page", ui.Box { w: fixed(w), h: .Fill }) { mut v =>
+            v.row("bar", ui.Box { h: fixed(GRAPH_BAR - 1.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                lucide(m, mut v, "i", "git-graph", 15.0, 15.0, "i")
+                if w >= 560.0 { v.text("t", "Commit Graph", ink(mut v, p.text, 13.0, ui.FACE_MEDIUM)) }
+                if w >= 680.0 { v.text("n", name_of(m, t.path), ink(mut v, p.faint, 11.5, ui.FACE_REGULAR)) }
+                tracked(mut v, p, "scope", 11.5, p.card_hover, ["This branch", "All branches"], if g.all { 1 } else { 0 }) { k => .Graph(.All(k == 1)) }
+                v.space()
+                if g.finding {
+                    v.row("find", ui.Box { w: fixed(std.num.clamp(w - 420.0, 130.0, 260.0)), h: fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 }, style: v.style(ui.Style { radius: 7.0, border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+                        lucide(m, mut v, "i", "search", 13.0, 13.0, "i")
+                        v.text_field("words", "Search message, author, hash, branch", g.words, ui.FieldSpec { h: fixed(22.0), style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 1.0), bg: .Some(p.card), color: .Some(if g.words.value.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_REGULAR) }) }, { move c => .Graph(.Words(move c)) })
+                        if !word.is_empty() { let n: u64 = 0; for c in g.commits { if Graph.has(c, word) { n += 1 } }; v.text("n", "$n", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+                        icon_button(m, mut v, p, "x", "x", "Close  Esc", 20.0, .Graph(.Find))
+                    }
+                } else { icon_button(m, mut v, p, "look", "search", "Search commits", 24.0, .Graph(.Find)) }
+                if g.loading { v.row("spin", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "s", 13.0, p.icon) } }
+                else { icon_button(m, mut v, p, "again", "refresh-cw", "Refresh", 24.0, .Graph(.Read)) }
+            }
+            v.rect("l1", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+            v.row("head", ui.Box { h: fixed(GRAPH_HEAD - 1.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                let (who, what, day) = graph_columns(w)
+                v.text_box("g", if gw >= 44.0 { "Graph" } else { "" }, fixed(gw), .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                v.text_box("m", "Message", .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                if who { v.text_box("a", "Author", fixed(140.0), .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+                if what { v.text_box("c", "Changes", fixed(96.0), .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+                if day { v.text_box("d", "Date", fixed(118.0), .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+                v.text_box("h", "SHA", fixed(64.0), .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+            }
+            v.rect("l2", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+            let room: f32 = graph_room(ph)
+            if g.commits.is_empty() {
+                v.row("none", ui.Box { h: fixed(48.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => v.text("t", if g.loading { "Reading the history…" } else { "No commits" }, ink(mut v, p.faint, 13.0, ui.FACE_REGULAR)) }
+            } else {
+                let more: bool = g.commits.len() >= g.limit
+                let count: u64 = g.commits.len()
+                let top: u64 = std.num.min((std.num.max(m.graph_scroll, 0.0) / GRAPH_ROW).to_u64(), count)
+                let from: u64 = top.saturating_sub(8)
+                let to: u64 = std.num.min(top + (room / GRAPH_ROW).to_u64() + 18, count)
+                v.scroll("log", ui.Box { w: fixed(w), h: fixed(room), gap: 0.0 }) { mut v =>
+                    if from > 0 { v.spacer("over", .Fill, fixed(from.to_f32() * GRAPH_ROW)) }
+                    for k in from..to { draw_graph_row(m, p, g, k, w, gw, word, mut v) }
+                    if to < count { v.spacer("under", .Fill, fixed((count - to).to_f32() * GRAPH_ROW)) }
+                    if more { v.row("more", ui.Box { h: fixed(GRAPH_ROW + 10.0), align: .Center, justify: .Center }) { mut v => text_button(mut v, p, "b", "Load more", false, !g.loading, .Graph(.More)) } }
+                }
+            }
+        }
+        if picked is .Some(k) { draw_graph_side(m, p, g, k, side, mut v) }
+    }
+}
+
+pub fn graph_room(ph: f32) -> f32 { std.num.max(ph - GRAPH_BAR - GRAPH_HEAD, 20.0) }
+
+priv fn side_label(mut v: ui.View<Msg>, p: Palette, key: str, label: str) { v.row(key, ui.Box { h: fixed(30.0), align: .End, pad: ui.Insets { bottom: 5.0 } }) { mut v => v.text("t", label, ink(mut v, p.faint, 11.0, ui.FACE_MEDIUM)) } }
+
+/// The picked commit: its message, who and when, its hash and parents, and its files.
+priv fn draw_graph_side(m: Model, p: Palette, g: Graph, k: u64, w: f32, mut v: ui.View<Msg>) {
+    let c = g.commits[k]
+    let inner: f32 = w - 33.0
+    let said: str = if g.text.is_empty() { c.subject.clone() } else { g.text.clone() }
+    let title: str = said.split("\n")[0].clone()
+    let body: str = if title.len() < said.len() { said[title.len()..said.len()].trim() } else { "" }
+    v.rect("edge", ui.Box { w: fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+    v.scroll("side", ui.Box { w: fixed(w - 1.0), h: .Fill, gap: 0.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0 }) { mut v =>
+            v.text_box("t", title, fixed(inner - 32.0), .Hug, prose(mut v, p.text, 13.5, ui.FACE_BOLD, 19.0))
+            icon_button(m, mut v, p, "x", "x", "Close  Esc", 24.0, .Graph(.Shut))
+        }
+        if !body.is_empty() { v.col("body", ui.Box { pad: ui.Insets { top: 8.0 } }) { mut v => v.text_box("t", body, fixed(inner), .Hug, prose(mut v, p.muted, 11.5, ui.FACE_REGULAR, 17.5)) } }
+        if !c.refs.is_empty() {
+            let hue: ui.Color = if k < g.rows.len() { lane_color(g.rows[k].hue, p.dark) } else { p.muted }
+            v.col("refs", ui.Box { gap: 4.0, pad: ui.Insets { top: 10.0 } }) { mut v => for i in 0..std.num.min(c.refs.len(), 8) { ref_pill(m, p, mut v, "r$i", c.refs[i], hue) } }
+        }
+        side_label(mut v, p, "la", "Author")
+        v.col("who", ui.Box { gap: 6.0 }) { mut v =>
+            v.text("a", c.author, ink(mut v, p.text, 11.5, ui.FACE_REGULAR))
+            if !c.mail.is_empty() { v.text_box("m", c.mail, .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+            v.text("w", "${c.day} · ${c.when}", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+        }
+        side_label(mut v, p, "lc", "Commit")
+        v.row("hash", ui.Box { h: fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("t", c.whole, .Fill, .Hug, ink(mut v, p.text, 11.0, ui.FACE_MONO))
+            icon_button(m, mut v, p, "copy", "copy", "Copy hash", 24.0, .Graph(.Copy(c.whole.clone())))
+        }
+        if !c.parents.is_empty() {
+            side_label(mut v, p, "lp", if c.parents.len() > 1 { "Parents · merge" } else { "Parent" })
+            v.row("parents", ui.Box { gap: 4.0 }) { mut v =>
+                for i in 0..std.num.min(c.parents.len(), 4) {
+                    let par: str = c.parents[i].clone()
+                    v.row("p$i", ui.Box { w: .Hug, h: fixed(19.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(p.card_hover), hover_bg: .Some(p.card_press) }) }) { mut v =>
+                        v.on_click(.Graph(.Pick("^$par")))
+                        v.describe_label("Select this parent")
+                        v.text("t", par, ink(mut v, p.text, 11.0, ui.FACE_MONO))
+                        hint(mut v, "Select this parent", 0)
+                    }
+                }
+            }
+        }
+        v.row("lf", ui.Box { h: fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets { top: 10.0 } }) { mut v =>
+            v.text_box("t", if g.files.is_empty() { "Files" } else { "${plural(g.files.len(), "file")} changed" }, .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_MEDIUM))
+            text_button(mut v, p, "all", "Open changes", false, true, .CommitDo { what: "show", hash: c.hash.clone() })
+        }
+        for i in 0..std.num.min(g.files.len(), 200) {
+            let f = g.files[i]
+            let dir: str = parent_of(f.path)
+            v.row("f$i", ui.Box { h: fixed(24.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.card_hover) }) }) { mut v =>
+                v.on_click(.CommitFile { hash: c.hash.clone(), path: f.path.clone() })
+                v.describe_label(f.path)
+                v.text_box("s", f.status, fixed(12.0), .Hug, ink(mut v, if f.status == "A" { p.success } else if f.status == "D" { p.danger } else { p.accent }, 10.5, ui.FACE_BOLD))
+                let name: str = base_name(f.path)
+                v.text_box("n", name, fixed(std.num.min(v.measure_text(name, ui.Font.sized(11.5, ui.FACE_REGULAR)) + 1.0, 170.0)), .Hug, ink(mut v, if f.status == "D" { p.muted } else { p.text }, 11.5, ui.FACE_REGULAR))
+                if !dir.is_empty() && dir != "/" && dir != f.path { v.text_box("d", dir, .Fill, .Hug, ink(mut v, p.faint, 10.5, ui.FACE_REGULAR)) }
+                hint(mut v, f.path, 0)
+            }
+        }
+        if g.files.len() > 200 { v.text("rest", "${g.files.len() - 200} more files", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+    }
+}

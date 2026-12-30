@@ -1,0 +1,18 @@
+namespace parcel
+
+test "what comes together goes out as one, and the same words once a minute" {
+    let n = Notes {}
+    let s: u64 = 1_000_000_000
+    assert n.add(Note { tab: 1, done: false, title: "A", body: "Claude: Which?" }, s)
+    assert n.add(Note { tab: 2, done: false, title: "B", body: "Claude: Sure?" }, s)
+    assert n.add(Note { tab: 3, done: true, title: "C", body: "Codex finished" }, s)
+    assert !n.add(Note { tab: 1, done: false, title: "A", body: "Claude: Which?" }, 5 * s)
+    assert n.due(s + 1).is_empty()
+    let out = n.due(3 * s)
+    assert out.len() == 2
+    assert out[0].title == "2 agents need you" && out[0].body == "Claude: Which?\nClaude: Sure?" && out[0].tab == 1
+    assert out[1].title == "C" && out[1].body == "Codex finished"
+    assert n.due(9 * s).is_empty()
+    assert n.add(Note { tab: 1, done: false, title: "A", body: "Claude: Another?" }, 10 * s)
+    assert n.add(Note { tab: 2, done: false, title: "B", body: "Claude: Sure?" }, 70 * s)
+}

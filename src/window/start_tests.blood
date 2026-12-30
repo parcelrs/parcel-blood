@@ -1,0 +1,27 @@
+namespace parcel
+
+test "a project's line on the dashboard" {
+    let d = parse_dash("/p/a\x1f## main...origin/main [ahead 2, behind 1]\x1f3\x1f1\x1f4\x1ffirst\x1fsecond\x1d/p/b\x1f\x1f0\x1f0\x1f0\x1d")
+    assert d.len() == 2
+    assert d[0].branch == "main" && d[0].changes == 3 && d[0].conflicts == 1 && d[0].ahead == 2 && d[0].behind == 1
+    assert d[0].todos == 4 && d[0].first.len() == 2 && d[0].first[1] == "second"
+    assert d[1].branch.is_empty() && d[1].todos == 0
+}
+
+test "runs read newest first" {
+    let r = parse_runs(r#"{"run_history":[{"dir":"/a","label":"Dev","started":10,"code":1,"deploy":false},{"dir":"/a","label":"Deploy","started":20,"code":0,"deploy":true},{"dir":"/b","label":"Deploy","started":30,"code":null,"deploy":true}]}"#)
+    assert r.len() == 3 && r[0].dir == "/b" && r[0].code == -1 && r[1].code == 0 && r[1].deploy && r[2].started == 10
+}
+
+test "days between dates" {
+    assert day_number("1970-01-01") == .Some(0)
+    assert day_number("2026-12-30") == .Some(20817)
+    assert (day_number("2024-03-01") ?? 0) - (day_number("2024-02-28") ?? 0) == 2
+    assert day_number("soon") is .None
+}
+
+test "a newer version is one that counts higher" {
+    assert newer("1.0.70", "1.0.8") && !newer("1.0.1", "1.0.1") && newer("2.0", "1.9.9") && !newer("0.46.0", "0.46.1")
+    let u = parse_updates("codex\x1fCodex\x1f0.46.0\x1f0.47.0\x1fnpm i\x1dclaude\x1fClaude Code\x1f2.0.1\x1f2.0.1\x1fclaude update\x1d")
+    assert u.len() == 1 && u[0].key == "codex" && u[0].latest == "0.47.0"
+}

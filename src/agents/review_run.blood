@@ -1,0 +1,302 @@
+/// The work behind a second opinion: the reviewer's tab started beside the agent's, turns waited for, what was said read
+/// from the agents' own logs, and the next message typed.
+namespace parcel
+
+/// Time for the last answer to reach the log after the agent says it is done.
+priv const SETTLE_NS: u64 = 700_000_000
+
+/// Types a message into an agent and sends it.
+priv fn send_words(mut side: Side, id: u64, text: str, now: u64) {
+    let at: u64 = now
+    for t in side.typing { if t.1 == id { at = std.num.max(at, t.0 + 200_000_000) } }
+    side.typing.push((at, id, text.clone()))
+    // A long text is still being taken in; a Return too soon would be part of it.
+    side.typing.push((at + 150_000_000 + std.num.min(text.len() / 8, 900) * 1_000_000, id, "\r"))
+    side.typing.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+}
+
+/// The last turn of the conversation in a tab: what was asked, and what was said.
+priv fn turn_of(m: Model, i: u64, heads: Vec<str>) -> (str, str) needs { std.sys.Fs } {
+    if m.tabs[i].agent.quiet() { return quiet_turn(m, i, heads) }
+    let codex: bool = m.tabs[i].agent == .Codex
+    let file: str = if codex { m.tabs[i].live_file.clone() } else { claude_file(m.home, m.tabs[i].session) }
+    if !codex && file.is_empty() { file = claude_file(m.home, m.tabs[i].origin) }
+    if file.is_empty() { return ("", "") }
+    let (text, _) = read_from(file, 0, 1_000_000)
+    last_turn(text, codex)
+}
+
+/// The same for one that says nothing about itself: from its conversation where that can be read, else from its screen.
+priv fn quiet_turn(m: Model, i: u64, heads: Vec<str>) -> (str, str) needs { std.sys.Fs } {
+    let turns: (str, str) = ("", "")
+    if m.tabs[i].agent == .Copilot && !m.tabs[i].session.is_empty() {
+        let (text, _) = read_from("${m.home}/.copilot/session-state/${m.tabs[i].session}/events.jsonl", 0, 1_000_000)
+        let c = Chat {}
+        c.feed_copilot(text)
+        turns = last_said(c)
+    } else if reads_book(m.tabs[i]) && m.tabs[i].chat.file == "book:${m.tabs[i].session}" { turns = last_said(m.tabs[i].chat) }
+    if !turns.1.is_empty() { return turns }
+    if m.tabs[i].asleep { return ("", "") }
+    ("", after_prompt(vt.format_terminal_plain(m.tabs[i].pane.term, 80), heads))
+}
+
+priv fn is_free(m: Model, i: u64, now: u64) -> bool {
+    if m.tabs[i].exited || m.tabs[i].asleep || m.tabs[i].busy(now) { return false }
+    if m.tabs[i].agent.quiet() { return now.saturating_sub(m.tabs[i].last_out_ns) >= HUSH_NS && !m.tabs[i].asks_now() }
+    m.tabs[i].live == DONE
+}
+
+/// Turns of the agents that don't tell, for the tabs a second opinion is about.
+priv fn count_turns(mut m: Model, now: u64) {
+    for r in 0..m.reviews.len() {
+        for id in [m.reviews[r].source, m.reviews[r].reviewer] {
+            let .Some(i) = m.index_of(id) else { continue }
+            if !m.tabs[i].agent.quiet() || m.tabs[i].asleep || m.tabs[i].exited { continue }
+            let asks: bool = m.tabs[i].asks_now()
+            if m.tabs[i].hums(asks, now) && reads_book(m.tabs[i]) { m.tabs[i].want_book = true }
+        }
+    }
+}
+
+/// Looked at again after a moment: more often for one whose words are read off its screen, which may still go on.
+priv fn tries_of(t: Tab) -> u64 { if t.agent.quiet() { 12 } else { 4 } }
+
+priv fn look_at_work(mut m: Model, mut side: Side, k: u64) {
+    m.reviews[k].facts = ""
+    m.reviews[k].told = false
+    let .Some(i) = m.index_of(m.reviews[k].source) else { return }
+    let cwd: str = if m.tabs[i].cwd.is_empty() { project_path(m.tabs[i].path) } else { m.tabs[i].cwd.clone() }
+    side.tasks.push(("review", "$cwd\x1f${m.reviews[k].source}"))
+}
+
+/// Says how it went: on the window when one of its tabs is in front, else as a notification.
+priv fn tell_review(mut m: Model, mut side: Side, k: u64, tab: u64, body: str, now: u64) {
+    let front: u64 = match m.active() { .Some(i) => m.tabs[i].id, .None => 0 }
+    let seen: bool = front == m.reviews[k].source || front == m.reviews[k].reviewer
+    if seen { say(mut m, body, false, now) }
+    if seen && m.focused || !m.prefs.on("notify_done") { return }
+    let title: str = match m.index_of(m.reviews[k].source) { .Some(i) => m.tabs[i].title.clone(), .None => "Second opinion" }
+    let _ = side.notes.add(Note { tab, done: true, title, body: body.clone() }, now)
+}
+
+priv fn review_waits(mut m: Model, mut side: Side, k: u64, whom: str, why: str, now: u64) {
+    m.reviews[k].stage = .Ready
+    m.reviews[k].auto = false
+    let who: str = m.reviews[k].agent.full()
+    let to: u64 = m.reviews[k].reviewer
+    tell_review(mut m, mut side, k, to, if why.is_empty() { "$who's second opinion on $whom's work is ready" } else { "$who's review is ready; $why" }, now)
+}
+
+/// Starts the reviewer in a tab right after the agent's, or asks the one there already is. The person stays where they are.
+priv fn start_reviewer(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, k: u64, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let .Some(i) = m.index_of(m.reviews[k].source) else { return }
+    let agent: Agent = m.reviews[k].agent
+    let (asked, said) = turn_of(m, i, source_heads())
+    let prompt: str = review_prompt(m.tabs[i].agent.full(), asked, said, m.reviews[k].facts)
+    let id: u64 = 0
+    for r in m.reviews {
+        if r.stage != .Over || r.source != m.reviews[k].source || r.agent != agent { continue }
+        if m.index_of(r.reviewer) is .Some(at) { if is_free(m, at, now) { id = r.reviewer } }
+    }
+    if id == 0 {
+        id = next
+        next += 1
+        let path: str = m.tabs[i].path.clone()
+        let cwd: str = m.tabs[i].cwd.clone()
+        // Codex can be held to reading: it may run `git diff` and nothing that writes.
+        let flags: str = if agent == .Codex { " --sandbox read-only --ask-for-approval never" } else { "" }
+        let t = Tab { id, path, title: "Second opinion", agent, cwd, flags, first: prompt, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) }
+        let _ = try m.tabs.insert(i + 1, move t)
+        wake_tab(mut m, mut ss, sh, fonts, i + 1, now)
+        m.reviews[k].turns = 0
+    } else {
+        if m.index_of(id) is .Some(at) { m.reviews[k].turns = m.tabs[at].turns }
+        send_words(mut side, id, prompt, now)
+    }
+    m.reviews[k].reviewer = id
+    m.reviews[k].stage = .Asked
+    m.reviews[k].since_ns = now
+    m.dirty = true
+}
+
+/// One of the two is asked, and its turn waited for.
+priv fn hand_over(mut m: Model, mut side: Side, k: u64, i: u64, stage: ReviewStage, now: u64) {
+    let text: str = m.reviews[k].pending.clone()
+    m.reviews[k].pending = ""
+    m.reviews[k].stage = stage
+    m.reviews[k].turns = m.tabs[i].turns
+    m.reviews[k].since_ns = now
+    m.reviews[k].stalled = false
+    send_words(mut side, m.tabs[i].id, text, now)
+}
+
+/// Gives the review back once the work was stamped, or when the agent is free.
+priv fn give_back(mut m: Model, mut side: Side, k: u64, i: u64, now: u64) {
+    if !is_free(m, i, now) { m.reviews[k].stage = .Queued; return }
+    if m.reviews[k].auto { m.reviews[k].stage = .Stamping; look_at_work(mut m, mut side, k) } else { hand_over(mut m, mut side, k, i, .Over, now) }
+}
+
+priv fn look_at_reviews(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    if m.reviews.is_empty() || now.saturating_sub(side.review_ns) < 250_000_000 { return }
+    side.review_ns = now
+    count_turns(mut m, now)
+    let gone: str = ""
+    let k: u64 = 0
+    while k < m.reviews.len() {
+        let stage: ReviewStage = m.reviews[k].stage
+        let si: Option<u64> = m.index_of(m.reviews[k].source)
+        let ri: Option<u64> = if stage == .Gathering { .None } else { m.index_of(m.reviews[k].reviewer) }
+        let who: str = m.reviews[k].agent.full()
+        let .Some(s) = si else {
+            if stage != .Over && m.reviews[k].auto { gone = "The agent's tab is closed; the second opinion stopped" }
+            let _ = m.reviews.try_remove(k)
+            continue
+        }
+        let whom: str = m.tabs[s].agent.full()
+        if stage == .Gathering {
+            if m.reviews[k].told { start_reviewer(mut m, mut side, mut ss, sh, fonts, mut next, k, now) }
+            k += 1
+            continue
+        }
+        let .Some(r) = ri else {
+            if stage != .Over { gone = "$who's tab is closed; the second opinion stopped" }
+            let _ = m.reviews.try_remove(k)
+            m.dirty = true
+            continue
+        }
+        // Whoever writes to one of the two takes it from here.
+        let taken: bool = std.num.max(m.tabs[s].typed_ns, m.tabs[r].typed_ns) > m.reviews[k].since_ns
+        let was: ReviewStage = stage
+        match stage {
+            .Asked => if m.tabs[r].exited { m.reviews[k].stage = .Over } else if m.tabs[r].turns > m.reviews[k].turns {
+                m.reviews[k].stage = .Reading
+                m.reviews[k].due_ns = now + SETTLE_NS
+                m.reviews[k].tries = 0
+            } else if taken && is_free(m, r, now) && m.tabs[r].turns >= m.reviews[k].turns && now - m.tabs[r].typed_ns > 2_000_000_000 { review_waits(mut m, mut side, k, whom, "", now) }
+            .Reading => if now >= m.reviews[k].due_ns && m.tabs[r].want_book && m.reviews[k].tries < tries_of(m.tabs[r]) { m.reviews[k].tries += 1; m.reviews[k].due_ns = now + SETTLE_NS } else if now >= m.reviews[k].due_ns {
+                let (_, said) = turn_of(m, r, reviewer_heads())
+                let v = verdict(said)
+                if v.0 == .None && m.tabs[r].agent.quiet() && !is_free(m, r, now) { m.reviews[k].stage = .Asked; m.reviews[k].turns = m.tabs[r].turns }
+                else if v.0 == .None && m.reviews[k].tries < tries_of(m.tabs[r]) { m.reviews[k].tries += 1; m.reviews[k].due_ns = now + SETTLE_NS }
+                else if v.0 == .None { review_waits(mut m, mut side, k, whom, "it didn't end with a verdict, so it waits for you", now) }
+                else if !m.reviews[k].auto || taken { review_waits(mut m, mut side, k, whom, "", now) }
+                else if v.0 == .Ok {
+                    m.reviews[k].stage = .Over
+                    let n: u64 = m.reviews[k].round
+                    let to: u64 = m.reviews[k].source
+                    tell_review(mut m, mut side, k, to, if n == 1 { "$who reviewed $whom's work and found nothing to fix" } else { "$who and $whom agreed after $n rounds" }, now)
+                } else {
+                    m.reviews[k].open = v.1.clone()
+                    m.reviews[k].pending = handback_prompt(who, said)
+                    let n: u64 = m.reviews[k].round
+                    if n >= m.reviews[k].rounds {
+                        m.reviews[k].stage = .Undecided
+                        m.reviews[k].stalled = false
+                        let first: str = gist(said)
+                        let to: u64 = m.reviews[k].source
+                        tell_review(mut m, mut side, k, to, "After $n ${if n == 1 { "round" } else { "rounds" }} $who still sees ${problems(v.1)} in $whom's work. Your call${if first.is_empty() { "." } else { ": $first" }}", now)
+                    } else { give_back(mut m, mut side, k, s, now) }
+                }
+            }
+            .Queued => if m.tabs[s].exited { m.reviews[k].stage = .Over } else if is_free(m, s, now) { give_back(mut m, mut side, k, s, now) }
+            .Stamping => if m.reviews[k].told {
+                m.reviews[k].stamp = stamp_in(m.reviews[k].facts)
+                if taken { m.reviews[k].stage = .Over; m.reviews[k].auto = false }
+                else if !is_free(m, s, now) { m.reviews[k].stage = .Queued }
+                else { hand_over(mut m, mut side, k, s, .Fixing, now) }
+            }
+            .Fixing => if m.tabs[s].exited || taken && is_free(m, s, now) { m.reviews[k].stage = .Over; m.reviews[k].auto = false }
+                else if m.tabs[s].turns > m.reviews[k].turns {
+                    m.reviews[k].stage = .Relaying
+                    m.reviews[k].due_ns = now + SETTLE_NS
+                    m.reviews[k].tries = 0
+                    look_at_work(mut m, mut side, k)
+                }
+            .Relaying => if m.reviews[k].told && now >= m.reviews[k].due_ns {
+                let (_, said) = turn_of(m, s, source_heads())
+                if (said.is_empty() || m.tabs[s].want_book) && m.reviews[k].tries < tries_of(m.tabs[s]) { m.reviews[k].tries += 1; m.reviews[k].due_ns = now + SETTLE_NS }
+                else if taken || !m.reviews[k].auto { m.reviews[k].stage = .Over; m.reviews[k].auto = false }
+                else {
+                    m.reviews[k].pending = recheck_prompt(whom, said)
+                    let stamp: str = stamp_in(m.reviews[k].facts)
+                    let same: bool = !stamp.is_empty() && stamp == m.reviews[k].stamp
+                    if same || !is_free(m, r, now) {
+                        m.reviews[k].stage = .Undecided
+                        m.reviews[k].stalled = true
+                        let first: str = gist(said)
+                        let to: u64 = m.reviews[k].source
+                        tell_review(mut m, mut side, k, to, if same { "$whom changed nothing and $who still sees ${problems(m.reviews[k].open)}. Your call${if first.is_empty() { "." } else { " ($whom: $first)" }}" } else { "$whom answered the review; $who is busy, so its answer waits for you" }, now)
+                    } else {
+                        m.reviews[k].round += 1
+                        hand_over(mut m, mut side, k, r, .Asked, now)
+                    }
+                }
+            }
+            _ => {}
+        }
+        if m.reviews[k].stage != was { m.dirty = true }
+        k += 1
+    }
+    if !gone.is_empty() { say(mut m, gone, false, now) }
+}
+
+/// What the person does with one.
+priv fn do_review(mut m: Model, mut side: Side, what: Rev, now: u64) needs { std.sys.Fs } {
+    m.dirty = true
+    match what {
+        .Menu(_) => {}
+        .Ask { id, agent } => if m.index_of(id) is .Some(i) {
+            if !m.can_review(m.tabs[i]) { return }
+            m.prefs.put("review_agent", agent_name(agent))
+            m.reviews.push(Review { source: id, agent, rounds: std.num.clamp(m.prefs.number("review_rounds").to_i64(), 1, 10).to_u64(), since_ns: now })
+            look_at_work(mut m, mut side, m.reviews.len() - 1)
+        }
+        .Send(id) => if m.review_of(id) is .Some(k) {
+            let .Some(s) = m.index_of(m.reviews[k].source) else { return }
+            let .Some(r) = m.index_of(m.reviews[k].reviewer) else { return }
+            if m.reviews[k].stage != .Ready { return }
+            if m.tabs[s].exited { say(mut m, "${m.tabs[s].agent.full()} isn't running any more", false, now); return }
+            let (_, said) = turn_of(m, r, reviewer_heads())
+            if said.is_empty() { say(mut m, "${m.reviews[k].agent.full()} hasn't said anything yet", false, now); return }
+            m.reviews[k].pending = handback_prompt(m.reviews[k].agent.full(), said)
+            m.reviews[k].auto = false
+            give_back(mut m, mut side, k, s, now)
+            // Whoever hands it over follows it. An agent not started since the restart starts, and gets it then.
+            if m.reviews[k].stage == .Over { m.queue.push(.Select(id)) } else if m.tabs[s].asleep { let to: u64 = m.tabs[s].id; m.queue.push(.Select(to)) }
+        }
+        .Stop(id) => if m.review_of(id) is .Some(k) {
+            m.reviews[k].auto = false
+            match m.reviews[k].stage {
+                .Stamping | .Fixing | .Relaying | .Undecided => { m.reviews[k].stage = .Over; m.reviews[k].pending = "" }
+                .Queued | .Reading => { m.reviews[k].stage = .Ready; m.reviews[k].pending = "" }
+                _ => {}
+            }
+        }
+        .Drop(id) => if m.review_of(id) is .Some(k) {
+            m.reviews[k].stage = if m.reviews[k].stage == .Queued && !m.reviews[k].auto { ReviewStage.Ready } else { ReviewStage.Over }
+            m.reviews[k].auto = false
+            m.reviews[k].pending = ""
+        }
+        .More(id) => if m.review_of(id) is .Some(k) {
+            if m.reviews[k].stage != .Undecided { return }
+            let .Some(s) = m.index_of(m.reviews[k].source) else { return }
+            let .Some(r) = m.index_of(m.reviews[k].reviewer) else { return }
+            m.reviews[k].since_ns = now
+            if m.reviews[k].stalled {
+                if !is_free(m, r, now) { say(mut m, "${m.reviews[k].agent.full()} is busy; try again when it's free", false, now); return }
+                m.reviews[k].auto = true
+                m.reviews[k].round += 1
+                m.reviews[k].rounds = std.num.max(m.reviews[k].rounds, m.reviews[k].round)
+                hand_over(mut m, mut side, k, r, .Asked, now)
+            } else {
+                m.reviews[k].auto = true
+                m.reviews[k].rounds = std.num.max(m.reviews[k].rounds, m.reviews[k].round + 1)
+                give_back(mut m, mut side, k, s, now)
+            }
+        }
+    }
+}

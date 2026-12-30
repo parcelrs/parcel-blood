@@ -1,0 +1,579 @@
+/// The work behind the phone: keeps the link to the relay, tells the phone what the agents do, and does what it asks. The key
+/// is this app's own, in a file only this user can read; it is never written anywhere else and never sent.
+namespace parcel
+
+/// The link itself (native/phone.c).
+extern service Line {
+    fn open(url: [u8]) -> i32 = "parcel_link_open"
+    fn close() = "parcel_link_close"
+    fn send(as_text: i32, data: [u8]) = "parcel_link_send"
+    fn ping() = "parcel_link_ping"
+    fn due() -> u64 = "parcel_link_due"
+    fn next(mut out: [u8]) -> u64 = "parcel_link_next"
+    fn qr(text: [u8], mut out: [u8]) -> u64 = "parcel_qr"
+}
+
+/// `at` is the address the link was opened for; `last`, `screen` and `said` are what the phone was told last; `talk` is the
+/// conversation it looks at, read beside the tab's own; `jobs` git commands still to run: project, what, words.
+pub struct PhoneWork {
+    file: str = "", key: Vec<u8> = [], at: str = "", up: bool = false, opened_ns: u64 = 0, retry_ns: u64 = 0, pause: u64 = 2, ping_ns: u64 = 0, heard_ns: u64 = 0, next_ns: u64 = 0
+    last: str = "", waiting: Vec<str> = [], known: bool = false, used: Map<u64, (u64, u64)> = Map.new(), icons_sent: Vec<str> = [], icons: Map<str, str> = Map.new()
+    watch: str = "", most: u64 = 60, screen: Vec<str> = [], talk: Chat = Chat {}, said: str = "", told: bool = false
+    look: Quiet, hub: Quiet, op: Quiet, jobs: Vec<(str, str, str)> = []
+    root: str = "", until_ns: u64 = 0, asked: bool = false, git: Option<Git> = Option.None, trees: Vec<PhTree> = [], web: str = "", page: str = ""
+    login: bool = false, news: Vec<str> = [], code: str = ""
+}
+
+priv fn PhoneWork.tell(p: PhoneWork, json: str) needs { Line, std.sys.Random } {
+    if !p.up { return }
+    let .Some(nonce) = (try std.sys.Random.bytes(12)).ok() else { return }
+    let frame: Vec<u8> = sealed(p.key.view_of(), nonce.view_of(), std.bytes.of_str(json).view_of())
+    if !frame.is_empty() { Line.send(0, frame.view_of()) }
+}
+
+priv fn PhoneWork.hush(mut p: PhoneWork) needs { Line } {
+    Line.close()
+    p.at = ""
+    p.up = false
+}
+
+/// Everything is told again.
+priv fn PhoneWork.afresh(mut p: PhoneWork) {
+    p.last = ""
+    p.waiting = []
+    p.known = false
+    p.icons_sent = []
+    p.screen = []
+    p.said = ""
+    p.told = false
+    p.next_ns = 0
+}
+
+/// The key of the phone paired before.
+priv fn load_phone(mut m: Model, mut side: Side) needs { std.sys.Fs } {
+    if side.phone.file.is_empty() { return }
+    side.phone.key = key_from((try std.sys.Fs.read_text(side.phone.file)).ok() ?? "")
+    m.phone.paired = !side.phone.key.is_empty()
+}
+
+priv fn new_key(mut side: Side) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let .Some(key) = (try std.sys.Random.bytes(32)).ok() else { return false }
+    if !side.phone.file.is_empty() {
+        let text: str = std.enc.base64_str(key.view_of(), .UrlNoPad)
+        let _ = try std.sys.Fs.remove(side.phone.file)
+        let kept: Result<(), std.sys.IoError> = try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(side.phone.file), .CreateNew, 0o600u32)?
+            let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())? }
+            std.sys.Fs.close(move fd)?
+            wrote?
+        }
+        if kept is .Err(_) { return false }
+    }
+    side.phone.key = move key
+    true
+}
+
+priv fn do_phone(mut m: Model, mut side: Side, mut sh: ui.Window, act: PhoneDo, now: u64) needs { Line, ui.WindowHost, std.sys.Fs, std.sys.Random } {
+    m.dirty = true
+    match act {
+        .Moved => { side.phone.pause = 2; side.phone.retry_ns = now + 1_200_000_000; if side.phone.up || !side.phone.at.is_empty() { side.phone.hush(); m.phone.online = false }; m.phone.error = ""; draw_code(mut m, mut side, mut sh) }
+        .Code => {
+            if side.phone.key.is_empty() {
+                if !new_key(mut side) { say(mut m, "Couldn't keep the key, so nothing was paired", true, now); return }
+                m.phone.paired = true
+                side.phone.retry_ns = 0
+            }
+            m.phone.qr = !m.phone.qr
+            draw_code(mut m, mut side, mut sh)
+        }
+        .Forget => {
+            side.phone.hush()
+            side.phone.key = []
+            side.phone.afresh()
+            if !side.phone.file.is_empty() {
+                let _ = try std.sys.Fs.remove(side.phone.file)
+                if (try std.sys.Fs.exists(side.phone.file)).ok() ?? false { say(mut m, "The key's file couldn't be deleted: ${side.phone.file}", true, now) }
+            }
+            m.phone.paired = false
+            m.phone.online = false
+            m.phone.qr = false
+            m.phone.error = ""
+        }
+        .Copy => if !side.phone.key.is_empty() { let link: str = pair_link(m.prefs.text("relay_url"), side.phone.key.view_of()); m.queue.push(.CopyIt { text: link, say: "Link copied" }) }
+    }
+}
+
+/// A colour as a picture has it: the window's own are linear.
+priv fn bytes_of(c: ui.Color) -> (u8, u8, u8) { (byte_of(c.r), byte_of(c.g), byte_of(c.b)) }
+priv fn byte_of(x: f32) -> u8 {
+    let l: f64 = std.num.clamp(x.to_f64(), 0.0, 1.0)
+    let s: f64 = if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f64.pow(l, 1.0 / 2.4) - 0.055 }
+    (s * 255.0 + 0.5).to_u8()
+}
+
+/// The code as a picture in the colours of the theme, made again when they or the address change.
+priv fn draw_code(mut m: Model, mut side: Side, mut sh: ui.Window) needs { Line, ui.WindowHost } {
+    if !m.phone.qr || side.phone.key.is_empty() { return }
+    let link: str = pair_link(m.prefs.text("relay_url"), side.phone.key.view_of())
+    let want: str = "${m.dark}$link"
+    if side.phone.code == want { return }
+    side.phone.code = want
+    let room: Vec<u8> = Vec.filled(40_000, 0u8)
+    let n: u64 = Line.qr(std.bytes.of_str(link).view_of(), mut room)
+    m.phone.side = n
+    if n == 0 { return }
+    let p = palette(m.dark, m.clear)
+    let (ink_c, ground) = (bytes_of(p.text), bytes_of(p.card))
+    let px: Vec<u8> = []
+    // Four dots to a square, so its edges stay sharp.
+    for y in 0..n * 4 { for x in 0..n * 4 { let c = if room[y / 4 * n + x / 4] == 1u8 { ink_c } else { ground }; px.push(c.0); px.push(c.1); px.push(c.2); px.push(255u8) } }
+    upload(mut m, mut sh, "phone code", px.view_of(), n * 4, n * 4)
+}
+
+/// Keeps the link up, takes in what came over it and tells what changed.
+priv fn look_at_phone(mut m: Model, mut side: Side, mut ss: Vec<Session>, mut sh: ui.Window, fonts: Fonts, mut next: u64, mut rx: std.bytes.Bytes, now: u64)
+    needs { Line, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if m.phone.qr { draw_code(mut m, mut side, mut sh) }
+    if side.phone.key.is_empty() { return }
+    let url: str = socket_of(m.prefs.text("relay_url"), side.phone.key.view_of())
+    if url != side.phone.at {
+        if !side.phone.at.is_empty() { side.phone.hush(); m.phone.online = false; m.dirty = true }
+        if url.is_empty() || now < side.phone.retry_ns { return }
+        side.phone.at = url.clone()
+        side.phone.opened_ns = now
+        side.phone.heard_ns = now
+        if Line.open(std.bytes.of_str(url).view_of()) == 0 { lost(mut m, mut side, "that isn't an address", now) }
+        return
+    }
+    if url.is_empty() { return }
+    while Line.due() > 0 {
+        let room: Vec<u8> = std.Vec.zeroed_u8(Line.due())
+        let n: u64 = Line.next(mut room)
+        if n == 0 { break }
+        side.phone.heard_ns = now
+        let body: [u8] = room.view_of()[1u64..n]
+        match room[0] {
+            // o: open, c: gone, t: the relay's own words, b: the phone's.
+            111u8 => {
+                side.phone.up = true
+                side.phone.pause = 2
+                side.phone.ping_ns = now + 25_000_000_000
+                side.phone.afresh()
+                m.phone.online = true
+                m.phone.error = ""
+                m.dirty = true
+            }
+            99u8 => { let why: str = std.text.from_utf8_lossy(body); lost(mut m, mut side, why, now); return }
+            116u8 => if std.text.from_utf8_lossy(body).contains("\"phone\"") { side.phone.afresh() }
+            98u8 => if unsealed(side.phone.key.view_of(), body) is .Some(text) { let v = line_json(text); hear_phone(mut m, mut side, mut ss, sh, fonts, mut next, v, now) }
+            _ => {}
+        }
+    }
+    if !side.phone.up {
+        if now.saturating_sub(side.phone.opened_ns) > 15_000_000_000 { lost(mut m, mut side, "timed out", now) }
+        return
+    }
+    // A link the relay dropped can look open for long; without a word, not even to a ping, it is made again.
+    if now.saturating_sub(side.phone.heard_ns) > 75_000_000_000 { lost(mut m, mut side, "", now); return }
+    if now >= side.phone.ping_ns { side.phone.ping_ns = now + 25_000_000_000; Line.ping() }
+    run_phone_jobs(mut m, mut side, sh, mut rx, now)
+    if now < side.phone.next_ns { return }
+    side.phone.next_ns = now + 500_000_000
+    tell_state(mut m, mut side)
+    tell_watched(mut m, mut side, ss, now)
+    tell_page(mut m, mut side)
+    let news: Vec<str> = std.mem.replace(mut side.phone.news, [])
+    for t in news { side.phone.tell(note_json(t)) }
+}
+
+priv fn lost(mut m: Model, mut side: Side, why: str, now: u64) needs { Line } {
+    side.phone.hush()
+    side.phone.retry_ns = now + (if why.is_empty() { 1 } else { side.phone.pause }) * 1_000_000_000
+    if !why.is_empty() { side.phone.pause = std.num.min(side.phone.pause * 2, 30) }
+    m.phone.online = false
+    m.phone.error = why.clone()
+    m.dirty = true
+}
+
+/// When there is something to do next.
+priv fn phone_due(m: Model, side: Side, now: u64) -> u64 {
+    let w = side.phone
+    let soon: u64 = std.u64.MAX
+    for s in w.look.run { if s.fired { soon = now + 4_000_000 } }
+    for s in w.hub.run { if s.fired { soon = now + 4_000_000 } }
+    for s in w.op.run { if s.fired { soon = now + 4_000_000 } }
+    if w.key.is_empty() { return soon }
+    if w.up { std.num.min(soon, std.num.max(w.next_ns, now)) } else if w.at.is_empty() && !m.prefs.text("relay_url").trim().is_empty() { std.num.min(soon, std.num.max(w.retry_ns, now + 2_000_000)) } else { soon }
+}
+
+/// The agents, the projects and the accounts, when something of it changed; and a push when one began to wait.
+priv fn tell_state(mut m: Model, mut side: Side) needs { Line, std.sys.Random, std.sys.Fs } {
+    let agents: Vec<PhAgent> = []
+    let waits: Vec<str> = []
+    let fresh: Option<u64> = .None
+    let last_of: Map<str, u64> = Map.new()
+    for i in act_tabs(m) {
+        let t = m.tabs[i]
+        // When it was last in front: as it was remembered, then by this computer's clock.
+        let seen: (u64, u64) = match side.phone.used.lookup(t.id) {
+            .Some(u) => if u.0 == t.used { u } else { (t.used, m.clock.to_u64()) }
+            .None => (t.used, if t.used / 1000 > 1_500_000_000 { t.used / 1000 } else { 0 })
+        }
+        side.phone.used.insert(t.id, seen)
+        let pr = act_project(m, t.path)
+        if seen.1 > (last_of.lookup(pr.path) ?? 0) { last_of.insert(pr.path.clone(), seen.1) }
+        let id: str = phone_id(m, t.id)
+        let state: u64 = act_state(m, t)
+        let title: str = still_title(t.title)
+        if state == 1 { waits.push(id.clone()); if !side.phone.waiting.contains(id) && fresh is .None { fresh = .Some(agents.len()) } }
+        agents.push(PhAgent { id, project: pr.name.clone(), title, state, agent: agent_name(t.agent), branch: act_branch(m, t, pr), ask: if state == 1 && !t.ask.is_empty() { .Some(t.ask.clone()) } else { .None }, used: seen.1, review: opinion_of(m, t) })
+    }
+    let projects: Vec<PhProject> = []
+    let had: Vec<str> = []
+    let icons: Map<str, str> = Map.new()
+    let made: bool = false
+    for w in 0..m.workspaces.len() {
+        for pr in m.workspaces[w].projects {
+            if had.contains(pr.path) { continue }
+            had.push(pr.path.clone())
+            // The first workspace holds every project; its own is the one that says something.
+            let place: str = m.workspaces[w].name.clone()
+            for k in 1..m.workspaces.len() { if m.workspaces[k].projects.any({ x => x.path == pr.path }) { place = m.workspaces[k].name.clone(); break } }
+            projects.push(PhProject { root: pr.path.clone(), name: pr.name.clone(), workspace: place, order: projects.len(), used: std.num.max(pr.used, last_of.lookup(pr.path) ?? 0) })
+            if pr.icon.is_empty() || side.phone.icons_sent.contains(pr.path) { continue }
+            if !side.phone.icons.contains(pr.icon) {
+                // One at a time, so a big picture never holds up the window for long.
+                if made { continue }
+                made = true
+                side.phone.icons.insert(pr.icon.clone(), small_icon(pr.icon))
+            }
+            let icon: str = side.phone.icons.lookup(pr.icon) ?? ""
+            side.phone.icons_sent.push(pr.path.clone())
+            if !icon.is_empty() { icons.insert(pr.path.clone(), icon) }
+        }
+    }
+    if made { side.phone.next_ns = 0 }
+    projects.sort_by { a, b => b.used.cmp(a.used) }
+    if !icons.is_empty() { side.phone.tell(std.json.encode(PhIcons { t: "icons", icons: move icons })) }
+    let tools: Vec<str> = []
+    for a in m.kinds() { tools.push(agent_name(a)) }
+    let spaces: Vec<str> = []
+    for w in m.workspaces { spaces.push(w.name.clone()) }
+    let accounts: Vec<PhTool> = []
+    for a in m.spend.accounts {
+        let saved: Vec<PhLogin> = []
+        let profile: str = ""
+        for l in a.saved {
+            if l.active { profile = l.profile.clone() }
+            saved.push(PhLogin { profile: l.profile.clone(), account: l.account.clone(), active: l.active, usage: match l.quota { .Some(q) => .Some(usage_of(q)), .None => .None }, as_of: if l.as_of > 0 { .Some(l.as_of) } else { .None }, needs_login: l.needs_login, problem: if l.why.is_empty() { .None } else { .Some(l.why.clone()) } })
+        }
+        accounts.push(PhTool { tool: a.tool.clone(), title: kind_named(a.tool).full(), logged_in: !a.account.is_empty(), account: a.account.clone(), profile, usage: match a.quota { .Some(q) => .Some(usage_of(q)), .None => .None }, saved: move saved })
+    }
+    let awake = PhAwake { on: m.prefs.on("keep_awake"), holding: m.awake.holding, ready: m.awake.ready }
+    let push: str = ""
+    if side.phone.known && fresh is .Some(at) {
+        let a = agents[at]
+        let who: str = kind_named(a.agent).full()
+        let body: str = match a.ask { .Some(ask) => "$who: $ask", .None => "$who is waiting for you" }
+        if (try std.sys.Random.bytes(12)).ok() is .Some(nonce) { push = push_json(side.phone.key.view_of(), nonce.view_of(), waits.len(), a.project, body, a.id) }
+    }
+    let json: str = std.json.encode(PhState { t: "state", agents: move agents, projects: move projects, tools: move tools, workspaces: move spaces, accounts: move accounts, switching: if m.spend.going.is_empty() { .None } else { .Some(m.spend.going.clone()) }, awake })
+    // The relay sends the push itself, so it goes to it in the clear, with its words sealed.
+    if !push.is_empty() { Line.send(1, std.bytes.of_str(push).view_of()) }
+    side.phone.waiting = move waits
+    side.phone.known = true
+    if json == side.phone.last { return }
+    side.phone.tell(json)
+    side.phone.last = json
+}
+
+/// A project's picture, small, as the phone takes it; empty when it can't be read.
+priv fn small_icon(path: str) -> str needs { std.sys.Fs } {
+    let img: Option<image.Image> = .None
+    if path.ends_with(".svg") {
+        let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return "" }
+        let .Some(s) = (try svg.render(std.bytes.of_str(text).view_of(), 64, 64)).ok() else { return "" }
+        img = .Some(image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: s.pixels.clone() })
+    } else {
+        let .Some(data) = (try std.sys.Fs.read(path)).ok() else { return "" }
+        img = (try image.decode(data.view_of(), image.Caps.default())).ok()
+    }
+    let .Some(full) = move img else { return "" }
+    if full.w > 64u32 || full.h > 64u32 {
+        let .Some(less) = (try image.resize(full, 64u32, 64u32)).ok() else { return "" }
+        let .Some(png) = (try image.png_encode(less)).ok() else { return "" }
+        return std.enc.base64_str(png.view_of(), .UrlNoPad)
+    }
+    let .Some(png) = (try image.png_encode(full)).ok() else { return "" }
+    std.enc.base64_str(png.view_of(), .UrlNoPad)
+}
+
+/// The screen and the conversation of the agent the phone looks at.
+priv fn tell_watched(mut m: Model, mut side: Side, ss: Vec<Session>, now: u64) needs { Line, std.sys.Random, std.sys.Fs } {
+    if side.phone.watch.is_empty() { return }
+    let id: str = side.phone.watch.clone()
+    let .Some(i) = tab_named(m, id) else { return }
+    let lines: Vec<str> = if m.tabs[i].asleep || session_of(ss, m.tabs[i].id) is .None { [] } else { bare_lines(screen_of(m.tabs[i]), 60) }
+    if lines != side.phone.screen { side.phone.tell(std.json.encode(PhScreen { t: "screen", id: id.clone(), lines: lines.clone() })); side.phone.screen = move lines }
+    let agent: Agent = m.tabs[i].agent
+    let session: str = if m.tabs[i].session.is_empty() { m.tabs[i].origin.clone() } else { m.tabs[i].session.clone() }
+    let turns: Option<Vec<PhTurn>> = .None
+    if agent == .Claude || agent == .Codex || agent == .Copilot {
+        let file: str = if session.is_empty() { "" } else if agent == .Copilot { "${m.home}/.copilot/session-state/$session/events.jsonl" } else if agent == .Codex { m.tabs[i].live_file.clone() } else { claude_file(m.home, m.tabs[i].session) }
+        if agent == .Claude && file.is_empty() { file = claude_file(m.home, m.tabs[i].origin) }
+        if file != side.phone.talk.file { side.phone.talk.restart(file, CHAT_FIRST) }
+        if !file.is_empty() {
+            let from: u64 = side.phone.talk.read
+            let (text, read) = read_from(file, from, side.phone.talk.most)
+            if from == 0 && read > side.phone.talk.most { side.phone.talk.cut = true }
+            side.phone.talk.read = read
+            if !text.is_empty() { if agent == .Copilot { side.phone.talk.feed_copilot(text) } else { side.phone.talk.feed(text, agent == .Codex) } }
+            let list: Vec<PhTurn> = last_turns(side.phone.talk.turns, side.phone.most)
+            let plain: u64 = 0
+            for t in list { if t.role != "tool" { plain += 1 } }
+            // Further back until there is enough to read, at the next look so the window isn't held for long.
+            if side.phone.talk.cut && plain < side.phone.most && side.phone.talk.most < CHAT_MOST { let most: u64 = side.phone.talk.most * 4; side.phone.talk.restart(file, most); side.phone.next_ns = now + 20_000_000 }
+            turns = .Some(move list)
+        }
+    } else if m.tabs[i].can_chat() {
+        // The others' conversations are read beside the window, for the tab itself.
+        if m.tabs[i].asks_now() || !m.tabs[i].busy(now) { m.tabs[i].want_book = true }
+        if m.tabs[i].chat.file == "book:$session" { turns = .Some(last_turns(m.tabs[i].chat.turns, side.phone.most)) }
+    }
+    if turns is .Some(list) {
+        // An empty read of a conversation that had turns is one that missed.
+        if list.is_empty() && !side.phone.said.is_empty() { return }
+        let json: str = std.json.encode(PhChat { t: "chat", id, messages: list.clone(), session: .Some(session) })
+        if json != side.phone.said { side.phone.tell(json); side.phone.said = json }
+        side.phone.told = true
+    } else if !side.phone.told {
+        // Said once, so the phone shows the terminal instead of waiting for a chat that isn't coming.
+        side.phone.told = true
+        side.phone.tell(std.json.encode(PhChat { t: "chat", id, messages: [], session: .None }))
+    }
+}
+
+/// Does what the phone asked.
+priv fn hear_phone(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, v: std.json.Value, now: u64)
+    needs { Line, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let id: str = word_at(v, "id")
+    side.phone.next_ns = 0
+    m.dirty = true
+    match word_at(v, "t") {
+        "hello" => side.phone.afresh()
+        "watch" => { side.phone.watch = id; side.phone.most = 60; side.phone.screen = []; side.phone.said = ""; side.phone.told = false; side.phone.talk = Chat {} }
+        "earlier" => if id == side.phone.watch { side.phone.most = std.num.min(side.phone.most + 100, 5000) }
+        "send" => {
+            let text: str = word_at(v, "text")
+            let ok: bool = send_from_phone(mut m, mut side, mut ss, sh, fonts, id, text, files_from(v), now)
+            side.phone.tell(std.json.encode(PhSent { t: "sent", id, text, ok }))
+        }
+        "key" => {
+            let bytes: str = key_named(word_at(v, "key"))
+            let .Some(i) = tab_named(m, id) else { return }
+            if bytes.is_empty() || m.tabs[i].exited { return }
+            if session_of(ss, m.tabs[i].id) is .Some(k) { let _ = try ss[k].local.send(std.bytes.of_str(bytes).view_of()); m.tabs[i].typed_ns = now }
+        }
+        "close" => if tab_named(m, id) is .Some(i) { let tab: u64 = m.tabs[i].id; m.queue.push(.CloseNow(tab)) }
+        "review" => if tab_named(m, id) is .Some(i) {
+            let tab: u64 = m.tabs[i].id
+            let action: str = word_at(v, "action")
+            if action == "start" { if m.can_review(m.tabs[i]) { let agent: Agent = m.reviewer_for(m.tabs[i].agent); m.queue.push(.Rev(.Ask { id: tab, agent })) }; return }
+            let .Some(k) = m.review_of(tab) else { return }
+            let to: u64 = m.reviews[k].reviewer
+            match action { "send" => m.queue.push(.Rev(.Send(to))), "stop" => m.queue.push(.Rev(.Stop(to))), "dismiss" | "finish" => m.queue.push(.Rev(.Drop(to))), "more" => m.queue.push(.Rev(.More(to))), _ => {} }
+        }
+        "account" => {
+            let (tool, profile): (str, str) = (word_at(v, "tool"), word_at(v, "profile"))
+            // Only one of those the phone was shown.
+            let there: bool = m.spend.accounts.any({ a => a.tool == tool && a.saved.any({ l => l.profile == profile }) })
+            if there && ask_login(mut m, tool, profile) { side.phone.login = true }
+            else { side.phone.tell(note_json("That account isn't known on this Mac yet; try again in a moment")) }
+        }
+        "awake" => {
+            let on: bool = yes_at(v, "on")
+            // Allowing it asks for the Mac's password, so that is done once at the Mac.
+            if on && !m.awake.ready { side.phone.tell(note_json("Set up Keep awake on the Mac first: Parcel Blood › Settings › General › Sleep")); return }
+            m.prefs.put("keep_awake", if on { "true" } else { "false" })
+        }
+        "new" => {
+            let (root, text, agent): (str, str, Agent) = (word_at(v, "root"), word_at(v, "text"), kind_named(word_at(v, "tool")))
+            if !is_project(m, root) || !m.kinds().contains(agent) { return }
+            if text.trim().is_empty() { m.queue.push(.NewAt { path: root, cwd: "", agent }); return }
+            m.queue.push(.Go { path: root, tab: 0 })
+            m.queue.push(.Act(.Ask { text, agent }))
+        }
+        "inspect" => { let root: str = word_at(v, "root"); if is_project(m, root) { inspect(mut m, mut side, root, now) } }
+        "git" => { let (root, action, arg): (str, str, str) = (word_at(v, "root"), word_at(v, "action"), word_at(v, "arg")); if is_project(m, root) { git_from_phone(mut m, mut side, root, action, arg, now) } }
+        _ => {}
+    }
+}
+
+/// A folder of the lists: a project's own or one of its worktrees. Nothing else is ever touched for the phone.
+priv fn is_project(m: Model, root: str) -> bool { !root.is_empty() && m.workspaces.any({ w => w.projects.any({ p => p.path == root || p.trees.any({ t => t.path == root }) }) }) }
+
+/// The files sent with a prompt, kept where the agent can read them.
+priv fn files_from(v: std.json.Value) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let out: Vec<str> = []
+    let null = std.json.Value.Null
+    let list = v.get_view("files") ?? null
+    for i in 0..count(list) {
+        let .Some(f) = list.at_view(i) else { continue }
+        let .Some(data) = (try std.enc.base64_decode_vec(std.bytes.of_str(word_at(f, "data")).view_of(), .Standard)).ok() else { continue }
+        let .Some(id) = (try std.Uuid.v4()).ok() else { continue }
+        let base: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir: str = "${if base.ends_with("/") { base[0u64..(base.len() - 1u64)].clone() } else { base }}/parcel-phone/$id"
+        let file: str = "$dir/${safe_file(word_at(f, "name"))}"
+        let kept: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write(file, data)? }
+        if kept is .Ok(_) { out.push(file) }
+    }
+    out
+}
+
+/// Types a prompt into an agent, starting it when it sleeps. False when it can't take one now.
+priv fn send_from_phone(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, id: str, text: str, files: Vec<str>, now: u64) -> bool
+    needs { Line, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let .Some(i) = tab_named(m, id) else { return false }
+    if m.tabs[i].exited || !m.tabs[i].agent.smart() || text.trim().is_empty() && files.is_empty() { return false }
+    let words: str = ""
+    for f in files { if !is_picture_name(f) { words = "$words@${std.text.replace(f, " ", "\\ ")} " } }
+    words = "$words${text.trim()}"
+    let tab: u64 = m.tabs[i].id
+    if m.tabs[i].asleep {
+        for f in files { if is_picture_name(f) { words = "$words ${std.text.replace(f, " ", "\\ ")}" } }
+        m.tabs[i].first = words
+        wake_tab(mut m, mut ss, sh, fonts, i, now)
+        return !m.tabs[i].exited
+    }
+    side.heard_ns = 0
+    hear(mut m, mut side, now)
+    if m.tabs[i].agent.quiet() { m.tabs[i].chat.fresh = !m.tabs[i].asks_now() }
+    if m.tabs[i].agent == .Codex && m.tabs[i].live == 0 { m.tabs[i].chat.fresh = codex_free(screen_of(m.tabs[i])) }
+    if !m.tabs[i].takes_words(now) {
+        side.phone.tell(note_json(if m.tabs[i].asks_now() { "The agent asks something. Answer that first" } else { "The agent can't take a message yet. Try again in a moment" }))
+        return false
+    }
+    // Each picture alone: that is how an agent knows a path for a picture.
+    let at: u64 = now
+    for f in files { if is_picture_name(f) { side.typing.push((at, tab, std.text.replace(f, " ", "\\ "))); at += 350_000_000 } }
+    send_words(mut side, tab, words, at)
+    m.tabs[i].typed_ns = now
+    true
+}
+
+// ---- a project's page ----
+
+priv fn inspect(mut m: Model, mut side: Side, root: str, now: u64) {
+    if side.phone.root != root { side.phone.git = .None; side.phone.trees = []; side.phone.web = "" }
+    side.phone.root = root.clone()
+    side.phone.asked = true
+    side.phone.page = ""
+    // What was asked about once is kept right for a while; the phone doesn't say when it goes away from the page.
+    side.phone.until_ns = now + 120_000_000_000
+    m.devs.asked_ns = now + 20_000_000_000
+    side.dev.next_ns = 0
+    if !m.apps.contains(root) { let on: bool = side.tasks.any({ t => t.0 == "apps" && t.1 == root }); if !on { side.tasks.push(("apps", root.clone())) } }
+    if m.apps.contains(root) && !m.targets.contains(root) { let _ = side.scanned.remove(root) }
+}
+
+/// Tells the page of the project the phone looks at, when it changed.
+priv fn tell_page(mut m: Model, mut side: Side) needs { Line, std.sys.Random } {
+    if side.phone.root.is_empty() || m.now_ns > side.phone.until_ns { return }
+    let .Some(git) = side.phone.git else { return }
+    let root: str = side.phone.root.clone()
+    let main: str = root.clone()
+    for w in m.workspaces { for p in w.projects { if p.trees.any({ t => t.path == root }) { main = p.path.clone() } } }
+    let none: Vec<Target> = []
+    let hub: Option<Hub> = match m.hubs.get_view(root) { .Some(h) => .Some(h.to_owned()), .None => .None }
+    let json: str = std.json.encode(detail_of(root, name_of(m, main), git, side.phone.trees, side.phone.web, hub, m.targets.get_view(root) ?? none, m.devs.now.servers))
+    if json == side.phone.page { return }
+    side.phone.tell(json)
+    side.phone.page = json
+}
+
+priv fn git_from_phone(mut m: Model, mut side: Side, root: str, action: str, arg: str, now: u64) needs { Line, std.sys.Random } {
+    match action {
+        "switch_worktree" => if is_project(m, arg) { m.queue.push(.Go { path: arg.clone(), tab: 0 }); inspect(mut m, mut side, arg, now) }
+        "new_worktree" => m.queue.push(.Act(.Tree(root.clone())))
+        "deploy" => {
+            let part = arg.split("|")
+            let label: str = if part.len() > 1 { part[1].clone() } else { "" }
+            let line: str = ""
+            if m.tool(root, part[0]) is .Some(t) { for c in t.cmds { if c.label == label || line.is_empty() && c.main { line = c.line.clone() } } }
+            if line.is_empty() { side.phone.tell(note_json("That deploy target is gone")); return }
+            m.queue.push(.Go { path: root.clone(), tab: 0 })
+            m.queue.push(.Act(.Go { id: part[0].clone(), line }))
+        }
+        "stop_server" => {
+            let pid: u64 = (try std.num.parse_u64(arg.trim())).ok() ?? 0
+            for s in m.devs.now.servers { if s.pid == pid && pid > 1 && (s.root == root || s.cwd == root || s.cwd.starts_with("$root/")) { m.queue.push(.Dev(.Stop(s.port))); side.phone.tell(note_json("Stopping…")); return } }
+            side.phone.tell(note_json("It isn't running any more"))
+        }
+        _ => side.phone.jobs.push((root.clone(), action.clone(), arg.clone()))
+    }
+}
+
+/// Reads the page's project, asks GitHub about it, and runs one git command after another.
+priv fn run_phone_jobs(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64)
+    needs { Line, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    if drain(mut side.phone.op.run, mut side.phone.op.out, mut rx) {
+        end_session(mut side.phone.op.run, 0, false)
+        let end = parse_outcome(std.text.from_utf8_lossy(side.phone.op.out.view_of()))
+        let (root, action): (str, str) = (side.phone.op.path.clone(), side.phone.op.what.clone())
+        side.phone.tell(std.json.encode(PhBusy { t: "busy", root: root.clone(), what: action.clone(), done: true }))
+        side.phone.tell(note_json(if end.ok { op_done(action) } else { end.lines[end.lines.len() - 1].clone() }))
+        hub_due(mut side, root)
+        if root == m.path { side.stale = true; side.looked_ns = 0 }
+        inspect(mut m, mut side, root, now)
+    }
+    if side.phone.op.run.is_empty() && side.op.is_empty() && !side.phone.jobs.is_empty() {
+        if side.phone.jobs.try_remove(0) is .Some(job) {
+            let (root, action, arg) = move job
+            let changed: Vec<str> = []
+            let (base, branch): (str, str) = (m.bases.lookup(root) ?? "", "")
+            if side.phone.root == root && side.phone.git is .Some(g) { branch = g.branch.clone(); if base.is_empty() { base = g.base.clone() }; for c in g.changes { if !changed.contains(c.path) { changed.push(c.path.clone()) } } }
+            match phone_op(action, arg, base, branch, changed) {
+                .Err(why) => side.phone.tell(note_json(why))
+                .Ok((kind, words, rest)) => {
+                    let args: Vec<str> = [std.sys.Env.var("SHELL") ?? "/bin/zsh", OP_SCRIPT, "sh", kind, words]
+                    for r in rest { args.push(r.clone()) }
+                    if side.phone.op.start(sh, LOGIN_SCRIPT, args, root, action, now) { side.phone.tell(std.json.encode(PhBusy { t: "busy", root, what: action, done: false })) } else { side.phone.tell(note_json("Couldn't start git")) }
+                }
+            }
+        }
+    }
+    if side.phone.look.run.is_empty() {
+        if side.phone.asked && side.phone.op.run.is_empty() {
+            side.phone.asked = false
+            let root: str = side.phone.root.clone()
+            let _ = side.phone.look.start(sh, "$GIT_SCRIPT$PAGE_SCRIPT", [m.bases.lookup(root) ?? ""], root, root, now)
+        }
+    } else if drain(mut side.phone.look.run, mut side.phone.look.out, mut rx) {
+        end_session(mut side.phone.look.run, 0, false)
+        let text: str = std.text.from_utf8_lossy(side.phone.look.out.view_of())
+        if side.phone.look.path == side.phone.root && parse_git(text) is .Some((git, _)) {
+            let parts = std.text.replace(text, "\r", "").split("\x1e")
+            side.phone.trees = if parts.len() > 15 { parse_trees(parts[15], side.phone.root) } else { [] }
+            side.phone.web = if parts.len() > 16 { parts[16].trim() } else { "" }
+            // The project in front is read by the window itself.
+            if git.remote && !git.branch.is_empty() && side.phone.root != m.path && side.phone.hub.run.is_empty() {
+                let key: str = "${side.phone.root}\x1f${git.branch}"
+                let old: bool = match side.hub_at.lookup(key) { .Some(at) => now.saturating_sub(at) > 60_000_000_000, .None => true }
+                if old { side.hub_at.insert(key, now); let (root, branch): (str, str) = (side.phone.root.clone(), git.branch.clone()); let _ = side.phone.hub.start(sh, HUB_SCRIPT, [branch.clone(), side.hub_me.clone()], root, branch, now) }
+            }
+            side.phone.git = .Some(move git)
+            side.phone.next_ns = 0
+        }
+    }
+    if drain(mut side.phone.hub.run, mut side.phone.hub.out, mut rx) {
+        end_session(mut side.phone.hub.run, 0, false)
+        if parse_hub(std.text.from_utf8_lossy(side.phone.hub.out.view_of()), side.phone.hub.what) is .Some(h) {
+            // A read that failed leaves what was known.
+            if h.error.is_empty() || !m.hubs.contains(side.phone.hub.path) { m.hubs.insert(side.phone.hub.path.clone(), move h); side.phone.next_ns = 0; m.dirty = true }
+        }
+    }
+}

@@ -1,0 +1,339 @@
+/// Terminals at work: started, read, resized and ended.
+namespace parcel
+
+priv const EV_PTY: u32 = 0x4002
+priv const READ_BUDGET: u64 = 262_144
+priv const FLOOD: u64 = 1_024
+priv const FLOOD_NS: u64 = 6_000_000
+priv const FLOOD_FRAME_NS: u64 = 16_600_000
+
+priv struct Session {
+    id: u64
+    local: ui.terminal.LocalSession
+    wake: Option<ui.FdWake>
+    fired: bool = true
+}
+
+/// The shell tabs run: the one chosen in the settings when it is there, else the user's own.
+priv fn shell_of(m: Model) -> str needs { std.sys.Env } {
+    let own: str = m.prefs.text("shell")
+    if m.shell_ok && !own.is_empty() { own } else { std.sys.Env.var("SHELL") ?? "/bin/zsh" }
+}
+
+priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return true }
+    path.starts_with("/") && match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.kind is .File && st.mode % 2 == 1, .None => false }
+}
+
+/// Starts the program of a tab, in a terminal of the window's size now.
+priv fn start_tab(mut m: Model, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, i: u64, program: str, args: Vec<str>, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env }
+{
+    let (w, h) = m.pane_size(i)
+    let size: vt.GridSize = cells_of(m, fonts, i).grid_for(w, h)
+    let pane = new_pane(m, sh, fonts, i)
+    let env: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("SHELL", shell_of(m))]
+    if m.tabs[i].agent == .Viewer { env.push(("LESS", "R")) }
+    // Started from inside an agent, the app would pass its markers on and the new agent would think it is nested.
+    let unset: Vec<str> = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_SESSION_ID", "AI_AGENT", "NO_COLOR", "PARCEL_BLOOD_SHOT", "PARCEL_BLOOD_SECS", "PARCEL_BLOOD_STATE", "PARCEL_BLOOD_CMD", "PARCEL_BLOOD_CLICKS", "PARCEL_BLOOD_DIR", "PARCEL_TERMINAL_ID", "PARCEL_HOOK_PORT", "PARCEL_HOOK_TOKEN", "PARCEL_BLOOD_LIVE", "PARCEL_BLOOD_CLIP", "PARCEL_BLOOD_OPENED"]
+    if !m.tabs[i].live_file.is_empty() { env.push(("PARCEL_BLOOD_LIVE", m.tabs[i].live_file.clone())); unset.retain { u => u != "PARCEL_BLOOD_LIVE" } }
+    if !m.live_dir.is_empty() {
+        env.push(("PATH", "${m.live_dir}/bin:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"}"))
+        env.push(("PARCEL_BLOOD_ASKS", asks_dir(m)))
+        env.push(("PARCEL_BLOOD_ME", "${m.tabs[i].id}"))
+    }
+    // A shell of the person's own says which long command failed.
+    if m.tabs[i].agent == .Shell && !m.live_dir.is_empty() && base_name(program) == "zsh" {
+        env.push(("PARCEL_BLOOD_ZDOTDIR", std.sys.Env.var("ZDOTDIR") ?? ""))
+        env.push(("ZDOTDIR", "${m.live_dir}/zsh"))
+        env.push(("PARCEL_BLOOD_SAYS", shell_said(m)))
+        env.push(("PARCEL_BLOOD_TAB", "${m.tabs[i].id}"))
+    }
+    let cwd: str = if m.tabs[i].cwd.is_empty() { project_path(m.tabs[i].path) } else { m.tabs[i].cwd.clone() }
+    let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
+        ui.terminal.LocalSession.spawn_with_env(program, args.view_of(), cwd, size, env.view_of(), .None, move unset)?
+    }
+    match move res {
+        .Ok(local) => {
+            let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() {
+                .Some(fd) => sh.watch_fd(fd, EV_PTY)
+                .None => .None
+            }
+            ss.push(Session { id: m.tabs[i].id, local: move local, wake: move wake })
+        }
+        .Err(e) => {
+            m.tabs[i].exited = true
+            let none: Vec<ui.terminal.PaneAction> = []
+            pane.feed(std.bytes.of_str("Couldn't start the terminal: $e").view_of(), now, mut none)
+        }
+    }
+    m.tabs[i].pane = move pane
+    m.tabs[i].asleep = false
+    m.dirty = true
+}
+
+/// Starts what a tab remembered, or its agent for the first time.
+priv fn wake_tab(mut m: Model, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, i: u64, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let agent: Agent = m.tabs[i].agent
+    let session: str = m.tabs[i].session.clone()
+    if agent == .Claude && session.is_empty() {
+        if (try std.Uuid.v4()).ok() is .Some(id) { session = "$id" }
+    }
+    if agent == .Claude { bring_talk(m, session, if m.tabs[i].cwd.is_empty() { project_path(m.tabs[i].path) } else { m.tabs[i].cwd.clone() }) }
+    let known: bool = agent == .Claude && claude_knows(m.home, session)
+    m.tabs[i].session = session.clone()
+    let run: str = agent_command(agent, session, m.tabs[i].origin, known)
+    m.tabs[i].talked = known || !m.tabs[i].origin.is_empty()
+    if !m.tabs[i].flags.is_empty() { run = "$run${m.tabs[i].flags}" } else if m.prefs.on("bypass_permissions") { run = without_prompts(run) }
+    m.tabs[i].flags = ""
+    m.tabs[i].live = 0
+    m.tabs[i].live_read = 0
+    m.tabs[i].live_file = ""
+    if agent == .Claude && !m.live_dir.is_empty() {
+        if (try std.Uuid.v4()).ok() is .Some(id) {
+            m.tabs[i].live_file = "${m.live_dir}/$id"
+            run = "claude --settings '${m.live_dir}/settings.json'${run[6u64..run.len()]}"
+        }
+    }
+    if !m.tabs[i].model.is_empty() && !run.is_empty() { run = "$run --model ${quoted(m.tabs[i].model)}" }
+    if !m.tabs[i].first.is_empty() && !run.is_empty() { run = first_words(agent, run, m.tabs[i].first) }
+    m.tabs[i].first = ""
+    let args: Vec<str> = shell_args(run)
+    // A folder that is gone would fail the start; its project's is the next best.
+    let cwd: str = m.tabs[i].cwd.clone()
+    if !cwd.is_empty() && !((try std.sys.Fs.exists(cwd)).ok() ?? false) { m.tabs[i].cwd = "" }
+    start_tab(mut m, mut ss, sh, fonts, i, shell_of(m), args, now)
+}
+
+/// One more bottom terminal for the project in front.
+priv fn open_dock(mut m: Model, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let key: str = dock_key(m.path)
+    m.front.insert(key.clone(), next)
+    m.tabs.push(Tab { id: next, path: key, title: "Terminal", agent: .Shell, pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+    next += 1
+    wake_tab(mut m, mut ss, sh, fonts, m.tabs.len() - 1, now)
+}
+
+priv fn open_tab(mut m: Model, mut ss: Vec<Session>, sh: ui.Window, fonts: Fonts, mut next: u64, agent: Agent, name: str, cwd: str, command: Vec<str>, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let id: u64 = next
+    next += 1
+    m.front.insert(m.path.clone(), id)
+    m.tabs.push(Tab { id, path: m.path.clone(), title: if name.is_empty() { agent.label() } else { name.clone() }, agent, cwd: cwd.clone(), pane: ui.terminal.PaneState.new(2, 10, kind_of(m.dark)) })
+    m.grid = false
+    m.goals = false; m.disk.open = false
+    if agent != .Viewer { m.last_new = agent }
+    let i: u64 = m.tabs.len() - 1
+    if agent == .Viewer {
+        // One program with its arguments as they are, so no file name is ever read as a command.
+        let args: Vec<str> = []
+        for k in 1..command.len() { args.push(command[k].clone()) }
+        start_tab(mut m, mut ss, sh, fonts, i, command[0], args, now)
+    } else { wake_tab(mut m, mut ss, sh, fonts, i, now) }
+}
+
+priv fn end_session(mut ss: Vec<Session>, i: u64, kill: bool) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if ss.try_remove(i) is .Some(s) {
+        let Session { local, wake, .. } = move s
+        if move wake is .Some(w) { w.close() }
+        if kill { let _ = ui.terminal.LocalSession.kill_and_close(move local) } else { let _ = ui.terminal.LocalSession.close(move local) }
+    }
+}
+
+priv fn session_of(ss: Vec<Session>, id: u64) -> Option<u64> {
+    for i in 0..ss.len() { if ss[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Closing the tab in front shows its neighbour, not an empty page.
+priv fn close_tab(mut m: Model, mut ss: Vec<Session>, id: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let .Some(i) = m.index_of(id) else { return }
+    if session_of(ss, id) is .Some(k) { end_session(mut ss, k, true) }
+    let path: str = m.tabs[i].path.clone()
+    if m.front.lookup(path) == .Some(id) {
+        let left: Option<u64> = .None
+        let right: Option<u64> = .None
+        for k in 0..m.tabs.len() {
+            if m.tabs[k].path != path || k == i || m.tabs[k].asleep { continue }
+            if k < i { left = .Some(m.tabs[k].id) } else if right is .None { right = .Some(m.tabs[k].id) }
+        }
+        let next: Option<u64> = if right is .Some(_) { right } else { left }
+        match next { .Some(n) => { m.front.insert(move path, n) }, .None => { let _ = m.front.remove(path) } }
+    }
+    if m.tabs[i].agent != .Viewer && m.tabs[i].run.is_empty() {
+        let gone: OwnTab = own_tab(m, m.tabs[i])
+        // The other Parcel still has it open: without this it would be back at the next start.
+        if !gone.origin.is_empty() { m.dropped.push(gone.origin.clone()) }
+        m.closed.push(move gone)
+        if m.closed.len() > 20 { let _ = m.closed.try_remove(0) }
+    }
+    let _ = m.tabs.try_remove(i)
+    m.dirty = true
+}
+
+/// A web address goes to the browser, a file to a tab beside the terminal that named it.
+priv fn open_link(mut m: Model, i: u64, target: ui.terminal.LinkTarget) needs { std.sys.Fs, std.sys.Process } {
+    match target {
+        .Url(url) => {
+            if is_web_link(url) { open_out(url, m.trial) }
+            else if url.starts_with("file://") {
+                let rest: str = url[7u64..url.len()].clone()
+                if rest.starts_with("/") { m.queue.push(.ViewFile(rest)) }
+            }
+        }
+        .File { path, line, .. } => {
+            let cwd: str = if m.tabs[i].cwd.is_empty() { project_path(m.tabs[i].path) } else { m.tabs[i].cwd.clone() }
+            let full: str = full_path(path, cwd, m.home)
+            if (try std.sys.Fs.exists(full)).ok() ?? false { m.queue.push(.ViewAt { path: full, line: line ?? 1 }) }
+        }
+    }
+}
+
+/// Does what a terminal asked for: input to its process, a new size, the clipboard, its title.
+priv fn run_actions(mut m: Model, mut ss: Vec<Session>, i: u64, sh: ui.Window, move acts: Vec<ui.terminal.PaneAction>, from_user: bool, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process }
+{
+    let id: u64 = m.tabs[i].id
+    for act in move acts {
+        match move act {
+            .SendBytes(bytes) => if m.tabs[i].edit is .Some(_) { edit_input(mut m, i, bytes.view_of(), now) } else {
+                if session_of(ss, id) is .Some(k) { let _ = try ss[k].local.send(bytes.view_of()) }
+                // A message of the person's own, or the turn cut short; an answer to its question is neither.
+                if from_user && m.tabs[i].live != ASKING && bytes.len() == 1 { if bytes.byte(0) == 13u8 || bytes.byte(0) == 27u8 || bytes.byte(0) == 3u8 { m.tabs[i].typed_ns = now } }
+                // Its question was answered; what comes of it, it says itself.
+                if from_user && m.tabs[i].live == ASKING && bytes.len() == 1 {
+                    let b: u8 = bytes.byte(0)
+                    if b == 13u8 || b == 121u8 || (b >= 49u8 && b <= 57u8) { m.tabs[i].live = WORKING; m.tabs[i].last_out_ns = now; m.dirty = true }
+                    if b == 27u8 { m.tabs[i].live = DONE; m.dirty = true }
+                }
+            }
+            .ResizePty { size, pixels } => {
+                if m.tabs[i].edit is .Some(_) { size_edit(mut m, i, size.rows, size.cols, now) }
+                if session_of(ss, id) is .Some(k) { let _ = try ss[k].local.resize(size, pixels) }
+            }
+            .CopyText(text) => put_clip(sh, m.trial, if m.tabs[i].edit is .Some(_) { text } else { tidy_copied(text, m.tabs[i].pane.term.size().cols) })
+            // A program on the other end of ssh, or tmux, copies this way. Reading the clipboard is never answered.
+            .OscExt(ev) => if ev is .Clipboard { data: .Some(bytes), .. } { put_clip(sh, m.trial, std.text.from_utf8_lossy(bytes.view_of())) }
+            .CwdChanged(dir) => if m.tabs[i].cwd != dir { m.tabs[i].cwd = dir; m.dirty = true }
+            // Read where the event came from, which may look at files and pictures too.
+            .RequestPaste => if from_user { m.paste_to = id }
+            .TitleChanged(title) => {
+                let t: str = clean_title(title.trim())
+                if m.tabs[i].agent == .Shell { t = shell_title(t, project_path(m.tabs[i].path)) }
+                if m.tabs[i].agent != .Viewer && !t.is_empty() { m.tabs[i].said_title = t.clone() }
+                if m.tabs[i].agent != .Viewer && !m.tabs[i].named && m.tabs[i].run.is_empty() && !t.is_empty() && m.tabs[i].title != t { m.tabs[i].title = t; m.dirty = true }
+            }
+            .OpenLink(target) => if from_user { open_link(mut m, i, target) }
+            .Bell => if m.active() != .Some(i) && m.dock_tab() != .Some(i) { m.tabs[i].unseen = true; m.dirty = true }
+            _ => {}
+        }
+    }
+}
+
+/// Reads what the terminals wrote. Tabs out of sight are read too, so an agent never waits for its tab.
+priv fn read_sessions(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process }
+{
+    let front: Option<u64> = m.active()
+    let k: u64 = 0
+    side.flood = false
+    while k < ss.len() {
+        if ss[k].local.has_pending_tx() { let _ = try ss[k].local.flush_tx() }
+        if !ss[k].fired && ss[k].wake is .Some(_) { k += 1; continue }
+        let .Some(i) = m.index_of(ss[k].id) else { k += 1; continue }
+        rx.clear()
+        let ended: bool = false
+        let more: bool = true
+        while more && rx.len() < READ_BUDGET {
+            match (try ss[k].local.poll_read(mut rx)).ok() ?? ui.terminal.PollRead.Eof {
+                .Ready(_) => {}
+                // The system holds only a few KB of a terminal. While a lot comes, the next part is waited for here,
+                // for a part of a frame, instead of after a whole turn of the loop; a key's echo never waits.
+                .Pending => more = rx.len() >= FLOOD && std.sys.Clock.now() < now + FLOOD_NS && ss[k].local.wait_readable(1)
+                .Eof => { ended = true; more = false }
+            }
+        }
+        if rx.len() > 0 {
+            let acts: Vec<ui.terminal.PaneAction> = []
+            m.tabs[i].pane.feed_deferred(rx.view_of(), now, mut acts)
+            m.tabs[i].last_out_ns = now
+            if project_path(m.tabs[i].path) == m.path { side.stale = true }
+            run_actions(mut m, mut ss, i, sh, move acts, false, now)
+        }
+        if ended {
+            end_session(mut ss, k, false)
+            m.tabs[i].exited = true
+            if !m.tabs[i].run.is_empty() { end_run(mut m, mut side, i, now); continue }
+            // A shell that was left closes its tab, as in any terminal.
+            let id: u64 = m.tabs[i].id
+            close_tab(mut m, mut ss, id)
+            front = m.active()
+            continue
+        }
+        if rx.len() >= FLOOD * 16 { side.flood = true }
+        if !more {
+            ss[k].fired = false
+            let armed: bool = if ss[k].wake is .Some(w) { w.rearm() } else { false }
+            if !armed { ss[k].fired = true }
+        }
+        k += 1
+    }
+    // Quiet again: an agent out of sight has something to show.
+    for i in 0..m.tabs.len() {
+        let was: bool = m.tabs[i].busy(m.now_ns)
+        let is: bool = m.tabs[i].busy(now)
+        // Codex doesn't say that it wants an approval; it only stops drawing in the middle of its turn.
+        if was && !is && m.tabs[i].agent == .Codex && m.tabs[i].live == WORKING { m.tabs[i].live = ASKING; m.tabs[i].ask = ""; tell(m, mut side, i, false, now) }
+        if was != is { m.dirty = true }
+        // What an agent draws while it starts is no answer: one that says nothing about itself has to be asked something first.
+        if was && !is && front != .Some(i) && m.dock_tab() != .Some(i) && (m.tabs[i].live != 0 || m.tabs[i].typed_ns > 0) { m.tabs[i].unseen = true }
+    }
+}
+
+priv fn resize_pane(mut m: Model, mut ss: Vec<Session>, i: u64, sh: ui.Window, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let (w, h) = m.pane_size(i)
+    let acts: Vec<ui.terminal.PaneAction> = []
+    m.tabs[i].pane.handle_input(.Resize { width_pt: w, height_pt: h }, now, mut acts)
+    run_actions(mut m, mut ss, i, sh, move acts, false, now)
+}
+
+/// Brings a tab to the front, at the window's size now.
+priv fn show_front(mut m: Model, mut ss: Vec<Session>, sh: ui.Window, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    m.dirty = true
+    for shown in [m.active(), m.dock_tab()] {
+        let .Some(i) = shown else { continue }
+        m.tabs[i].unseen = false
+        m.count += 1
+        m.tabs[i].used = m.count
+        m.tabs[i].pane.dirty = true
+        resize_pane(mut m, mut ss, i, sh, now)
+    }
+}
+
+/// Reads what a hidden command printed since last time. True when it ended.
+priv fn drain(mut s: Vec<Session>, mut out: std.bytes.Bytes, mut rx: std.bytes.Bytes) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if s.is_empty() || !s[0].fired { return false }
+    rx.clear()
+    let ended: bool = false
+    let more: bool = true
+    while more && rx.len() < READ_BUDGET {
+        match (try s[0].local.poll_read(mut rx)).ok() ?? ui.terminal.PollRead.Eof {
+            .Ready(_) => {}
+            .Pending => more = false
+            .Eof => { ended = true; more = false }
+        }
+    }
+    out.push_bytes(rx.view_of())
+    if ended { return true }
+    if !more {
+        s[0].fired = false
+        let armed: bool = if s[0].wake is .Some(w) { w.rearm() } else { false }
+        if !armed { s[0].fired = true }
+    }
+    false
+}

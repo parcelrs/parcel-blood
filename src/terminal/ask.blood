@@ -1,0 +1,129 @@
+/// `parcel ls`, `parcel read` and the rest: what a terminal of this app may ask it. The question is a file in a folder only
+/// the person can open, named by the terminal that asks; the answer lies beside it a moment later.
+namespace parcel
+
+/// A terminal as another one sees it. `agent` is its command and `name` how it is called; both empty for a shell.
+pub struct Seat { id: u64, title: str, agent: str = "", name: str = "", cwd: str, state: str = "idle" }
+
+pub struct Question { word: str, who: str = "", lines: u64 = 60, reply: bool = false, cwd: str = "", me: u64 = 0 }
+
+pub const ASK_SCRIPT: str = r##"#!/bin/sh
+# Talks to the Parcel Blood this terminal belongs to.
+dir=${PARCEL_BLOOD_ASKS:-}; cmd=${1:-help}; [ $# -eq 0 ] || shift
+usage() { cat <<'EOF'
+In a terminal of Parcel Blood:
+  parcel ls                 List the terminals and the agents in them
+  parcel read [who] [-n N]  Print another terminal's last N lines (60); who is an id from `parcel ls`,
+                            an agent (claude, codex) or a word of its tab's name; empty: the other
+                            agent in this folder
+  parcel read who --reply   Print that agent's last reply
+  parcel open <file>        Open a file or a folder
+  parcel diff <file>        Open what changed in a file
+  parcel project [dir]      Go to a project
+  parcel ship               Show Changes, where the project is committed and shipped
+  parcel refresh            Read the files and git again
+  parcel toast <words>      Show a message in the window
+  parcel bypass [on|off]    Whether agents start without permission prompts
+  parcel status             Which terminal this is
+EOF
+}
+case $cmd in help|-h|--help) usage; exit 0 ;; esac
+if [ -z "$dir" ] || [ ! -d "$dir" ]; then echo "This works in a terminal Parcel Blood opened." >&2; exit 1; fi
+who= lines= reply=
+case $cmd in
+  ls|list|terminals) cmd=ls ;;
+  read)
+    while [ $# -gt 0 ]; do
+      case $1 in
+        -n|--lines) lines=${2:-}; shift; [ $# -eq 0 ] || shift ;;
+        -n*) lines=${1#-n}; shift ;;
+        --lines=*) lines=${1#--lines=}; shift ;;
+        -r|--reply) reply=1; shift ;;
+        *) who=$1; shift ;;
+      esac
+    done ;;
+  open|edit|diff|project|cd)
+    case $cmd in edit) cmd=open ;; cd) cmd=project ;; esac
+    who=${1:-}
+    [ "$cmd" != project ] || who=${who:-.}
+    [ -n "$who" ] || { echo "Usage: parcel $cmd <file>" >&2; exit 1; }
+    if [ -d "$who" ]; then who=$(cd "$who" && pwd); [ "$cmd" != open ] || cmd=project
+    elif [ -e "$who" ]; then who=$(cd "$(dirname "$who")" && pwd)/$(basename "$who")
+    elif [ "$cmd" = diff ]; then case $who in /*) ;; *) who=$PWD/$who ;; esac
+    else echo "There is no $who" >&2; exit 1; fi ;;
+  ship|deploy) cmd=ship ;;
+  refresh|sync) cmd=refresh ;;
+  toast|notify) cmd=toast; who=$* ;;
+  bypass) who=${1:-} ;;
+  status) ;;
+  *) usage; exit 1 ;;
+esac
+umask 077
+q=$dir/q-$$; a=$dir/a-$$
+trap 'rm -f "$q" "$q.new" "$a"' EXIT INT TERM
+clean() { printf '%s' "$1" | tr '\000-\037' ' '; }
+printf '%s\037%s\037%s\037%s\037%s\037%s' "$cmd" "$(clean "$who")" "$(clean "$lines")" "$reply" "$(clean "$PWD")" "${PARCEL_BLOOD_ME:-}" > "$q.new" && mv "$q.new" "$q" || exit 1
+i=0
+while [ ! -f "$a" ]; do
+  [ $i -lt 100 ] || { echo "Parcel Blood didn't answer." >&2; exit 1; }
+  sleep 0.05; i=$((i+1))
+done
+code=$(head -1 "$a")
+if [ "$code" = 0 ]; then tail -n +2 "$a"; exit 0; fi
+tail -n +2 "$a" >&2; exit 1
+"##
+
+pub fn parse_question(text: str) -> Option<Question> {
+    let f = text.split("\x1f")
+    if f.len() != 6 { return .None }
+    .Some(Question { word: f[0].clone(), who: f[1].clone(), lines: std.num.clamp(std.num.parse_u64(f[2]) ?? 60, 1, 5000), reply: f[3] == "1", cwd: f[4].clone(), me: std.num.parse_u64(f[5]) ?? 0 })
+}
+
+priv fn padded(s: str, wide: u64) -> str {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    let out: str = s.clone()
+    while n < wide { out.push(" "); n += 1 }
+    out
+}
+
+/// One line for each: id, agent, what it does, folder, name.
+pub fn seats_text(list: Vec<Seat>, me: u64) -> str {
+    if list.is_empty() { return "No terminals are open in Parcel.\n" }
+    let rows: Vec<Vec<str>> = []
+    for s in list { rows.push(["${s.id}${if s.id == me { " (you)" } else { "" }}", if s.name.is_empty() { "shell" } else { s.name.clone() }, s.state.clone(), base_name(s.cwd), s.title.clone()]) }
+    let wide: Vec<u64> = [0, 0, 0, 0]
+    for r in rows { for k in 0..4u64 { let n: u64 = 0; for _c in r[k].chars() { n += 1 }; wide[k] = std.num.max(wide[k], n) } }
+    let out: str = ""
+    for r in rows { out = "$out${padded(r[0], wide[0])}  ${padded(r[1], wide[1])}  ${padded(r[2], wide[2])}  ${padded(r[3], wide[3])}  ${r[4]}\n" }
+    "$out\nparcel read <id or agent> [-n lines] [--reply]\n"
+}
+
+priv fn kin(a: str, b: str) -> bool { !a.is_empty() && !b.is_empty() && (a == b || a.starts_with("$b/") || b.starts_with("$a/")) }
+
+/// The terminal meant by `who`: its id, an agent or a word of its name, those of the asker's folder first; empty is the only
+/// other agent there. Never the asker. The error is what to tell.
+pub fn pick_seat(list: Vec<Seat>, who: str, cwd: str, me: u64) -> Result<Seat, str> {
+    let w: str = who.trim().lower()
+    let found: Vec<Seat> = []
+    for s in list {
+        if s.id == me { continue }
+        if "${s.id}" == w { return .Ok(s.clone()) }
+        let hit: bool = if w.is_empty() { !s.agent.is_empty() } else { !s.agent.is_empty() && (s.agent.lower() == w || s.name.lower().starts_with(w)) || s.title.lower().contains(w) }
+        if hit { found.push(s.clone()) }
+    }
+    if found.any({ s => kin(s.cwd, cwd) }) { found.retain { s => kin(s.cwd, cwd) } }
+    if found.len() == 1 { return .Ok(found[0].clone()) }
+    if found.len() > 1 { return .Err("More than one terminal matches; name one by its id:\n\n${seats_text(found, me)}") }
+    .Err("${if w.is_empty() { "No other agent is open here." } else { "No terminal matches \"$who\"." }} Terminals:\n\n${seats_text(list, me)}")
+}
+
+/// The last `n` lines of `text`, without the empty ones after them.
+pub fn screen_end(text: str, n: u64) -> str {
+    let all = std.text.replace(text, "\r", "").split("\n")
+    let end: u64 = all.len()
+    while end > 0 && all[end - 1].trim().is_empty() { end -= 1 }
+    let out: str = ""
+    for k in end.saturating_sub(n)..end { out = "$out${all[k].trim_end()}\n" }
+    out
+}

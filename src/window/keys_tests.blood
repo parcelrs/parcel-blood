@@ -1,0 +1,14 @@
+namespace parcel
+
+test "a shortcut counts once whichever way it comes first" {
+    let ms: u64 = 1_000_000
+    let t = Twice {}
+    assert t.key(1, 1000 * ms) && !t.menu(1, 1001 * ms)
+    // The next press is a new one.
+    assert t.key(1, 1050 * ms) && !t.menu(1, 1051 * ms)
+    let u = Twice {}
+    assert u.menu(5, 1000 * ms) && !u.key(5, 1002 * ms) && u.key(5, 1100 * ms)
+    // Only the menu, clicked twice; and only keys.
+    let v = Twice {}
+    assert v.menu(1, 1000 * ms) && v.menu(1, 2000 * ms) && v.key(1, 3000 * ms) && v.key(1, 3040 * ms)
+}

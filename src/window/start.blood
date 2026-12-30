@@ -1,0 +1,112 @@
+/// What the start page and its Dashboard are made of: each project's git state and to-dos, the deploys the other
+/// Parcel ran, days between dates, and newer versions of the agents.
+namespace parcel
+
+pub struct Dash { path: str, branch: str = "", changes: u64 = 0, conflicts: u64 = 0, ahead: u64 = 0, behind: u64 = 0, todos: u64 = 0, first: Vec<str> = [] }
+/// A command the other Parcel ran from a project's page; `code` is -1 when it was stopped.
+/// A command that ended; `code` is -1 when it was stopped.
+@derive(std.Json) pub struct RunRecord { dir: str, label: str, started: u64, code: i64, deploy: bool, command: str = "", secs: u64 = 0, branch: str = "" }
+/// A newer version of an agent and how to get it. `state`: 0 there to take, 1 being installed, 2 failed (`error`).
+pub struct Update { key: str, name: str, now: str, latest: str, command: str, state: u64 = 0, error: str = "" }
+
+/// Each argument is a project: its branch line, changed files, conflicts, open to-dos and the first two of them.
+pub const DASH_SCRIPT: str = r#"for p in "$@"; do
+  [ -d "$p" ] || continue
+  printf '%s\037' "$p"
+  if [ -e "$p/.git" ]; then git -C "$p" --no-optional-locks -c core.quotePath=false status --porcelain=v1 -b 2>/dev/null | awk 'NR==1{h=$0;next}{n++; x=substr($0,1,2); if (x ~ /U/ || x=="AA" || x=="DD") c++} END{printf "%s\037%d\037%d", h, n, c}'; else printf '\037%s\037%s' 0 0; fi
+  if [ -f "$p/.parcel/notes.md" ]; then awk '/^#/{l=tolower($0); s=(l ~ /to do|todo|to-do|task/)} s && /^[ \t]*[-*] \[ \] /{n++; if (n<3) {sub(/^[ \t]*[-*] \[ \] /, ""); t=t "\037" $0}} END{printf "\037%d%s", n, t}' "$p/.parcel/notes.md"; else printf '\037%s' 0; fi
+  printf '\035'
+done; printf '\036'"#
+
+pub fn parse_dash(text: str) -> Vec<Dash> {
+    let out: Vec<Dash> = []
+    for part in text.split("\x1d") {
+        let f = part.trim().split("\x1f")
+        if f.len() < 5 { continue }
+        let d = Dash { path: f[0].clone(), changes: std.num.parse_u64(f[2]) ?? 0, conflicts: std.num.parse_u64(f[3]) ?? 0, todos: std.num.parse_u64(f[4]) ?? 0 }
+        if f[1].starts_with("## ") {
+            let head: str = f[1][3u64..f[1].len()].clone()
+            if head.starts_with("No commits yet on ") { head = head[18u64..head.len()].clone() }
+            d.branch = head.split("...")[0].split(" ")[0].clone()
+            d.ahead = count_after(head, "ahead ")
+            d.behind = count_after(head, "behind ")
+        }
+        for i in 5..f.len() { d.first.push(f[i].trim()) }
+        out.push(move d)
+    }
+    out
+}
+
+/// The commands kept in a `state.json`, the last one first.
+pub fn parse_runs(json: str) -> Vec<RunRecord> {
+    let out: Vec<RunRecord> = []
+    let .Some(root) = (try std.json.Value.parse(json)).ok() else { return out }
+    let .Some(list) = root.get_view("run_history") else { return out }
+    let n: u64 = list.len()
+    for k in 0..n {
+        let .Some(r) = list.at_view(n - 1 - k) else { continue }
+        let code: i64 = match r.get_view("code") { .Some(c) => c.as_i64() ?? -1, .None => -1 }
+        let deploy: bool = match r.get_view("deploy") { .Some(d) => d.as_bool() ?? false, .None => false }
+        out.push(RunRecord { dir: word_at(r, "dir"), label: word_at(r, "label"), started: number_at(r, "started").to_u64(), code, deploy, command: word_at(r, "command"), secs: number_at(r, "secs").to_u64(), branch: word_at(r, "branch") })
+    }
+    out
+}
+
+pub fn load_runs(home: str) -> Vec<RunRecord> needs { std.sys.Fs } {
+    parse_runs((try std.sys.Fs.read_text("$home/Library/Application Support/Parcel/state.json")).ok() ?? "")
+}
+
+/// The day "2026-12-30" as days since 1970.
+pub fn day_number(date: str) -> Option<i64> {
+    let f = date.trim().split("-")
+    if f.len() != 3 { return .None }
+    let (y, mo, d): (i64, i64, i64) = ((std.num.parse_u64(f[0]) ?? 0).to_i64(), (std.num.parse_u64(f[1]) ?? 0).to_i64(), (std.num.parse_u64(f[2]) ?? 0).to_i64())
+    if y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 { return .None }
+    let yy: i64 = if mo <= 2 { y - 1 } else { y }
+    let era: i64 = yy / 400
+    let yoe: i64 = yy - era * 400
+    let doy: i64 = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    .Some(era * 146097 + doe - 719468)
+}
+
+/// Looks for newer versions of the agents, as the other Parcel does: npm's for what npm put there, else Homebrew's.
+pub const UPDATES_SCRIPT: str = r#"root=$(npm root -g 2>/dev/null)
+one() {
+  dir=$root/$3
+  if [ -n "$root" ] && [ -f "$dir/package.json" ]; then
+    now=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$dir/package.json" | head -1)
+    new=$(curl -fsS -m 15 "https://registry.npmjs.org/$3/latest" 2>/dev/null | grep -o '"version":"[^"]*"' | head -1 | cut -d'"' -f4)
+    printf '%s\037%s\037%s\037%s\037%s\035' "$1" "$2" "$now" "$new" "$4"
+  elif command -v brew >/dev/null 2>&1; then
+    line=$(brew outdated --verbose "$1" 2>/dev/null | head -1)
+    now=$(printf %s "$line" | sed -n 's/.*(\([^,)]*\).*/\1/p'); new=${line##* }
+    [ -z "$now" ] || printf '%s\037%s\037%s\037%s\037%s\035' "$1" "$2" "$now" "$new" "brew upgrade $1"
+  fi
+}
+one claude 'Claude Code' @anthropic-ai/claude-code 'claude update'
+one codex Codex @openai/codex 'npm install -g @openai/codex@latest'
+printf '\036'"#
+
+priv fn parts_of(version: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in version.split("-")[0].split(".") { out.push(std.num.parse_u64(p) ?? 0) }
+    out
+}
+
+/// Whether version `a` comes after `b`.
+pub fn newer(a: str, b: str) -> bool {
+    let (x, y) = (parts_of(a), parts_of(b))
+    for i in 0..std.num.min(x.len(), y.len()) { if x[i] != y[i] { return x[i] > y[i] } }
+    x.len() > y.len()
+}
+
+pub fn parse_updates(text: str) -> Vec<Update> {
+    let out: Vec<Update> = []
+    for part in text.split("\x1d") {
+        let f = part.trim().split("\x1f")
+        if f.len() < 5 || f[2].is_empty() || f[3].is_empty() || !newer(f[3], f[2]) { continue }
+        out.push(Update { key: f[0].clone(), name: f[1].clone(), now: f[2].clone(), latest: f[3].clone(), command: f[4].clone() })
+    }
+    out
+}

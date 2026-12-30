@@ -1,0 +1,117 @@
+/// A project's tools looked for, and its tests run.
+namespace parcel
+
+/// Looks for newer agents a while after the start and every six hours, and installs the ones that were asked for.
+priv fn look_at_tools(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env } {
+    if side.tool.is_empty() {
+        let job: str = ""
+        let script: str = ""
+        for u in m.updates { if u.state == 1 && job.is_empty() { job = u.key.clone(); script = "${u.command} </dev/null 2>&1; printf '\\035%s\\036' $$?" } }
+        if job.is_empty() && side.tool_ns > 0 && now > side.tool_ns { job = "check"; script = UPDATES_SCRIPT; side.tool_ns = now + 21_600_000_000_000 }
+        if job.is_empty() { return }
+        // Through the login shell, which knows where npm and Homebrew are.
+        let shell: str = std.sys.Env.var("SHELL") ?? "/bin/zsh"
+        let known: bool = shell.ends_with("/zsh") || shell.ends_with("/bash")
+        let args: Vec<str> = if known { ["-l", "-c", "exec /bin/sh -c \"$$1\"", "parcel", script] } else { ["-c", script] }
+        let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(1600.0, 600.0)
+        let env: Vec<(str, str)> = [("NO_COLOR", "1"), ("CI", "true")]
+        let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try { ui.terminal.LocalSession.spawn_with_env(if known { shell } else { "/bin/sh" }, args.view_of(), m.home, size, env.view_of(), .None, [])? }
+        side.tool_out.clear()
+        match move res {
+            .Ok(local) => {
+                let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() { .Some(fd) => sh.watch_fd(fd, EV_PTY), .None => .None }
+                side.tool.push(Session { id: 0, local: move local, wake: move wake })
+                side.tool_for = job
+            }
+            .Err(e) => for u in mut m.updates { if u.key == job { u.state = 2; u.error = "Couldn't start: $e" } }
+        }
+        return
+    }
+    if !drain(mut side.tool, mut side.tool_out, mut rx) { return }
+    end_session(mut side.tool, 0, false)
+    let text: str = std.text.replace(std.text.replace(std.text.from_utf8_lossy(side.tool_out.view_of()), "\r", ""), "\x1e", "")
+    m.dirty = true
+    if side.tool_for == "check" {
+        let found = parse_updates(text)
+        found.retain { u => !m.skipped.contains("${u.key}@${u.latest}") }
+        for u in mut found { for old in m.updates { if old.key == u.key { u.state = old.state; u.error = old.error.clone() } } }
+        m.updates = move found
+        return
+    }
+    let parts = text.split("\x1d")
+    if parts.len() > 1 && parts[parts.len() - 1].trim() == "0" { let key: str = side.tool_for.clone(); m.updates.retain { u => u.key != key }; if m.updates.is_empty() { m.updates_open = false }; return }
+    let last: str = "It stopped without saying why"
+    for line in parts[0].split("\n") { if !line.trim().is_empty() { last = line.trim() } }
+    for u in mut m.updates { if u.key == side.tool_for { u.state = 2; u.error = last.clone() } }
+}
+
+/// Runs the project's tests, or only the ones that failed last. One run at a time: they are heavy.
+priv fn run_tests(mut m: Model, mut side: Side, sh: ui.Window, failed: bool, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    if !m.testing.is_empty() { return }
+    let plan: TestPlan = find_tests(m.path)
+    m.plans.insert(m.path.clone(), plan.clone())
+    if plan.line.is_empty() { return }
+    let only: Vec<str> = []
+    if failed && plan.narrows() { if m.tests.get_view(m.path) is .Some(t) { only = t.failed_names() } }
+    // A command line of hundreds of names isn't worth it: everything runs.
+    if only.len() > 150 { only = [] }
+    let base: Option<TestReport> = if only.is_empty() { .None } else if m.tests.get_view(m.path) is .Some(t) { .Some(t.report.clone()) } else { .None }
+    let shell: str = std.sys.Env.var("SHELL") ?? "/bin/zsh"
+    let known: bool = shell.ends_with("/zsh") || shell.ends_with("/bash")
+    let script: str = tests_script(tests_line(plan, only))
+    let args: Vec<str> = if known { ["-l", "-c", script] } else { ["-c", script] }
+    let env: Vec<(str, str)> = [("NO_COLOR", "1"), ("CARGO_TERM_COLOR", "never"), ("CI", "true")]
+    let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(1600.0, 600.0)
+    let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try { ui.terminal.LocalSession.spawn_with_env(if known { shell } else { "/bin/sh" }, args.view_of(), m.path, size, env.view_of(), .None, ["ZDOTDIR"])? }
+    let report: TestReport = if base is .Some(b) { b.clone() } else { TestReport {} }
+    let run = TestRun { reader: TestReader { runner: plan.runner.clone() }, plan, base: move base, report: move report, started_ns: now }
+    side.trial_out.clear()
+    match move res {
+        .Ok(local) => {
+            let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() { .Some(fd) => sh.watch_fd(fd, EV_PTY), .None => .None }
+            side.trial.push(Session { id: 0, local: move local, wake: move wake })
+            m.testing = m.path.clone()
+        }
+        .Err(e) => { run.running = false; run.report.problem = "Couldn't start the tests: $e" }
+    }
+    m.tests.insert(m.path.clone(), move run)
+}
+
+/// No run goes on longer than half an hour.
+priv const TESTS_NS: u64 = 1_800_000_000_000
+
+/// Takes in what the tests printed since the last look.
+priv fn read_tests(mut m: Model, mut side: Side, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if m.testing.is_empty() { return }
+    let gone: bool = drain(mut side.trial, mut side.trial_out, mut rx)
+    let late: bool = match m.tests.get_view(m.testing) { .Some(t) => now.saturating_sub(t.started_ns) > TESTS_NS, .None => true }
+    // Whole lines only; the rest waits for its end.
+    let n: u64 = side.trial_out.len()
+    while n > 0 && !gone && side.trial_out.byte(n - 1) != 10u8 { n -= 1 }
+    let done: bool = false
+    if n > 0 {
+        let text: str = std.text.from_utf8_lossy(side.trial_out.view_range(0, n))
+        let rest: str = std.text.from_utf8_lossy(side.trial_out.view_range(n, side.trial_out.len()))
+        side.trial_out.clear()
+        side.trial_out.push_bytes(std.bytes.of_str(rest).view_of())
+        if text.ends_with("\n") { text = text[0u64..(text.len() - 1u64)].clone() }
+        if m.tests.remove(m.testing) is .Some(t) { done = t.read(text); m.tests.insert(m.testing.clone(), move t) }
+        m.dirty = true
+    }
+    if !gone && !done && !late { return }
+    // What a test left running would keep it open.
+    end_session(mut side.trial, 0, true)
+    if gone && !done { if m.tests.remove(m.testing) is .Some(t) { t.reader.finish(1); t.report = if t.base is .Some(b) { laid_over(b, t.reader.report) } else { t.reader.report.clone() }; m.tests.insert(m.testing.clone(), move t) } }
+    end_tests(mut m, late && !done, now)
+}
+
+priv fn end_tests(mut m: Model, stopped: bool, now: u64) {
+    if m.tests.remove(m.testing) is .Some(t) {
+        t.running = false
+        t.stopped = stopped
+        t.secs = now.saturating_sub(t.started_ns) / 1_000_000_000
+        m.tests.insert(m.testing.clone(), move t)
+    }
+    m.testing = ""
+    m.dirty = true
+}

@@ -1,0 +1,271 @@
+/// What the loop keeps beside the model, and the small hidden commands it runs one by one.
+namespace parcel
+
+/// What the right panel and the pictures need, gathered beside the terminals.
+priv struct Side {
+    /// A git command that changes something; one at a time.
+    op: Vec<Session>
+    op_out: std.bytes.Bytes
+    icons: IconTheme
+    /// When the file in front was last compared with the disk.
+    edit_ns: u64 = 0
+    /// Folders unfolded in the Files tree.
+    open: Map<str, bool>
+    /// Pictures still to load, and the ones already asked for.
+    wanted: Vec<str>
+    asked: Map<str, bool>
+    /// Work done by a hidden command, one at a time: what for ("apps", "files", "folder") and which project.
+    tasks: Vec<(str, str)> = []
+    task: Vec<Session> = []
+    task_out: std.bytes.Bytes
+    /// Agents being looked at for newer versions ("check") or updated, one after another.
+    tool: Vec<Session> = []
+    tool_for: str = ""
+    tool_out: std.bytes.Bytes
+    tool_ns: u64 = 0
+    /// Looking around on servers, and moving files: what runs now, what it printed, and what waits.
+    far: Vec<Session> = []
+    far_out: std.bytes.Bytes
+    far_jobs: Vec<Job> = []
+    haul: Vec<Session> = []
+    haul_out: std.bytes.Bytes
+    haul_jobs: Vec<Job> = []
+    /// Transfers, one after another: who runs, how much of what it printed was looked at, and when the window goes at the latest.
+    cart: Vec<Session> = []
+    cart_out: std.bytes.Bytes
+    cart_jobs: Vec<Job> = []
+    cart_len: u64 = 0
+    cart_pid: u64 = 0
+    leave_ns: u64 = 0
+    asked_openers: bool = false
+    /// Which agents are here, and the one that reads the quiet ones' conversations.
+    kinds: Quiet
+    kinds_ns: u64 = 0
+    book: Quiet
+    book_ns: u64 = 0
+    read_ns: u64 = 0
+    /// What makes previews, the stamp of the file it works on, when the front one is compared again; unsaved work as last written down.
+    sight: Quiet
+    sight_stamp: i64 = 0
+    sight_ns: u64 = 0
+    left_said: str = ""
+    left_ns: u64 = 0
+    follow_ns: u64 = 0
+    /// How far the shells' file was read, and the number on the Dock's icon.
+    shells_read: u64 = 0
+    badge: u64 = 0
+    /// GitHub being read, an agent writing a pull request; when each branch was read last, and who is signed in.
+    hub: Quiet
+    pen: Quiet
+    logins: Logins
+    hub_at: Map<str, u64> = Map.new()
+    hub_me: str = ""
+    servers_ns: u64 = 0
+    /// A worktree being made, and what Git says about it.
+    tree: Vec<Session> = []
+    disk: DiskWork
+    dev: DevWork
+    awake: AwakeWork
+    renew: RenewWork
+    faces: FaceWork
+    second: bool = false
+    /// When folders are looked at again for a new name (see moved.blood).
+    moved_ns: u64 = 0
+    phone: PhoneWork
+    tree_out: std.bytes.Bytes
+    /// The project whose folders are looked through for tools, the folders left, what they had, and when each project was; the notes too.
+    scan_root: str = ""
+    scan_dirs: Vec<str> = []
+    scan_out: Vec<Target> = []
+    scanned: Map<str, u64> = Map.new()
+    noted_ns: u64 = 0
+    /// Every file of a project, for the search over them, and whose they are.
+    index: Vec<str> = []
+    index_path: str = ""
+    /// The project whose git state is being read, and what came so far.
+    job: Vec<Session>
+    job_path: str = ""
+    job_out: std.bytes.Bytes
+    /// Something may have changed since the last look.
+    stale: bool = true
+    looked_ns: u64 = 0
+    system_dark: bool = false
+    /// The tests that run now, and what they printed that wasn't read yet.
+    trial: Vec<Session> = []
+    trial_out: std.bytes.Bytes
+    /// Where this app remembers its tabs; empty in a check, which must not touch them.
+    file: str = ""
+    saved: str = ""
+    saved_ns: u64 = 0
+    /// Codex files that were there before, so a new one is known to be a tab's.
+    codex_seen: Vec<str> = []
+    /// Codex conversations whose file was looked for, and when the agents were last listened to.
+    sought: Vec<str> = []
+    /// The files Claude's tabs write to.
+    told: Vec<str> = []
+    heard_ns: u64 = 0
+    usage_ns: u64 = 0
+    costs_stamp: i64 = 0
+    limits_stamp: i64 = 0
+    /// The ring that is drawn now.
+    /// What is still to be typed into agents: when, into which tab, and what; Return goes a moment after its text.
+    typing: Vec<(u64, u64, str)> = []
+    chat_ns: u64 = 0
+    /// A terminal has more to read than one turn took.
+    flood: bool = false
+    review_ns: u64 = 0
+    notes: Notes = Notes {}
+    /// How the last one went.
+    note_said: str = ""
+}
+
+priv fn next_task(mut side: Side, kind: str, what: str) { let _ = try side.tasks.insert(if side.task.is_empty() { 0 } else { 1 }, (kind.clone(), what.clone())) }
+
+/// Runs a small command beside the window and takes in what it printed.
+priv fn run_tasks(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    if side.task.is_empty() {
+        if side.tasks.is_empty() { return }
+        let kind: str = side.tasks[0].0.clone()
+        let path: str = side.tasks[0].1.clone()
+        let script: str = match kind {
+            "apps" => APPS_SCRIPT
+            "files" => "{ git -c core.quotePath=false ls-files -co --exclude-standard 2>/dev/null || find . -maxdepth 6 -type f -not -path '*/.*' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null; } | head -40000; printf '\\036'"
+            // Copied without ever replacing anything; what goes wrong is printed.
+            "copy" => "cp -Rpn \"$$1\" \"$$2\" 2>&1; printf '\\036'"
+            "codex" => "find \"$$HOME/.codex/sessions\" -name \"rollout-*-$$1.jsonl\" 2>/dev/null | head -1; printf '\\036'"
+            "commit" => COMMIT_SCRIPT
+            "diff" => DIFF_SCRIPT
+            "graph" => GRAPH_SCRIPT
+            "graphstats" => GRAPH_STATS
+            "graphpick" => COMMIT_SCRIPT
+            "bring" => BRING_SCRIPT
+            "web" => WEB_SCRIPT
+            // The newest of each family the installed Claude knows.
+            "models" => "f=; for d in \"$$HOME/.local/bin\" \"$$HOME/.claude/local\" /opt/homebrew/bin /usr/local/bin; do [ -f \"$$d/claude\" ] && f=\"$$d/claude\" && break; done; [ -n \"$$f\" ] && LC_ALL=C grep -aoE 'claude-(opus|sonnet|haiku|fable)-[0-9]-[0-9]([^0-9]|$$)' \"$$f\" 2>/dev/null | cut -c8- | LC_ALL=C sort -u; printf '\\036'"
+            "attach" => "if [ -n \"$$PARCEL_BLOOD_PICK\" ]; then echo \"$$PARCEL_BLOOD_PICK\"; else osascript -e 'set out to \"\"' -e 'repeat with f in (choose file with prompt \"Attach files\" with multiple selections allowed)' -e 'set out to out & POSIX path of f & linefeed' -e 'end repeat' -e 'out' 2>/dev/null; fi; printf '\\036'"
+            "dash" => DASH_SCRIPT
+            "openers" => OPENERS_SCRIPT
+            "clients" => client_icons_script()
+            "servers" => SERVERS_SCRIPT
+            "review" => REVIEW_SCRIPT
+            "sound" => "afplay /System/Library/Sounds/Glass.aiff >/dev/null 2>&1; printf '\\036'"
+            "trash" => "/usr/bin/trash \"$$1\" 2>&1; printf '\\036'"
+            // Several at once, a path on each line. A run without hands names them itself.
+            "into" => "if [ -n \"$$PARCEL_BLOOD_PICK\" ]; then echo \"$$PARCEL_BLOOD_PICK\"; else osascript -e 'set out to \"\"' -e 'repeat with f in (choose folder with prompt \"Add folders to the workspace\" with multiple selections allowed)' -e 'set out to out & POSIX path of f & linefeed' -e 'end repeat' -e 'out' 2>/dev/null; fi; printf '\\036'"
+            _ => "osascript -e 'POSIX path of (choose folder with prompt \"Add a project folder\")' 2>/dev/null; printf '\\036'"
+        }
+        let args: Vec<str> = ["-c", script, "sh"]
+        let on_files: bool = kind == "commit" || kind == "graph" || kind == "graphstats" || kind == "graphpick" || kind == "bring" || kind == "openers" || kind == "clients" || kind == "servers" || kind == "dash" || kind == "diff" || kind == "web" || kind == "copy" || kind == "trash" || kind == "codex" || kind == "review"
+        if on_files { for a in path.split("\x1f") { args.push(a.clone()) }; path = m.home.clone() }
+        if kind == "into" || kind == "models" || kind == "attach" { path = m.home.clone() }
+        // Wide, so no line is ever folded.
+        let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(1600.0, 600.0)
+        let env: Vec<(str, str)> = []
+        let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try { ui.terminal.LocalSession.spawn_with_env("/bin/sh", args.view_of(), path, size, env.view_of(), .None, [])? }
+        side.task_out.clear()
+        match move res {
+            .Ok(local) => {
+                let wake: Option<ui.FdWake> = match local.wait_handle().as_raw_fd() { .Some(fd) => sh.watch_fd(fd, EV_PTY), .None => .None }
+                side.task.push(Session { id: 0, local: move local, wake: move wake })
+            }
+            .Err(e) => { m.note = "Couldn't start: $e"; let _ = side.tasks.try_remove(0) }
+        }
+        return
+    }
+    if !drain(mut side.task, mut side.task_out, mut rx) { return }
+    end_session(mut side.task, 0, false)
+    let .Some(job) = side.tasks.try_remove(0) else { return }
+    let text: str = std.text.replace(std.text.replace(std.text.from_utf8_lossy(side.task_out.view_of()), "\r", ""), "\x1e", "")
+    m.dirty = true
+    match job.0 {
+        "apps" => {
+            let apps = parse_apps(job.1, text)
+            for a in mut apps { a.icon = side.icons.logo(a.icon); want_in(mut side, a.icon) }
+            m.apps.insert(job.1.clone(), move apps)
+        }
+        "files" => {
+            side.index = []
+            for line in text.split("\n") { let l: str = line.trim(); if !l.is_empty() { side.index.push(if l.starts_with("./") { l[2u64..l.len()].clone() } else { l }) } }
+            side.index_path = job.1.clone()
+            m.reading = false
+            m.finding = false
+            search_files(mut m, side)
+            if m.searching && !m.picking { find_files(mut m, side) }
+        }
+        "web" => {}
+        "review" => { let part: Vec<str> = job.1.split("\x1f"); let id: u64 = std.num.parse_u64(part[part.len() - 1]) ?? 0; for r in mut m.reviews { if r.source == id && r.stage != .Over { r.facts = text.clone(); r.told = true } } }
+        "models" => m.models = parse_models(text)
+        "clients" => for o in parse_openers(text) { if !o.icon.is_empty() { want_in(mut side, o.icon); m.client_icons.insert(o.app.clone(), o.icon.clone()) } }
+        "openers" => { m.openers = parse_openers(text); for o in m.openers { if !o.icon.is_empty() { want_in(mut side, o.icon) } } }
+        "attach" => if m.index_of(std.num.parse_u64(job.1) ?? 0) is .Some(i) {
+            let out: str = ""
+            for l in text.split("\n") { let at: str = l.trim(); if at.starts_with("/") { out.push("${std.text.replace(at, " ", "\\ ")} ") } }
+            if !out.is_empty() { let _ = m.tabs[i].chat.field.paste(to_field(out)) }
+        }
+        "servers" => { let list = parse_server_files(text); m.project_servers.insert(job.1.clone(), move list) }
+        "dash" => { m.dash = parse_dash(text); m.dashing = false }
+        "commit" => {
+            let parts = text.split("\x1d")
+            if parts.len() < 3 || !job.1.ends_with("\x1f${m.commit_open}") { return }
+            m.commit_text = parts[0].trim()
+            m.commit_files = parse_commit_files("${parts[1]}\x1d${parts[2]}")
+        }
+        "graph" => graph_came(mut m, mut side, job.1, text, false)
+        "graphstats" => graph_came(mut m, mut side, job.1, text, true)
+        "graphpick" => commit_came(mut m, job.1, text)
+        "bring" => origins_came(mut m, mut side, job.1, text, m.now_ns)
+        "diff" => {
+            let f = job.1.split("\x1f")
+            let .Some(i) = m.index_of(std.num.parse_u64(f[f.len() - 1]) ?? 0) else { return }
+            let split: bool = m.prefs.on("diff_split")
+            if std.mem.take(mut m.tabs[i].diff) is .Some(d) {
+                // Another scope or commit may have been asked for meanwhile.
+                if "${d.scope}" == f[1] && d.hash == f[2] {
+                    d.files = parse_diff(text)
+                    d.loading = false
+                    d.lay(split)
+                    go_to_file(mut d, if m.active() == .Some(i) { m.diff_scroll } else { 0.0 }, m.now_ns)
+                    d.focus = ""
+                }
+                m.tabs[i].diff = .Some(move d)
+            }
+        }
+        "codex" => {
+            let found: str = text.trim()
+            if found.starts_with("/") { for t in mut m.tabs { if t.agent == .Codex && t.session == job.1 { t.live_file = found.clone(); t.live_read = 0 } } }
+        }
+        "copy" | "trash" => {
+            m.note = text.trim().split("\n")[0].clone()
+            side.index_path = ""
+            side.stale = true
+            side.looked_ns = 0
+            refresh_files(mut m, mut side)
+        }
+        "into" => {
+            let first: str = ""
+            let .Some(i) = space_at(m, job.1) else { return }
+            let k: u64 = keep_space(mut m.spaces, m.workspaces[i])
+            for line in text.split("\n") {
+                let path: str = line.trim()
+                if path.ends_with("/") && path.len() > 1 { path = path[0u64..(path.len() - 1u64)].clone() }
+                if !path.starts_with("/") { continue }
+                if first.is_empty() { first = path.clone() }
+                if !m.spaces[k].folders.contains(path) { m.spaces[k].folders.push(path) }
+            }
+            if first.is_empty() { return }
+            reload(mut m)
+            for w in m.workspaces { for pr in w.projects { want_in(mut side, pr.icon) } }
+            // Added from the sidebar, it is what comes next.
+            if m.settings == 0 { m.queue.push(.Go { path: first, tab: 0 }) }
+        }
+        _ => {
+            let path: str = text.trim()
+            if path.ends_with("/") && path.len() > 1 { path = path[0u64..(path.len() - 1u64)].clone() }
+            if path.starts_with("/") {
+                if !m.added.contains(path) { m.added.push(path.clone()) }
+                add_projects(mut m)
+                m.queue.push(.Go { path, tab: 0 })
+            }
+        }
+    }
+}

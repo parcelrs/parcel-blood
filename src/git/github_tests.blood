@@ -1,0 +1,87 @@
+namespace parcel
+
+priv const PRS: str = r#"[{"number":4,"title":"Add it","url":"https://github.com/a/b/pull/4","headRefName":"feat","isDraft":false,"reviewDecision":"APPROVED","author":{"login":"me"},"reviewRequests":[],"isCrossRepository":false,"mergeStateStatus":"CLEAN","statusCheckRollup":[{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"},{"name":"lint","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://x/lint"},{"name":"docs","status":"COMPLETED","conclusion":"SKIPPED"},{"context":"ci/legacy","state":"PENDING"}]},{"number":5,"title":"Other","url":"u","headRefName":"theirs","isDraft":true,"reviewDecision":"","author":{"login":"you"},"reviewRequests":[{"login":"me"}],"isCrossRepository":true,"statusCheckRollup":[]}]"#
+
+priv fn hub_of(prs: str, runs: str, tip: str, now: str) -> Hub {
+    let text: str = "me\n\x1e\x1e$prs\x1e$runs\x1e[{\"number\":1,\"title\":\"a\",\"url\":\"u\",\"assignees\":[],\"labels\":[{\"name\":\"bug\"}]},{\"number\":2,\"title\":\"b\",\"url\":\"u\",\"assignees\":[{\"login\":\"me\"}],\"labels\":[]}]\x1e[{\"number\":3,\"headRefName\":\"old\",\"baseRefName\":\"main\",\"isCrossRepository\":false},{\"number\":2,\"headRefName\":\"feat\",\"isCrossRepository\":false}]\x1e{\"squashMergeAllowed\":false,\"mergeCommitAllowed\":true,\"rebaseMergeAllowed\":true,\"viewerDefaultMergeMethod\":\"SQUASH\"}\x1e$tip\x1e$now\x1e"
+    parse_hub(text, "feat") ?? Hub { error: "unread" }
+}
+
+test "a failing check wins and skipped ones don't count" {
+    let h = hub_of(PRS, "[]", "", "0")
+    assert h.error.is_empty() && h.pulls.len() == 2 && h.me == "me"
+    let c = h.checks_of("feat") ?? Checks { state: .Passing, total: 0 }
+    assert c.state == .Failing && c.total == 3 && c.failed == 1 && c.pending == 1 && c.name == "lint" && c.url == "https://x/lint"
+    assert c.label() == "1 of 3 checks failing" && h.pulls[0].status() == "approved · 1 of 3 checks failing" && h.pulls[1].status() == "draft"
+    assert h.pulls[0].mine && !h.pulls[0].asks_me && h.pulls[1].asks_me && h.pull_of("theirs") is .None
+}
+
+test "issues of mine come first, merged branches without an open pull request, and the ways to merge" {
+    let h = hub_of(PRS, "[]", "", "0")
+    assert h.issues.len() == 2 && h.issues[0].number == 2 && h.issues[0].mine && h.issues[1].label == "bug"
+    assert h.merged.len() == 1 && h.merged[0] == "old"
+    assert h.how("") == "merge" && h.how("rebase") == "rebase" && h.how("squash") == "merge"
+}
+
+test "a commit just pushed waits for its own run" {
+    let runs: str = r#"[{"headSha":"aa","status":"completed","conclusion":"failure","workflowName":"CI","url":"u"},{"headSha":"aa","status":"completed","conclusion":"success","workflowName":"CI"},{"headSha":"bb","status":"completed","conclusion":"success","workflowName":"Docs"}]"#
+    let soon = hub_of("[]", runs, "cc 1000", "1100").checks_of("feat") ?? Checks { state: .Passing, total: 0 }
+    assert soon.state == .Pending && soon.name == "starting"
+    let late = hub_of("[]", runs, "cc 1000", "2000").checks_of("feat") ?? Checks { state: .Passing, total: 0 }
+    assert late.state == .Failing && late.total == 1
+    assert hub_of("[]", runs, "", "0").checks_of("main") is .None
+}
+
+test "what can't be read says why, and other remotes say nothing" {
+    let bad = parse_hub("me\x1egh: To get started, run gh auth login\x1e\x1e\x1e\x1e\x1e\x1e\x1e1\x1e", "main") ?? Hub {}
+    assert bad.error.starts_with("gh: To get started") && parse_hub("", "main") is .None
+}
+
+priv fn on_branch() -> Git { Git { branch: "feat", base: "main", remote: true, upstream: true, own: 2, changes: [], commits: [] } }
+
+priv fn with_pull(merge: str, review: str, draft: bool, state: Option<CheckState>) -> Next {
+    let checks: Option<Checks> = match state { .Some(s) => .Some(Checks { state: s, total: 1, failed: if s == .Failing { 1 } else { 0 } }), .None => .None }
+    next_of(on_branch(), .Some(Hub { branch: "feat", pulls: [Pull { number: 7, title: "t", url: "u", branch: "feat", merge: merge.clone(), review: review.clone(), draft, checks }] }), .None, false)
+}
+
+test "the next step walks from the pull request to the cleanup" {
+    let hub: Hub = Hub { branch: "feat" }
+    assert next_of(on_branch(), .None, .None, false) == .None && next_of(on_branch(), .Some(hub.clone()), .None, false) == .CreatePr
+    let waiting = on_branch(); waiting.ahead = 1
+    assert next_of(waiting, .Some(hub.clone()), .None, false) == .None
+    let home = on_branch(); home.branch = "main"
+    assert next_of(home, .Some(hub.clone()), .None, false) == .None
+    assert with_pull("CLEAN", "", false, .Some(CheckState.Failing)) == .FixCi(1) && with_pull("CLEAN", "CHANGES_REQUESTED", false, .None) == .FixComments(7)
+    assert with_pull("BEHIND", "", false, .None) == .Update("main") && with_pull("CLEAN", "", true, .None) == .Ready(7)
+    assert with_pull("CLEAN", "APPROVED", false, .Some(CheckState.Pending)) == .None && with_pull("BLOCKED", "REVIEW_REQUIRED", false, .None) == .None
+    assert with_pull("BLOCKED", "APPROVED", false, .None) == .Investigate(7) && with_pull("CLEAN", "APPROVED", false, .Some(CheckState.Passing)) == .Merge(7)
+    let done = Hub { branch: "feat", merged: ["feat"] }
+    assert next_of(on_branch(), .Some(done.clone()), .Some(("id", "Vercel")), false) == .Deploy { id: "id", name: "Vercel" }
+    assert next_of(on_branch(), .Some(done.clone()), .None, false) == .Drop("feat") && next_of(on_branch(), .Some(done), .None, true) == .DropTree("feat")
+    let odd = on_branch(); odd.changes.push(Change { status: "!", path: "a", staged: false, conflict: true })
+    assert next_of(odd, .None, .None, false) == .Resolve
+}
+
+test "news are what changed, not what is" {
+    let a = Hub { branch: "feat", pulls: [Pull { number: 7, title: "t", url: "u", branch: "feat", mine: true, checks: .Some(Checks { state: .Pending, total: 1 }) }] }
+    let b = a.clone()
+    assert hub_news(a, b).is_empty()
+    b.pulls[0].checks = .Some(Checks { state: .Failing, total: 1, failed: 1, name: "lint" })
+    b.pulls[0].review = "APPROVED"
+    b.pulls.push(Pull { number: 8, title: "Look", url: "u", branch: "x", asks_me: true })
+    let n = hub_news(a, b)
+    assert n.len() == 3 && n[0] == "Checks failed on feat: lint" && n[1] == "#7 approved" && n[2] == "Review requested: #8 Look"
+}
+
+priv fn try_draft(out: str, who: str) -> (str, str) { match parse_draft(out, who) { .Ok(x) => x, .Err(e) => ("", e) } }
+
+test "an agent's answer gives a title and a description without its credits" {
+    let (t, b) = (try_draft("hi\x1d```\nTITLE: Add the thing.\nBODY:\n- one\n- two\n\n🤖 Generated with [Claude Code](x)\n```\x1d0\x1d\x1e", "Claude Code"))
+    assert t == "Add the thing" && b == "- one\n- two"
+    assert parse_draft("\x1d\x1d127\x1d\x1e", "Codex") == .Err("Codex is not installed.") && parse_draft("\x1dhello\x1d0\x1d\x1e", "Codex") is .Err(_)
+}
+
+test "an issue goes after the goal's last step" {
+    assert add_step("# G\n\n## Steps\n- [x] a\n- [ ] b\n\n## Notes\n- n\n", "#2 c") == "# G\n\n## Steps\n- [x] a\n- [ ] b\n- [ ] #2 c\n\n## Notes\n- n\n"
+    assert add_step("# G\n", "c") == "# G\n\n## Steps\n- [ ] c\n" && add_step("# G\n## Steps\n- [ ] a", "c").contains("a")
+}

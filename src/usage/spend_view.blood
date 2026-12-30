@@ -1,0 +1,366 @@
+/// What the agents cost in the title bar, and the panel under it: the project's spend over time, the plans' limits and the
+/// accounts. Laid out by the same measures as the Rust Parcel's `usage_view.rs`.
+namespace parcel
+
+/// What is done in the panel.
+pub enum SpendMsg {
+    /// The sum or the ring in the title bar was clicked; the panel is closed.
+    Pill, Ring, Shut
+    /// Spend or Limits; 1 this workspace, 2 all projects, 3 the accounts, 0 back; how far back; now or the pace; whose limits.
+    Tab(u64), Page(u64), Range(u64), Chart(u64), Provider(u64)
+    Details, Read, Auto, Login { tool: str, profile: str }, LoginMore(str), Go { path: str, tab: u64 }
+}
+
+pub struct Spend {
+    open: bool = false
+    tab: u64 = 0, page: u64 = 0, range: u64 = 1, provider: u64 = 0
+    chart: bool = false, details: bool = false
+    /// When what it draws began to grow in.
+    since_ns: u64 = 0
+    /// The logs' sums or the accounts are being read because it was asked for.
+    reading: bool = false
+    spent: Spent = Spent {}
+    accounts: Vec<Accounts> = []
+    remembered: Map<str, (Quota, i64)> = Map.new()
+    history: Map<str, Vec<(i64, f64)>> = Map.new()
+    /// How far east of UTC this computer is, in seconds.
+    off: i64 = 0
+    /// "tool|profile" that is being switched to, and the logins shown whole.
+    going: str = ""
+    /// The one asked for meanwhile, and the login chosen by hand for each agent: that one stays until it is used up.
+    after: str = ""
+    chosen: Map<str, str> = Map.new()
+    unfolded: Vec<str> = []
+}
+
+priv const GROW_NS: u64 = 550_000_000
+priv const SPEND_W: f32 = 340.0
+
+/// The panel's bars still grow.
+pub fn Model.spend_moves(m: Model, now: u64) -> bool { m.spend.open && now.saturating_sub(m.spend.since_ns) < GROW_NS + 30_000_000 }
+
+/// How far they have grown, 0 to 1.
+pub fn Spend.grown(s: Spend, now: u64) -> f32 {
+    let t: f32 = std.num.min(now.saturating_sub(s.since_ns).to_f32() / GROW_NS.to_f32(), 1.0)
+    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+}
+
+/// The agents with limits to show: key, name and limits. Claude's come with its accounts only. Codex's as its provider says,
+/// for the account in use, else what Codex wrote last.
+pub fn Model.plans(m: Model) -> Vec<(str, str, Vec<Limit>)> {
+    let none: Vec<Limit> = []
+    let out: Vec<(str, str, Vec<Limit>)> = [("claude", "Claude", none)]
+    let live: Vec<Limit> = []
+    for a in m.spend.accounts { if a.tool == "codex" { if a.quota is .Some(q) { live = q.aged(0, m.clock).limits() } } }
+    if live.is_empty() { live = m.limits.clone() }
+    if !live.is_empty() { out.push(("codex", "Codex", move live)) }
+    out
+}
+
+priv fn left_color(p: Palette, left: f64) -> ui.Color { if left <= 15.0 { p.danger } else if left <= 45.0 { p.warning } else { p.success } }
+
+/// A line of text as high as the other Parcel's lines are, so what is stacked keeps its distances.
+priv fn say_line(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, pt: f32, face: u8) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(line_h(pt)), align: .Center }) { mut v => v.text("t", text, ink(mut v, color, pt, face)) }
+}
+
+/// The same, cut where the room ends.
+priv fn fill_line(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, pt: f32, face: u8) {
+    v.row(key, ui.Box { h: fixed(line_h(pt)), align: .Center }) { mut v => v.text_box("t", text, .Fill, .Hug, ink(mut v, color, pt, face)) }
+}
+
+priv fn line_h(pt: f32) -> f32 { (pt * 1.618 + 0.5).to_u64().to_f32() }
+
+/// Options side by side that share the width, with one highlight that slides to the chosen one.
+priv fn tracked_wide(mut v: ui.View<Msg>, p: Palette, key: str, pt: f32, wide: f32, labels: Vec<str>, chosen: u64, send: |u64| -> Msg) {
+    let h: f32 = pt + 9.0
+    let n: f32 = labels.len().to_f32()
+    let each: f32 = (wide - 4.0 - 2.0 * (n - 1.0)) / n
+    v.stack(key, ui.Box { w: fixed(wide), h: fixed(h + 4.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(peek_soft(p)) }) }) { mut v =>
+        let at: f32 = v.spring("x", 2.0 + chosen.to_f32() * (each + 2.0), motion.MORPH)
+        v.row("under", ui.Box { h: fixed(h + 4.0), pad: ui.Insets { left: std.num.max(at, 0.0), top: 2.0 } }) { mut v =>
+            v.rect("pill", ui.Box { w: fixed(each), h: fixed(h), style: v.style(ui.Style { radius: 6.0, bg: .Some(p.card), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: if p.dark { 0.3 } else { 0.08 } }) })
+        }
+        v.decorative()
+        v.row("items", ui.Box { h: fixed(h + 4.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            for i in 0..labels.len() {
+                v.row_ix(i, ui.Box { w: fixed(each), h: fixed(h), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(send(i))
+                    v.describe_label(labels[i])
+                    v.text("t", labels[i], v.style(ui.Style { color: .Some(if i == chosen { p.text } else { p.muted }), hover_color: .Some(p.text), inherit_hover: true, font: ui.Font.sized(pt, ui.FACE_REGULAR), text_trim: .Cap }))
+                }
+            }
+        }
+    }
+}
+
+/// Grounds on the panel, mixed for its colour.
+priv fn peek_ink(p: Palette) -> ui.Color { if p.dark { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { hsl(240.0, 0.10, 0.10) } }
+priv fn peek_soft(p: Palette) -> ui.Color { ui.Color.over_srgb(p.peek, peek_ink(p), if p.dark { 0.035 } else { 0.028 }) }
+priv fn peek_strong(p: Palette) -> ui.Color { ui.Color.over_srgb(p.peek, peek_ink(p), if p.dark { 0.065 } else { 0.058 }) }
+priv fn peek_border(p: Palette) -> ui.Color { ui.Color.over_srgb(p.peek, peek_ink(p), 0.08) }
+
+priv fn rule(mut v: ui.View<Msg>, p: Palette, key: str, side: f32) {
+    v.row(key, ui.Box { h: fixed(1.0), pad: ui.Insets.xy(side, 0.0) }) { mut v => v.rect("l", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(peek_border(p)) }) }) }
+}
+
+/// A bar that is full up to `part`, with a tick at `tick` when that isn't below zero.
+priv fn meter(mut v: ui.View<Msg>, p: Palette, key: str, wide: f32, high: f32, part: f64, color: ui.Color, tick: f64) {
+    v.stack(key, ui.Box { w: fixed(wide), h: fixed(high) }) { mut v =>
+        v.rect("track", ui.Box { w: fixed(wide), h: fixed(high), style: v.style(ui.Style { corners: .Capsule, bg: .Some(peek_strong(p)) }) })
+        let w: f32 = wide * std.num.clamp(part, 0.0, 1.0).to_f32()
+        if w >= 0.5 { v.rect("full", ui.Box { w: fixed(w), h: fixed(high), style: v.style(ui.Style { corners: .Capsule, bg: .Some(color) }) }) }
+        if tick >= 0.0 {
+            let (x, ink_of): (f32, ui.Color) = (wide * std.num.clamp(tick, 0.0, 1.0).to_f32(), p.muted)
+            v.canvas_static("tick", ui.Size { w: wide, h: high }) { mut c =>
+                c.line(ui.canvas.Pt.new(c.bounds.x + x + 0.75, c.bounds.y - 2.0), ui.canvas.Pt.new(c.bounds.x + x + 0.75, c.bounds.y + high + 2.0), ui.canvas.StrokeStyle { width: 1.5, ink: ink_of })
+            }
+        }
+    }
+}
+
+/// The sum and the ring in the title bar.
+priv fn draw_pill(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let spent: f64 = m.spend.spent.total(m.path)
+    let plans = m.plans()
+    let at: Option<u64> = .None
+    for i in 0..plans.len() { if !plans[i].2.is_empty() && (at is .None || i == m.spend.provider) { at = .Some(i) } }
+    let ring: Option<(str, Limit)> = .None
+    if at is .Some(i) { if binding(plans[i].2, m.clock) is .Some(b) { ring = .Some((plans[i].1.clone(), plans[i].2[b].clone())) } }
+    if spent < 0.01 && ring is .None { return }
+    v.row("usage", ui.Box { w: .Hug, h: fixed(22.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(p.card), hover_bg: .Some(p.window), pressed_bg: .Some(p.press) }) }) { mut v =>
+        if spent >= 0.01 {
+            v.row("sum", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                v.on_click(.Spend(.Pill))
+                v.describe_label("Agent spend")
+                v.text("t", money(spent), ink(mut v, p.text, 12.0, ui.FACE_BOLD))
+            }
+            hint(mut v, "Agent spend in this project, estimated at API rates", 0)
+        }
+        if ring is .Some(r) {
+            let left: f64 = r.1.left(m.clock)
+            v.row("ring", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 4.0 } }) { mut v =>
+                v.on_click(.Spend(.Ring))
+                v.describe_label("Agent limits")
+                let (part, color): (f32, ui.Color) = ((left / 100.0).to_f32(), left_color(p, left))
+                v.canvas_static("r", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                    let o = ui.canvas.Pt.new(c.bounds.x + 6.5, c.bounds.y + 6.5)
+                    let r: f32 = 6.5 - 13.0 / 12.0
+                    c.arc(o, r, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 13.0 / 6.0, ink: ui.Color.with_alpha(color, 0.2) })
+                    if part > 0.005 { c.arc(o, r, 0.0 - std.f32.HALF_PI, std.f32.TAU * std.num.min(part, 0.9999) - std.f32.HALF_PI, ui.canvas.StrokeStyle { width: 13.0 / 6.0, ink: color }) }
+                }
+            }
+            hint(mut v, "${r.0} ${r.1.label}: ${percent_of(left)}% left. Click for limits", 0)
+        }
+    }
+}
+
+/// Where the pills in the title bar end.
+priv fn title_end(m: Model) -> f32 {
+    let (x, _, cw, _) = m.card()
+    let inset: f32 = 12.0 * m.strips().to_f32()
+    x + cw - std.num.max(inset, x + cw - m.win_w + 70.0)
+}
+
+pub fn draw_spend(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let s = m.spend
+    let pad: f32 = if s.page > 0 { 8.0 } else { 16.0 }
+    let top: f32 = TITLE_H / 2.0 + 17.0
+    v.stack("spend", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.on_click(.Spend(.Shut))
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(std.num.min(title_end(m) - hauls_pill_w(m, mut v), m.win_w - 8.0) - SPEND_W, 8.0), top } }) { mut v =>
+            v.col("box", ui.Box { w: fixed(SPEND_W), max_h: std.num.max(m.win_h - top - 12.0, 160.0), style: raised(mut v, p, 10.0, 0.0) }) { mut v =>
+                v.on_click(.Nothing)
+                v.scroll("in${s.page}", ui.Box { w: fixed(SPEND_W), max_h: std.num.max(m.win_h - top - 14.0, 158.0) }) { mut v =>
+                    v.col("c", ui.Box { gap: if s.page > 0 { 4.0 } else { 12.0 }, pad: ui.Insets.all(pad) }) { mut v =>
+                        if s.page == 1 { draw_spend_tabs(m, p, mut v) }
+                        else if s.page == 2 { draw_spend_projects(m, p, mut v) }
+                        else if s.page == 3 { draw_logins(m, p, mut v) }
+                        else {
+                            v.row("tabs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                tracked_wide(mut v, p, "tab", 12.0, SPEND_W - 32.0 - 32.0, ["Spend", "Limits"], std.num.min(s.tab, 1), { i => .Spend(.Tab(i)) })
+                                read_button(m, p, mut v, 26.0)
+                            }
+                            if s.tab == 1 { draw_limits(m, p, mut v) } else { draw_costs(m, p, mut v) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn read_button(m: Model, p: Palette, mut v: ui.View<Msg>, box_pt: f32) {
+    v.row("read", ui.Box { w: fixed(box_pt), h: fixed(box_pt), align: .Center, justify: .Center, style: v.style(ui.Style { radius: if box_pt > 24.0 { 7.0 } else { 6.0 }, hover_bg: .Some(peek_strong(p)), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(.Spend(.Read))
+        v.describe_label("Read again")
+        if m.spend.reading { ui.kit.spinner(mut v, "s", 12.0, p.icon) } else { lucide(m, mut v, "i", "refresh-cw", 16.0, 13.0, "i") }
+    }
+    hint(mut v, "Read again", 0)
+}
+
+/// The head of a page behind the panel's first one.
+priv fn back_head(m: Model, p: Palette, mut v: ui.View<Msg>, title: str, read: bool) {
+    v.row("head", ui.Box { h: fixed(32.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.row("back", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(peek_strong(p)) }) }) { mut v =>
+            v.on_click(.Spend(.Page(0)))
+            v.describe_label("Back")
+            lucide(m, mut v, "i", "chevron-left", 16.0, 14.0, "i")
+        }
+        fill_line(mut v, "t", title, p.text, 13.5, ui.FACE_BOLD)
+        if read { read_button(m, p, mut v, 24.0) }
+    }
+}
+
+priv fn range_label(range: u64, n: u64) -> str { if range == 3 { "All time" } else { "Last $n days" } }
+
+/// The agents' tabs of this window that hold a conversation, and what each cost.
+priv fn talk_costs(m: Model) -> Vec<(u64, str, f64)> {
+    let out: Vec<(u64, str, f64)> = []
+    for i in 0..m.tabs.len() {
+        let t = m.tabs[i]
+        if t.path != m.path || t.session.is_empty() || t.agent != .Claude && t.agent != .Codex { continue }
+        out.push((t.id, t.title.clone(), m.spend.spent.sessions.lookup(t.session) ?? 0.0))
+    }
+    out
+}
+
+priv fn agent_of(tool: str) -> Agent { if tool == "Codex" { .Codex } else { .Claude } }
+
+/// The project's spend: ever, by agent, and day by day.
+priv fn draw_costs(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let s = m.spend
+    let today: i64 = m.clock / 86400
+    let n: u64 = s.spent.reach(s.range, today)
+    let pr = current(m)
+    let name: str = pr.name.clone()
+    for t in pr.trees { if t.path == m.path && !t.main { name = "This worktree" } }
+    let (total, tools) = (s.spent.total(m.path), s.spent.by_tool(m.path))
+    v.col("sum", ui.Box { gap: 2.0 }) { mut v =>
+        fill_line(mut v, "n", name, p.muted, 12.0, ui.FACE_REGULAR)
+        say_line(mut v, "t", money(total), p.text, 27.0, ui.FACE_BOLD)
+        if !tools.is_empty() {
+            v.row("tools", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                for i in 0..tools.len() {
+                    v.row_ix(i, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        agent_icon(m, mut v, "i", agent_of(tools[i].0), 12.0)
+                        say_line(mut v, "n", tools[i].0, p.muted, 12.0, ui.FACE_REGULAR)
+                        say_line(mut v, "c", money(tools[i].1), p.text, 12.0, ui.FACE_REGULAR)
+                    }
+                }
+            }
+        }
+        if m.active() is .Some(i) {
+            if s.spent.sessions.lookup(m.tabs[i].session) is .Some(c) {
+                v.row("here", ui.Box { gap: 6.0, align: .Center }) { mut v => say_line(mut v, "n", "This conversation", p.muted, 12.0, ui.FACE_REGULAR); say_line(mut v, "c", money(c), p.text, 12.0, ui.FACE_REGULAR) }
+            }
+        }
+    }
+    rule(mut v, p, "rule", 0.0)
+    tracked_wide(mut v, p, "range", 12.0, SPEND_W - 32.0, ["7D", "30D", "90D", "All"], s.range, { i => .Spend(.Range(i)) })
+    let days = s.spent.daily(n, m.path, today)
+    let (period, most): (f64, f64) = (0.0, 0.01)
+    for d in days { period += d; most = std.num.max(most, d) }
+    v.row("period", ui.Box { gap: 12.0, align: .End }) { mut v =>
+        v.col("a", ui.Box {}) { mut v => say_line(mut v, "l", range_label(s.range, n), p.muted, 12.0, ui.FACE_REGULAR); say_line(mut v, "c", money(period), p.text, 19.0, ui.FACE_BOLD) }
+        v.col("b", ui.Box { w: .Hug, align: .End }) { mut v => say_line(mut v, "l", "Daily average", p.muted, 12.0, ui.FACE_REGULAR); say_line(mut v, "c", money(period / n.to_f64()), p.text, 14.0, ui.FACE_REGULAR) }
+    }
+    let grow: f32 = s.grown(m.now_ns)
+    let wide: f32 = SPEND_W - 32.0
+    // More days than there are points for gaps stand side by side.
+    let gap: f32 = if n > 150 { 0.0 } else if n > 60 { 1.0 } else { 2.0 }
+    let each: f32 = (wide - gap * (n - 1).to_f32()) / n.to_f32()
+    v.row("bars", ui.Box { w: fixed(wide), h: fixed(84.0), gap, align: .End }) { mut v =>
+        for i in 0..n {
+            let h: f32 = std.num.max((days[i] / most).to_f32() * 84.0 * grow, if days[i] > 0.0 { 2.0 } else { 1.0 })
+            let bg: ui.Color = if days[i] <= 0.0 { peek_border(p) } else if i + 1 == n { ui.Color.over_srgb(p.peek, p.text, 0.7) } else { ui.Color.over_srgb(p.peek, p.muted, 0.45) }
+            // The whole column answers the pointer, so a low bar is as easy to point at as a high one.
+            v.col_ix(i, ui.Box { w: fixed(each), h: fixed(84.0), justify: .End }) { mut v =>
+                v.rect("b", ui.Box { w: fixed(each), h: fixed(h), style: v.style(ui.Style { bg: .Some(bg), radii: .Some(ui.CornerRadii { tl: std.num.min(2.0, each / 2.0), tr: std.num.min(2.0, each / 2.0), br: 0.0, bl: 0.0 }) }) })
+            }
+            hint(mut v, "${day_short(today + 1 - n.to_i64() + i.to_i64())} · ${money(days[i])}", 0)
+        }
+    }
+    v.row("ends", ui.Box { align: .Center }) { mut v => fill_line(mut v, "a", day_short(today + 1 - n.to_i64()), p.faint, 11.0, ui.FACE_REGULAR); say_line(mut v, "b", "Today", p.faint, 11.0, ui.FACE_REGULAR) }
+    let talks = talk_costs(m)
+    let sum: f64 = 0.0
+    for t in talks { sum += t.2 }
+    spend_row(m, p, mut v, "ws", "This workspace", "${talks.len()} tab${if talks.len() == 1 { "" } else { "s" }}", sum, 1)
+    let all: f64 = 0.0
+    for d in s.spent.daily(n, "", today) { all += d }
+    spend_row(m, p, mut v, "all", "All projects", "", all, 2)
+    v.row("info", ui.Box { gap: 6.0, align: .Start }) { mut v =>
+        v.row("i", ui.Box { w: fixed(12.0), h: fixed(18.0), align: .Center }) { mut v => lucide(m, mut v, "i", "info", 12.0, 12.0, "f") }
+        // The logs are counted by the other Parcel; when it hasn't for hours, the sums say so.
+        let late: str = if m.costs_at > 0 && m.clock - m.costs_at > 10800 { " Counted ${ago_at(m.costs_at, m.clock)}." } else { "" }
+        v.text_box("t", "Estimated at API rates. Spend from logs since deleted is kept.$late", .Fill, .Hug, prose(mut v, p.faint, 11.0, ui.FACE_REGULAR, 18.0))
+    }
+}
+
+priv fn spend_row(m: Model, p: Palette, mut v: ui.View<Msg>, key: str, label: str, more: str, much: f64, page: u64) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(peek_soft(p)), hover_bg: .Some(peek_strong(p)) }) }) { mut v =>
+        v.on_click(.Spend(.Page(page)))
+        v.describe_label(label)
+        fill_line(mut v, "l", label, p.text, 12.5, ui.FACE_REGULAR)
+        if !more.is_empty() { say_line(mut v, "m", more, p.muted, 12.5, ui.FACE_REGULAR) }
+        say_line(mut v, "c", money(much), p.text, 12.5, ui.FACE_REGULAR)
+        lucide(m, mut v, "i", "chevron-right", 13.0, 13.0, "f")
+    }
+}
+
+/// The open conversations, one by one.
+priv fn draw_spend_tabs(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    back_head(m, p, mut v, "This workspace", false)
+    let talks = talk_costs(m)
+    v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+        for t in talks {
+            v.row("t${t.0}", ui.Box { h: fixed(32.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(peek_soft(p)) }) }) { mut v =>
+                v.on_click(.Spend(.Go { path: m.path.clone(), tab: t.0 }))
+                v.describe_label(t.1)
+                fill_line(mut v, "n", t.1, p.text, 13.0, ui.FACE_REGULAR)
+                say_line(mut v, "c", money(t.2), p.muted, 13.0, ui.FACE_REGULAR)
+            }
+        }
+        if talks.is_empty() { v.row("none", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => say_line(mut v, "t", "No agent conversations open in tabs.", p.faint, 12.0, ui.FACE_REGULAR) } }
+    }
+}
+
+/// Every project's spend in the chosen range.
+priv fn draw_spend_projects(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let s = m.spend
+    let today: i64 = m.clock / 86400
+    let n: u64 = s.spent.reach(s.range, today)
+    let list: Vec<Project> = []
+    let at: Vec<(str, u64)> = []
+    for w in m.workspaces {
+        for pr in w.projects {
+            if list.any({ o => o.path == pr.path }) { continue }
+            at.push((pr.path.clone(), list.len()))
+            for t in pr.trees { at.push((t.path.clone(), list.len())) }
+            list.push(pr.clone())
+        }
+    }
+    let (rows, rest) = s.spent.by_project(n, today, at, list.len())
+    let all: f64 = 0.0
+    for d in s.spent.daily(n, "", today) { all += d }
+    let most: f64 = std.num.max(if rows.is_empty() { rest } else { rows[0].1 }, 0.01)
+    back_head(m, p, mut v, "All projects", false)
+    v.row("sum", ui.Box { align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 4.0 } }) { mut v => fill_line(mut v, "l", range_label(s.range, n), p.muted, 12.0, ui.FACE_REGULAR); say_line(mut v, "c", money(all), p.text, 12.0, ui.FACE_REGULAR) }
+    v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+        for r in rows {
+            let pr = list[r.0]
+            let on: bool = pr.path == m.path || pr.trees.any({ t => t.path == m.path })
+            v.col("p${r.0}", ui.Box { gap: 4.0, pad: ui.Insets.xy(8.0, 6.0), style: v.style(ui.Style { radius: 7.0, bg: if on { .Some(peek_soft(p)) } else { .None }, hover_bg: .Some(peek_soft(p)) }) }) { mut v =>
+                v.on_click(.Spend(.Go { path: pr.path.clone(), tab: 0 }))
+                v.describe_label(pr.name)
+                spend_share(mut v, p, pr.name, r.1, r.1 / most, p.text)
+            }
+        }
+        if rest >= 0.01 { v.col("rest", ui.Box { gap: 4.0, pad: ui.Insets.xy(8.0, 6.0) }) { mut v => spend_share(mut v, p, "Other folders", rest, rest / most, p.muted) } }
+    }
+}
+
+priv fn spend_share(mut v: ui.View<Msg>, p: Palette, name: str, much: f64, part: f64, color: ui.Color) {
+    v.row("a", ui.Box { gap: 12.0, align: .Center }) { mut v => fill_line(mut v, "n", name, color, 13.0, ui.FACE_REGULAR); say_line(mut v, "c", money(much), p.text, 13.0, ui.FACE_REGULAR) }
+    meter(mut v, p, "b", SPEND_W - 34.0, 3.0, part, ui.Color.over_srgb(p.peek, p.muted, 0.6), -1.0)
+}

@@ -1,0 +1,129 @@
+/// The panel beside a folded project while the pointer rests on it, after the Rust Parcel: its servers and apps, a
+/// field that filters them, and a way to add a server.
+namespace parcel
+
+/// `key` is the project; empty when no panel shows. `y` is where the pointer was, `left_ns` when it went away.
+pub struct Pick { key: str = "", y: f32 = 0.0, left_ns: u64 = 0, at: u64 = 0, words: ui.TextField = ui.TextField {} }
+
+pub enum PickRow { Near(Server), App(App) }
+
+/// How long the pointer may take from the row to the panel.
+pub const PICK_NS: u64 = 180_000_000
+priv const PICK_W: f32 = 280.0
+priv const PICK_HEAD: f32 = 35.0
+priv const PICK_ROW: f32 = 33.0
+
+pub fn pick_field() -> ui.Id { ui.Id.root().child("root").child("pick").child("at").child("box").child("top").child("words") }
+
+/// What the panel lists: every word typed is somewhere in the row.
+pub fn Model.pick_rows(m: Model) -> Vec<PickRow> {
+    let out: Vec<PickRow> = []
+    let words: Vec<str> = []
+    for w in m.pick.words.value.lower().split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    for s in m.near(m.pick.key) { if has_words("${s.name} ${s.host} ${protocol_name(s.kind)}", words) { out.push(.Near(s.clone())) } }
+    if m.apps.get_view(m.pick.key) is .Some(l) { for a in l { if has_words("${a.name} ${a.kind} ${a.path}", words) { out.push(.App(a.clone())) } } }
+    out
+}
+
+priv fn has_words(text: str, words: Vec<str>) -> bool {
+    let low: str = text.lower()
+    for w in words { if !low.contains(w) { return false } }
+    true
+}
+
+/// Where the panel is: beside the sidebar, by the row it belongs to.
+pub fn Model.pick_place(m: Model) -> ui.Rect {
+    let h: f32 = std.num.min(2.0 + PICK_HEAD + 8.0 + PICK_ROW * m.pick_rows().len().to_f32() + 30.0, 300.0)
+    let left: f32 = std.num.min(m.left_w + 18.0, std.num.max(m.win_w - PICK_W - 8.0, 8.0))
+    ui.Rect.new(left, std.num.max(std.num.min(m.pick.y - 30.0, m.win_h - 320.0), TITLE_H), PICK_W, h)
+}
+
+/// The project whose row is at this height of the window.
+pub fn Model.project_at(m: Model, y: f32) -> Option<str> {
+    if m.folded { return .None }
+    let at: f32 = y - LIST_TOP + m.list_scroll
+    let top: f32 = 0.0
+    for i in listed(m) {
+        let pr = m.workspaces[m.ws].projects[i]
+        if at >= top && at < top + 31.0 { return .Some(pr.path.clone()) }
+        top += 31.0 + 30.0 * kids(m, pr).to_f32()
+    }
+    .None
+}
+
+/// Follows the pointer: rows open the panel, the panel keeps it, anywhere else lets it go. Says which project's to open.
+pub fn Model.pick_track(mut m: Model, now: u64) -> Option<str> {
+    if m.menu is .Some(_) || m.sheet is .Some(_) || m.acts.open || m.hauls.open || m.searching || m.settings > 0 || !m.moving.is_empty() || m.pulled != 0 { m.pick.key = ""; return .None }
+    let shows: bool = !m.left_hidden || m.peek_l.open == 1.0
+    let (x, y) = (m.mouse_x, m.mouse_y)
+    if !m.pick.key.is_empty() {
+        let r: ui.Rect = m.pick_place()
+        if r.contains(x, y) { m.pick.left_ns = 0; return .None }
+    }
+    if shows && x > 4.0 && x < m.left_w + 4.0 && y > TITLE_H + 36.0 && y < m.win_h - BOTTOM_H {
+        m.pick.left_ns = 0
+        if m.project_at(y) is .Some(path) {
+            if m.unfolded.contains(path) { m.pick.key = "" } else if path != m.pick.key { return .Some(path) }
+        }
+        return .None
+    }
+    if !m.pick.key.is_empty() && m.pick.left_ns == 0 { m.pick.left_ns = now }
+    .None
+}
+
+/// What a row of the panel does; the one after the last adds a server.
+pub fn Model.pick_msgs(m: Model, i: u64) -> Vec<Msg> {
+    let list = m.pick_rows()
+    if i >= list.len() { return [.Srv(.New(m.pick.key.clone()))] }
+    match list[i] {
+        .Near(s) => [.Go { path: m.pick.key.clone(), tab: 0 }, .Srv(.Open(s.id.clone()))]
+        .App(a) => for_app(m, a) ?? [.NewAt { path: m.pick.key.clone(), cwd: a.path.clone(), agent: .Shell }]
+    }
+}
+
+/// The page of what is in the app's folder, once that is known.
+priv fn for_app(m: Model, a: App) -> Option<Vec<Msg>> {
+    for t in m.tools(m.pick.key) { if t.dir == a.path { return .Some([.Act(.There { path: m.pick.key.clone(), id: t.id.clone(), line: "" })]) } }
+    .None
+}
+
+priv fn draw_pick(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let list = m.pick_rows()
+    let r: ui.Rect = m.pick_place()
+    let over: bool = r.contains(m.mouse_x, m.mouse_y) && m.mouse_y > r.y + PICK_HEAD
+    v.col("pick", ui.Box { h: .Fill, pad: ui.Insets { left: r.x, top: r.y }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("at", ui.Box { w: fixed(r.w), h: fixed(r.h), style: v.style(ui.Style { overlay: true }) }) { mut v =>
+            v.col("box", ui.Box { w: fixed(r.w), h: fixed(r.h), style: raised(mut v, p, 10.0, 0.0) }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("top", ui.Box { h: fixed(PICK_HEAD - 1.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 12.0, right: 8.0 } }) { mut v =>
+                    lucide(m, mut v, "i", "search", 14.0, 13.0, "i")
+                    let st = v.style(ui.Style { pad: ui.Insets.xy(2.0, 3.0), bg: .Some(p.peek), color: .Some(if m.pick.words.value.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+                    v.text_field("words", "Search apps and servers in ${name_of(m, m.pick.key)}", m.pick.words, ui.FieldSpec { h: fixed(24.0), style: st }, { move c => .PickFind(move c) })
+                }
+                v.rect("line", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+                v.scroll("list", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.all(4.0) }) { mut v =>
+                    for i in 0..(list.len() + 1u64) {
+                        let last: bool = i == list.len()
+                        let on: bool = v.hover_within(v.scope_id().index(i)) || !over && i == m.pick.at
+                        let st = v.style(ui.Style { radius: 7.0, bg: if on { .Some(p.card) } else { .None }, hover_bg: .Some(p.card), pressed_bg: .Some(p.card_press), shadow_blur: if on { 2.0 } else { 0.0 }, shadow_dy: if on { 1.0 } else { 0.0 }, shadow_alpha: if on { 0.06 } else { 0.0 } })
+                        v.row_ix(i, ui.Box { h: fixed(if last { 30.0 } else { 32.0 }), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                            v.on_click(.PickTake(i))
+                            if last {
+                                v.describe_label("Add server")
+                                lucide(m, mut v, "i", "plus", 15.0, 14.0, "i")
+                                v.text_box("t", "Add server", .Fill, .Hug, ink(mut v, p.muted, 12.5, ui.FACE_REGULAR))
+                            } else {
+                                let (icon, title, sub): (str, str, str) = match list[i] { .Near(s) => ("server", s.name.clone(), s.line()), .App(a) => (a.icon.clone(), a.name.clone(), a.kind.clone()) }
+                                v.describe_label(title)
+                                if icon != "server" && m.images.contains(icon) { picture(m, mut v, "i", icon, 15.0) } else { lucide(m, mut v, "i", if icon == "server" { "server" } else { "square-terminal" }, 15.0, 14.0, "i") }
+                                v.text_box("t", title, .Fill, .Hug, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+                                let w: f32 = std.num.min(v.measure_text(sub, ui.Font.sized(11.0, ui.FACE_REGULAR)) + 1.0, 120.0)
+                                v.text_box("s", sub, fixed(w), .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,157 @@
+/// The workspaces page of the settings, after the Rust Parcel's: a card for each, with its folders.
+namespace parcel
+
+priv const EMOJI: [str; 32] = [
+    "🌎", "🚀", "💼", "🏠", "🧪", "🛠️", "📦", "🔥", "⭐️", "🌱", "🎯", "🧩", "🖥️", "☁️", "🗂️", "🔒"
+    "🛒", "📱", "🎨", "📊", "⚡️", "🧭", "🏢", "🐳", "🦀", "🐘", "🌐", "📁", "🧾", "🎮", "📮", "🌙"
+]
+
+priv const NAME_KEY: str = "name"
+
+/// The field a workspace is named in, for the loop to give the keys to.
+pub fn space_field(m: Model) -> ui.Id {
+    let body: ui.Id = ui.Id.root().child("root").child("main").child("body").child("center").child("settings").child("page2").child("in").child("body")
+    (if m.ws_edit == 4 { body.child("new") } else { body.child("ws ${m.ws_at}").child("in").child("head") }).child(NAME_KEY)
+}
+
+/// The name typed can be taken: there is one, and no other workspace has it.
+pub fn name_ok(m: Model) -> bool { !m.ws_name.value.trim().is_empty() && name_free(m.workspaces, if m.ws_edit == 4 { "" } else { m.ws_at }, m.ws_name.value) }
+
+/// Where a name is typed, with its button; Enter takes it, too.
+priv fn name_entry(m: Model, p: Palette, button: str, mut v: ui.View<Msg>) {
+    let taken: bool = !m.ws_name.value.trim().is_empty() && !name_ok(m)
+    entry(mut v, p, NAME_KEY, "Client sites", m.ws_name, !taken, { move c => .SpaceName(move c) })
+    v.on_key(.Enter, ui.Mods {}, .SpaceNamed)
+    if taken { v.text("taken", "Name in use", ink(mut v, p.danger, 12.0, ui.FACE_REGULAR)) }
+    text_button(mut v, p, "ok", button, true, name_ok(m), .SpaceNamed)
+    icon_button(m, mut v, p, "no", "x", "Cancel  Esc", 24.0, .SpaceEdit { id: "", what: 0 })
+}
+
+priv fn page_spaces(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    v.text_box("about", "A workspace is a set of project folders. Switch between them from the icon above the project list. What you change here stays in Parcel Blood; the other Parcel keeps its own.", fixed(w), .Hug, prose(mut v, p.muted, 13.0, ui.FACE_REGULAR, 18.0))
+    if m.ws_edit == 4 { v.row("new", ui.Box { h: fixed(28.0), gap: 8.0, align: .Center }) { mut v => name_entry(m, p, "Create", mut v) } }
+    else { v.row("new", ui.Box { h: fixed(28.0), align: .Center }) { mut v => text_button(mut v, p, "make", "New workspace", true, true, .SpaceEdit { id: "", what: 4 }) } }
+    if m.workspaces.len() < 2 {
+        v.col("none", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(28.0), style: v.style(ui.Style { radius: 12.0, border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+            v.text("a", "No workspaces yet", ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+            v.text("b", "Create one and add the folders you work on together.", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+        }
+    }
+    // The one just made comes first until the settings close, so its folders can be added right there.
+    for i in 1..m.workspaces.len() { if m.workspaces[i].id == m.ws_new { draw_space(m, p, w, i, mut v) } }
+    for i in 1..m.workspaces.len() { if m.workspaces[i].id != m.ws_new { draw_space(m, p, w, i, mut v) } }
+    v.col("import", ui.Box { gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        v.text("t", "Import projects", ink(mut v, p.text, 13.0, ui.FACE_MEDIUM))
+        v.text_box("a", "Folders the apps on this Mac know: editors, coding agents, local site managers. Tick what to bring in; each app's list becomes a workspace here. Nothing is changed in those apps.", fixed(w), .Hug, prose(mut v, p.muted, 12.0, ui.FACE_REGULAR, 17.0))
+        draw_bring(m, p, w, mut v)
+        if can_follow(m.brought) {
+            v.col("sync", ui.Box { w: fixed(w), pad: ui.Insets.all(1.0), style: v.style(ui.Style { radius: 12.0, border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+                switch_row(m, p, w, true, "Keep in sync", "Apps that keep a list of their own (Orca, Local, Herd, DDEV) are read again at launch and every few minutes: projects added there show up, ones removed there go. Folders added here stay, and ones you left out stay out.", "sync_workspaces", mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_space(m: Model, p: Palette, w: f32, i: u64, mut v: ui.View<Msg>) {
+    let ws = m.workspaces[i]
+    let doing: u64 = if m.ws_at == ws.id { m.ws_edit } else { 0 }
+    v.col("ws ${ws.id}", ui.Box { pad: ui.Insets.all(1.0), style: v.style(ui.Style { radius: 12.0, border_w: 1.0, border: .Some(p.border), clip_children: true }) }) { mut v =>
+        v.col("in", ui.Box { w: fixed(w - 2.0) }) { mut v =>
+            v.row("head", ui.Box { h: fixed(52.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.row("icon", ui.Box { w: fixed(32.0), h: fixed(32.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, bg: .Some(if doing == 2 { p.card_press } else { p.card_hover }), hover_bg: .Some(p.card_press), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                    v.on_click(.SpaceEdit { id: ws.id.clone(), what: if doing == 2 { 0 } else { 2 } })
+                    v.describe_label("Icon of ${ws.name}")
+                    if ws.icon.is_empty() { lucide(m, mut v, "i", "layout-grid", 18.0, 15.0, "i") } else { v.text("e", ws.icon, ink(mut v, p.text, 17.0, ui.FACE_REGULAR)) }
+                }
+                hint(mut v, "Change icon", 0)
+                if doing == 1 { name_entry(m, p, "Rename", mut v) }
+                else {
+                    v.text("n", ws.name, ink(mut v, p.text, 14.0, ui.FACE_BOLD))
+                    if i == m.ws { v.row("on", ui.Box { w: .Hug, h: fixed(18.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.with_alpha(p.accent, 0.14)) }) }) { mut v => v.text("t", "Active", ink(mut v, p.accent, 11.0, ui.FACE_REGULAR)) } }
+                    v.text_box("c", if ws.folders.len() == 1 { "1 folder" } else { "${ws.folders.len()} folders" }, .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+                    icon_button(m, mut v, p, "rename", "pencil", "Rename", 24.0, .SpaceEdit { id: ws.id.clone(), what: 1 })
+                    if i != m.ws { text_button(mut v, p, "open", "Open", false, true, .WorkspacePick(i)) }
+                }
+            }
+            if doing == 2 { draw_emoji(m, p, w - 2.0, ws, mut v) }
+            for k in 0..ws.folders.len() { draw_folder(m, p, ws, k, mut v) }
+            divider(mut v, p, "foot")
+            v.row("foot", ui.Box { h: fixed(42.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                if doing == 3 {
+                    v.text_box("ask", "Delete this workspace? The folders stay on disk; only the workspace goes.", .Fill, .Hug, ink(mut v, p.text, 12.0, ui.FACE_REGULAR))
+                    text_button(mut v, p, "keep", "Keep", false, true, .SpaceEdit { id: "", what: 0 })
+                    red_button(mut v, p, "delete", "Delete", .SpaceDelete(ws.id.clone()))
+                } else {
+                    text_button(mut v, p, "add", "Add folders…", false, true, .SpaceAdd(ws.id.clone()))
+                    v.space()
+                    icon_button(m, mut v, p, "remove", "trash", "Delete workspace", 24.0, .SpaceEdit { id: ws.id.clone(), what: 3 })
+                }
+            }
+        }
+    }
+}
+
+priv fn red_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, msg: Msg) {
+    let over: ui.Color = ui.Color.over_srgb(p.danger, p.text, 0.12)
+    v.row(key, ui.Box { w: .Hug, h: fixed(26.0), align: .Center, justify: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(p.danger), hover_bg: .Some(over), pressed_bg: .Some(over) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        v.text("t", label, ink(mut v, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 12.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn draw_emoji(m: Model, p: Palette, w: f32, ws: Workspace, mut v: ui.View<Msg>) {
+    let each: u64 = 16
+    let side: f32 = std.num.min((w - 20.0) / each.to_f32(), 36.0)
+    v.col("emoji", ui.Box { pad: ui.Insets { left: 10.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+        for r in 0..(EMOJI.len() / each) {
+            v.row_ix(r, ui.Box { h: fixed(side) }) { mut v =>
+                for c in 0..each {
+                    let e: str = EMOJI[r * each + c].clone()
+                    v.row_ix(c, ui.Box { w: fixed(side), h: fixed(side), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 7.0, bg: if e == ws.icon { .Some(p.card_press) } else { .None }, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                        v.on_click(.SpaceIcon { id: ws.id.clone(), icon: e.clone() })
+                        v.describe_label(e)
+                        v.text("e", e, ink(mut v, p.text, 18.0, ui.FACE_REGULAR))
+                    }
+                }
+            }
+        }
+        if !ws.icon.is_empty() {
+            v.row("none", ui.Box { w: .Hug, h: fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                v.on_click(.SpaceIcon { id: ws.id.clone(), icon: "" })
+                v.describe_label("Use the default icon")
+                lucide(m, mut v, "i", "rotate-ccw", 14.0, 13.0, "i")
+                v.text("t", "Use default", ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+/// A folder of a workspace; one that isn't on the disk says so, and can still be taken out.
+priv fn draw_folder(m: Model, p: Palette, ws: Workspace, k: u64, mut v: ui.View<Msg>) {
+    let path: str = ws.folders[k].clone()
+    let name: str = ""
+    for pr in ws.projects { if pr.path == path { name = pr.name.clone() } }
+    let here: bool = !name.is_empty()
+    if !here { name = base_name(path) }
+    let hovered: bool = v.hover_within(v.scope_id().child("f $path"))
+    v.stack("f $path", ui.Box { h: fixed(34.0), style: v.style(ui.Style { hover_bg: .Some(p.card_hover) }) }) { mut v =>
+        // Opens the project. A row without any answer to the pointer would never count as hovered.
+        v.on_click(if here { .Go { path: path.clone(), tab: 0 } } else { .MenuClose })
+        v.describe_label(path)
+        v.rect("line", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+        v.row("r", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            lucide(m, mut v, "i", "folder", 15.0, 14.0, "i")
+            v.text("n", name, ink(mut v, if here { p.text } else { p.muted }, 13.0, ui.FACE_REGULAR))
+            if !here { v.text("gone", "missing", ink(mut v, p.danger, 12.0, ui.FACE_REGULAR)) }
+            v.text_box("p", short_path(path, m.home), .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+        }
+        if hovered {
+            v.row("over", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 12.0 } }) { mut v =>
+                v.row("x", ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(p.card_hover), radius: 6.0 }) }) { mut v =>
+                    icon_button(m, mut v, p, "b", "x", "Take out of the workspace", 20.0, .SpaceDrop { id: ws.id.clone(), path: path.clone() })
+                }
+            }
+        }
+    }
+}

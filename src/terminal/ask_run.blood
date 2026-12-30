@@ -1,0 +1,91 @@
+/// Answers what the terminals ask (see ask.blood).
+namespace parcel
+
+priv fn asks_dir(m: Model) -> str { "${m.live_dir}/asks-${m.run_id}" }
+
+/// The command itself, first in the PATH of every terminal, and the folder for its questions.
+priv fn make_asks(m: Model) needs { std.sys.Fs } {
+    if m.live_dir.is_empty() { return }
+    let _: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all("${m.live_dir}/bin")?
+        if !((try std.sys.Fs.exists(asks_dir(m))).ok() ?? false) { std.sys.Fs.create_dir_mode(asks_dir(m), 448u32)? }
+        // Made anew under another name and moved in place, so a terminal never runs half of it.
+        let file: str = "${m.live_dir}/bin/parcel"
+        if ((try std.sys.Fs.read_text(file)).ok() ?? "") != ASK_SCRIPT {
+            let fresh: str = "$file.${m.run_id}"
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .CreateNew, 493u32)?
+            let done = try std.sys.Fs.write_all(fd, std.bytes.of_str(ASK_SCRIPT).view_of())
+            std.sys.Fs.close(move fd)?
+            done?
+            std.sys.Fs.rename(fresh, file)?
+        }
+    }
+}
+
+priv fn seats(m: Model) -> Vec<Seat> {
+    let out: Vec<Seat> = []
+    for t in m.tabs {
+        if t.exited || t.agent == .Viewer || t.flat() && !t.chat.on || !(t.agent.smart() || t.agent == .Shell) { continue }
+        let smart: bool = t.agent.smart()
+        out.push(Seat { id: t.id, title: still_title(t.title), agent: if smart { agent_name(t.agent) } else { "" }, name: if smart { t.agent.full() } else { "" }, cwd: if t.cwd.is_empty() { project_path(t.path) } else { t.cwd.clone() }
+            state: match act_state(m, t) { 1 => "waiting", 0 => "working", _ => "idle" } })
+    }
+    out
+}
+
+priv fn hear_asks(mut m: Model, now: u64) needs { std.sys.Fs } {
+    if m.live_dir.is_empty() { return }
+    let dir: str = asks_dir(m)
+    for f in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if !f.name.starts_with("q-") || f.name.ends_with(".new") { continue }
+        let text: str = (try std.sys.Fs.read_text("$dir/${f.name}")).ok() ?? ""
+        let _ = try std.sys.Fs.remove("$dir/${f.name}")
+        let said: Result<str, str> = match parse_question(text) { .Some(q) => answer_ask(mut m, q, now), .None => .Err("Parcel didn't understand that.\n") }
+        let out: str = match said { .Ok(t) => "0\n$t", .Err(t) => "1\n$t" }
+        let _ = try std.sys.Fs.write_atomic("$dir/a-${f.name[2u64..f.name.len()]}", std.bytes.of_str(out).view_of())
+    }
+}
+
+priv fn answer_ask(mut m: Model, q: Question, now: u64) -> Result<str, str> needs { std.sys.Fs } {
+    match q.word {
+        "ls" => .Ok(seats_text(seats(m), q.me))
+        "read" => {
+            let s = pick_seat(seats(m), q.who, q.cwd, q.me)?
+            let .Some(i) = m.index_of(s.id) else { return .Err("That terminal was just closed.\n") }
+            let who: str = if s.name.is_empty() { "Terminal" } else { s.name.clone() }
+            if q.reply && !s.agent.is_empty() {
+                let said: str = turn_of(m, i, []).1
+                if !said.is_empty() { return .Ok("# $who (${s.id}), ${s.state} · last reply\n\n${said.trim_end()}\n") }
+            }
+            if m.tabs[i].asleep { return .Err("$who (${s.id}) hasn't been opened since Parcel started, so there is nothing on its screen.\n") }
+            .Ok("# $who (${s.id}), ${s.state} · last ${q.lines} lines\n\n${screen_end(vt.format_terminal_plain(m.tabs[i].pane.term, q.lines), q.lines)}")
+        }
+        "open" => { m.queue.push(.ViewFile(q.who.clone())); .Ok("") }
+        "diff" => {
+            if m.git.lookup(m.path) is .Some(g) { for k in 0..g.changes.len() { if "${m.path}/${g.changes[k].path}" == q.who { m.queue.push(.Change(k)); return .Ok("") } } }
+            .Err("${q.who} has no changes in the project shown.\n")
+        }
+        "project" => {
+            let best: str = ""
+            for w in m.workspaces { for p in w.projects {
+                if kin(q.who, p.path) && !p.path.starts_with("${q.who}/") && p.path.len() > best.len() { best = p.path.clone() }
+                for t in p.trees { if t.path == q.who { best = t.path.clone() } }
+            } }
+            if best.is_empty() { return .Err("${q.who} isn't in Parcel's projects. Add it with ⌘O.\n") }
+            m.queue.push(.Go { path: best, tab: 0 })
+            .Ok("")
+        }
+        "ship" => { m.queue.push(.ShipShow); .Ok("") }
+        "refresh" => { m.queue.push(.Reload); .Ok("") }
+        "toast" => { say(mut m, q.who, false, now); .Ok("") }
+        "bypass" => {
+            if q.who == "on" || q.who == "off" { m.queue.push(.Choose { key: "bypass_permissions", value: if q.who == "on" { "true" } else { "false" } }); return .Ok("Agents start without permission prompts: ${q.who}\n") }
+            .Ok("Agents start without permission prompts: ${if m.prefs.on("bypass_permissions") { "on" } else { "off" }}\n")
+        }
+        "status" => {
+            for s in seats(m) { if s.id == q.me { return .Ok("Parcel Blood $VERSION\n  Terminal  ${s.id} · ${s.title}\n  Folder    ${s.cwd}\n") } }
+            .Ok("Parcel Blood $VERSION\n")
+        }
+        _ => .Err("Parcel doesn't know \"${q.word}\".\n")
+    }
+}

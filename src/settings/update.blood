@@ -1,0 +1,161 @@
+/// The app's own updates: reads the signed list of releases, tells which one is newer, and holds the commands that fetch
+/// it, check it and put it in place once the app has quit. The list is the other Parcel's; this app only ever takes
+/// what stands under "blood" in it, so it can't turn into the other one.
+namespace parcel
+
+pub const UPDATE_URL: str = "https://github.com/parcelrs/parcel/releases/latest/download/latest.json"
+/// The public half of the key releases are signed with (Ed25519, hex).
+pub const UPDATE_KEY: str = "2137f76cdc4a9f6e45b4be09daa2b95e1a75052286ce4d51cf72b5d7ce212448"
+
+@derive(std.Eq)
+pub enum RenewStage { Idle, Checking, Latest, Available, Downloading, Ready, Failed }
+
+/// `why` says why this build doesn't update itself; empty when it does.
+pub struct Renew { stage: RenewStage = .Idle, version: str = "", notes: Vec<(str, str)> = [], error: str = "", why: str = "" }
+
+pub enum RenewDo { Check, Download, Restart }
+
+pub struct Release { version: str, notes: Vec<(str, str)>, url: str, sha: str }
+
+/// Whether `sig` (base64) is `key`'s (hex) signature of exactly these bytes.
+pub fn signed_by(key: str, bytes: Vec<u8>, sig: str) -> bool {
+    let raw: Vec<u8> = []
+    if (try raw.push_hex_decoded(key)) is .Err(_) { return false }
+    if raw.len() != 32 { return false }
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { k[i] = raw[i] }
+    let .Ok(s) = try std.enc.base64_decode_vec(std.bytes.of_str(sig.trim()).view_of(), .Standard) else { return false }
+    if s.len() != 64 { return false }
+    std.crypto.ed25519_verify_bytes(k, bytes.view_of(), s.view_of()) == .Valid
+}
+
+priv fn count_in(t: str) -> Option<u64> { try { .Some(std.num.parse_u64(t)?) } catch { _ => .None } }
+
+/// The numbers and what follows the dash; nothing for what isn't a version.
+priv fn version_of(text: str) -> Option<(Vec<u64>, str)> {
+    let t: str = if text.starts_with("v") { text[1u64..text.len()].clone() } else { text.clone() }
+    let main: str = t.split("+")[0].clone()
+    let pre: str = ""
+    if (try main.find("-")).ok() is .Some(at) { pre = main[(at + 1u64)..main.len()].clone(); main = main[0u64..at].clone() ; if pre.is_empty() { return .None } }
+    // It names a folder and goes to a command, so nothing else gets through.
+    for b in std.bytes.of_str(pre).view_of() { if !(b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 46u8 || b == 45u8) { return .None } }
+    let nums: Vec<u64> = []
+    for part in main.split(".") { let .Some(n) = count_in(part) else { return .None }; nums.push(n) }
+    if nums.len() != 3 { return .None }
+    .Some((nums, pre))
+}
+
+/// In semver order: 1.0.0 comes after 1.0.0-beta.2, and that after 1.0.0-beta.1. What can't be read is never newer.
+pub fn is_newer(candidate: str, current: str) -> bool {
+    let .Some(a) = version_of(candidate) else { return false }
+    let .Some(b) = version_of(current) else { return false }
+    for i in 0..3u64 { if a.0[i] != b.0[i] { return a.0[i] > b.0[i] } }
+    if a.1.is_empty() || b.1.is_empty() { return a.1.is_empty() && !b.1.is_empty() }
+    let (x, y): (Vec<str>, Vec<str>) = (a.1.split("."), b.1.split("."))
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] == y[i] { continue }
+        return match (count_in(x[i]), count_in(y[i])) {
+            (.Some(p), .Some(q)) => p > q
+            (.Some(_), .None) => false
+            (.None, .Some(_)) => true
+            _ => x[i] > y[i]
+        }
+    }
+    x.len() > y.len()
+}
+
+priv fn said_in(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+/// This app's release for this kind of Mac; nothing when the list has none. Nightly takes "blood-nightly" when that is the
+/// newer of the two, so nobody on it is left behind by a release.
+pub fn parse_release(text: str, target: str, nightly: bool) -> Option<Release> {
+    let .Some(all) = (try std.json.Value.parse(text)).ok() else { return .None }
+    let plain = release_in(all, "blood", target)
+    if !nightly { return plain }
+    let .Some(early) = release_in(all, "blood-nightly", target) else { return plain }
+    if plain is .Some(p) { if !is_newer(early.version, p.version) { return .Some(move p) } }
+    .Some(move early)
+}
+
+priv fn release_in(all: std.json.Value, channel: str, target: str) -> Option<Release> {
+    let .Some(r) = all.get_view(channel) else { return .None }
+    let .Some(files) = r.get_view("artifacts") else { return .None }
+    let .Some(f) = files.get_view(target) else { return .None }
+    let (version, url, sha): (str, str, str) = (said_in(r, "version"), said_in(f, "url"), said_in(f, "sha256"))
+    if version_of(version) is .None || url.is_empty() || sha.len() != 64 { return .None }
+    let notes: Vec<(str, str)> = []
+    if r.get_view("changes") is .Some(list) {
+        for i in 0..std.num.min(list.len(), 40) {
+            let .Some(c) = list.at_view(i) else { continue }
+            let title: str = said_in(c, "title")
+            if !title.is_empty() { notes.push((title, said_in(c, "detail"))) }
+        }
+    }
+    .Some(Release { version, notes, url, sha })
+}
+
+/// The app this program runs from, or nothing for a bare program.
+pub fn bundle_of(program: str) -> str {
+    match (try program.find(".app/Contents/MacOS/")).ok() { .Some(at) => program[0u64..(at + 4u64)].clone(), .None => "" }
+}
+
+/// Why it can't be replaced where it is.
+pub fn renew_why(app: str) -> str {
+    if app.is_empty() { return "This build isn't running from an app, so it isn't updated." }
+    if app.contains("/AppTranslocation/") || app.starts_with("/Volumes/") { return "Move Parcel Blood to Applications to get updates." }
+    ""
+}
+
+/// `$$1` the list's address, `$$2` where to keep it, `$$3` who asks, `$$4` what may be fetched. Says how it went and the kind of Mac.
+pub const RENEW_CHECK: str = r#"u=$1; d=$2
+say() { printf '\035%s\035%s\036' "$1" "$(uname -m)"; exit; }
+get() { /usr/bin/curl -fsSL --proto "=$4" --proto-redir "=https" --connect-timeout 15 --max-time 40 --max-filesize 2000000 -A "$3" -o "$2" "$1" 2>/dev/null; }
+mkdir -p "$d" || say folder
+rm -f "$d/latest.json" "$d/latest.json.sig"
+get "$u" "$d/latest.json" "$3" "$4"; case $? in 0) ;; 22|37) say none ;; *) say offline ;; esac
+get "$u.sig" "$d/latest.json.sig" "$3" "$4"; case $? in 0|22|37) say ok ;; *) say offline ;; esac
+"#
+
+/// `$$1` the address, `$$2` its SHA-256, `$$3` the folder, `$$4` the version, `$$5` who asks, `$$6` what may be fetched.
+/// What was fetched before is used again when it is whole.
+pub const RENEW_FETCH: str = r#"d=${3:?}; zip=$d/new.zip; new=$d/new
+say() { printf '\035%s\036' "$1"; exit; }
+sum() { /usr/bin/shasum -a 256 "$zip" 2>/dev/null | cut -d' ' -f1; }
+if [ "$(sum)" != "$2" ]; then
+  rm -f "$zip"
+  /usr/bin/curl -fsSL --proto "=$6" --proto-redir "=https" --connect-timeout 15 --max-time 1800 --max-filesize 400000000 -A "$5" -o "$zip" "$1" 2>/dev/null || { rm -f "$zip"; say offline; }
+  [ "$(sum)" = "$2" ] || { rm -f "$zip"; say wrong; }
+fi
+rm -rf "$new"; mkdir -p "$new" || say folder
+/usr/bin/ditto -x -k "$zip" "$new" 2>/dev/null || { rm -rf "$new"; say room; }
+app="$new/Parcel Blood.app"; info="$app/Contents/Info.plist"
+key() { /usr/libexec/PlistBuddy -c "Print :$1" "$info" 2>/dev/null; }
+[ "$(key CFBundleIdentifier)" = com.insya.parcel.blood ] && [ "$(key CFBundleShortVersionString)" = "$4" ] && /usr/bin/codesign --verify --deep --strict "$app" 2>/dev/null || { rm -rf "$new"; say wrong; }
+/usr/bin/xattr -dr com.apple.quarantine "$app" 2>/dev/null
+rm -f "$zip"
+say ready
+"#
+
+/// Waits for the app to quit, puts the new one in its place and starts it. One that doesn't say it started within half a
+/// minute is taken out again and the old one comes back. `$$1` the app's process, `$$2` the app, `$$3` the new one,
+/// `$$4` the file a good start writes, `$$5` the old version, `$$6` the new one, `$$7` what opens an app.
+pub const RENEW_SWAP: str = r#"cur=${2:?}; new=${3:?}; mark=${4:?}; bak="$cur.previous"
+back() { "$7" -n "$cur" --args --update-rolled-back "$6"; exit 1; }
+i=0
+while kill -0 "$1" 2>/dev/null; do [ $i -lt 300 ] || exit 1; sleep 0.2; i=$((i+1)); done
+[ -d "$new" ] || back "$@"
+rm -rf "$bak"
+mv "$cur" "$bak" || back "$@"
+if ! mv "$new" "$cur"; then rm -rf "$cur"; mv "$bak" "$cur"; back "$@"; fi
+rm -f "$mark"
+"$7" -n "$cur" --args --updated-from "$5"
+i=0
+while [ $i -lt 60 ]; do
+  if [ -f "$mark" ]; then rm -rf "$bak"; exit 0; fi
+  sleep 0.5; i=$((i+1))
+done
+pkill -f "$cur/Contents/MacOS/" 2>/dev/null
+sleep 1
+rm -rf "$cur"; mv "$bak" "$cur"
+back "$@"
+"#

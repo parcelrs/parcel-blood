@@ -1,0 +1,148 @@
+/// What agents and shells say of themselves in files of their own.
+namespace parcel
+
+/// The part of a file after `from`, up to `most` of its end.
+priv fn read_from(path: str, from: u64, most: u64) -> (str, u64) needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return ("", from) }
+    if st.len <= from { return ("", st.len) }
+    let start: u64 = if st.len - from > most { st.len - most } else { from }
+    let got = std.bytes.Bytes.with_capacity(st.len - start)
+    if (try std.sys.Fs.open(path, .Read)).ok() is .Some(fd) {
+        let _ = try std.sys.Fs.read_at(fd, start, st.len - start, mut got)
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    // Only whole lines; the rest is read with its end.
+    let all = got.view_of()
+    let end: u64 = all.len()
+    while end > 0 && all[end - 1] != 10u8 { end -= 1 }
+    (std.text.from_utf8_lossy(all[0u64..end]), start + end)
+}
+
+/// Where the agents write what they are doing.
+priv fn make_live(mut m: Model) needs { std.sys.Fs, std.sys.Clock } {
+    let dir: str = "${m.home}/Library/Application Support/Parcel Blood/live"
+    // A quote in the path would end the one it stands in.
+    if dir.contains("'") { return }
+    let made: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        // Left by a run that was cut off.
+        for f in std.sys.Fs.list(dir)? {
+            let old: bool = match (try std.sys.Fs.stat("$dir/${f.name}")).ok() { .Some(st) => std.sys.Clock.wall().ns - st.modified.ns > 172_800_000_000_000, .None => false }
+            if old && is_session_id(f.name) { let _ = try std.sys.Fs.remove("$dir/${f.name}") }
+            if old && f.name.starts_with("asks-") { let _ = try std.sys.Fs.remove_tree("$dir/${f.name}") }
+        }
+        let script: Vec<u8> = []
+        script.push_str(LIVE_SCRIPT)
+        std.sys.Fs.write("$dir/say.sh", script)?
+        let settings: Vec<u8> = []
+        settings.push_str(live_settings("$dir/say.sh", m.prefs.on("hide_agent_credits")))
+        std.sys.Fs.write("$dir/settings.json", settings)?
+        std.sys.Fs.make_dir_all("$dir/zsh")?
+        let first: Vec<u8> = []
+        first.push_str(ZSH_FIRST)
+        std.sys.Fs.write("$dir/zsh/.zshenv", first)?
+    }
+    if made is .Ok(_) { m.live_dir = dir; if m.run_id.is_empty() { m.run_id = "${std.sys.Clock.wall().ns / 1_000_000}" }; make_asks(m) }
+}
+
+/// Where the shells of this run write what failed.
+priv fn shell_said(m: Model) -> str { "${m.live_dir}/shells-${m.run_id}" }
+
+/// Commands that ran for a while and failed, told like the ones of the project's page.
+priv fn hear_shells(mut m: Model, mut side: Side, now: u64) needs { std.sys.Fs } {
+    if m.live_dir.is_empty() { return }
+    let (text, read) = read_from(shell_said(m), side.shells_read, 100_000)
+    side.shells_read = read
+    for f in parse_ended(text) {
+        let place: str = match m.index_of(f.0) { .Some(i) => name_of(m, project_path(m.tabs[i].path)), .None => "" }
+        dev_ended(mut m, f.3, place, f.2, f.1.to_i64(), now)
+        if !f.4 { continue }
+        tell_of(m, mut side, "notify_failed", 1, if f.3.is_empty() { "Terminal" } else { f.3.clone() }, "Failed with status ${f.1} after ${took(f.2)}${if place.is_empty() { "" } else { " in $place" }}", now)
+    }
+}
+
+/// Takes in what the agents said since the last look.
+priv fn hear(mut m: Model, mut side: Side, now: u64) needs { std.sys.Fs } {
+    if now.saturating_sub(side.heard_ns) < 250_000_000 { return }
+    side.heard_ns = now
+    hear_shells(mut m, mut side, now)
+    hear_asks(mut m, now)
+    // What a closed tab said isn't kept.
+    for f in side.told { if !m.tabs.any({ t => t.live_file == f }) { let _ = try std.sys.Fs.remove(f) } }
+    side.told = []
+    for t in m.tabs { if t.agent == .Claude && !t.live_file.is_empty() { side.told.push(t.live_file.clone()) } }
+    for i in 0..m.tabs.len() {
+        // A review waiting from before the restart is read from its conversation, whether its tab runs again or not.
+        if m.tabs[i].asleep && m.tabs[i].agent == .Codex && m.tabs[i].live_file.is_empty() && !m.tabs[i].session.is_empty() && m.review_of(m.tabs[i].id) is .Some(_) {
+            let id: str = m.tabs[i].session.clone()
+            if !side.sought.contains("asleep $id") { side.sought.push("asleep $id"); side.tasks.push(("codex", id)) }
+        }
+        if m.tabs[i].asleep || m.tabs[i].exited { continue }
+        if m.tabs[i].agent == .Codex && m.tabs[i].live_file.is_empty() && !m.tabs[i].session.is_empty() {
+            let id: str = m.tabs[i].session.clone()
+            if !side.sought.contains(id) { side.sought.push(id.clone()); side.tasks.push(("codex", id)) }
+        }
+        if m.tabs[i].live_file.is_empty() { continue }
+        let codex: bool = m.tabs[i].agent == .Codex
+        let (text, read) = read_from(m.tabs[i].live_file, m.tabs[i].live_read, if codex { 400_000 } else { 4_000_000 })
+        m.tabs[i].live_read = read
+        if text.is_empty() { continue }
+        let live: u64 = 0
+        let worked: bool = m.tabs[i].live == WORKING || m.tabs[i].live == ASKING
+        if codex { live = codex_live(text); if live == DONE { m.tabs[i].turns += 1 } } else {
+            for line in text.split("\n") {
+                if line.is_empty() { continue }
+                let n = read_news(line)
+                if n.live == DONE && worked { m.tabs[i].turns += 1 }
+                if n.live > 0 { worked = n.live != DONE }
+                if n.live > 0 { if !(n.again && live == ASKING || n.again && live == 0 && m.tabs[i].live == ASKING) { m.tabs[i].ask = n.ask.clone() }; live = n.live }
+                // After /clear it is another conversation; it counts once it was written.
+                if is_session_id(n.session) && n.session != m.tabs[i].session && ((try std.sys.Fs.exists(n.file)).ok() ?? false) { m.tabs[i].session = n.session.clone() }
+            }
+        }
+        if live == 0 { continue }
+        let before: u64 = m.tabs[i].live
+        m.tabs[i].live = live
+        m.dirty = true
+        // It says it works before it draws that it does.
+        if live == WORKING && before != WORKING { m.tabs[i].last_out_ns = now }
+        if live == WORKING && before != WORKING && before != ASKING { m.tabs[i].turn_ns = now }
+        if live == ASKING && before != ASKING { tell(m, mut side, i, false, now) }
+        // A turn worth hearing about: one that ran for a while.
+        if live == DONE && before != DONE && before != 0 && now.saturating_sub(m.tabs[i].turn_ns) >= 15_000_000_000 { tell(m, mut side, i, true, now) }
+        let away: bool = m.active() != .Some(i) && m.dock_tab() != .Some(i)
+        if live == DONE && (before == WORKING || before == ASKING) && away { m.tabs[i].unseen = true }
+    }
+}
+
+/// Finds the conversation of a Codex tab that just started one: the only new file made in its folder.
+priv fn find_codex(mut m: Model, mut side: Side) needs { std.sys.Fs } {
+    let waiting: Vec<u64> = []
+    for i in 0..m.tabs.len() { if m.tabs[i].agent == .Codex && !m.tabs[i].asleep && !m.tabs[i].exited && m.tabs[i].session.is_empty() { waiting.push(i) } }
+    if waiting.is_empty() { return }
+    let fresh: Vec<(str, str)> = []
+    for f in codex_files(m.home) {
+        if side.codex_seen.contains(f) { continue }
+        let id: str = codex_id(base_name(f))
+        let used: bool = id.is_empty()
+        for t in m.tabs { if t.session == id { used = true } }
+        if !used { fresh.push((f.clone(), id)) }
+    }
+    for i in waiting {
+        let cwd: str = if m.tabs[i].cwd.is_empty() { project_path(m.tabs[i].path) } else { m.tabs[i].cwd.clone() }
+        let same: u64 = 0
+        for k in waiting { let c: str = if m.tabs[k].cwd.is_empty() { m.tabs[k].path.clone() } else { m.tabs[k].cwd.clone() }; if c == cwd { same += 1 } }
+        let found: Vec<str> = []
+        for f in fresh {
+            let head = std.bytes.Bytes.with_capacity(4096)
+            let opened = (try std.sys.Fs.open(f.0, .Read)).ok()
+            if move opened is .Some(fd) {
+                let _ = try std.sys.Fs.read_some_max(fd, mut head, 4096)
+                let _ = try std.sys.Fs.close(move fd)
+            }
+            if std.text.from_utf8_lossy(head.view_of()).contains("\"cwd\":${std.json.encode(cwd)}") { found.push(f.1.clone()) }
+        }
+        // Two could be either's; guessing would open someone else's conversation.
+        if same == 1 && found.len() == 1 { m.tabs[i].session = found[0].clone() }
+    }
+}

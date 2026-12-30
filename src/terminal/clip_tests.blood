@@ -1,0 +1,13 @@
+namespace parcel
+
+test "a quoted block loses its bar and its breaks at the terminal's width" {
+    assert tidy_copied("▎ one two three four\n▎ five\n▎\n▎ - six", 22) == "one two three four five\n\n- six"
+    assert tidy_copied("▎ short\n▎ next", 80) == "short\nnext"
+    assert tidy_copied("ls -la\n▎ x\nplain", 80) == "ls -la\n▎ x\nplain" && tidy_copied("a  \nb", 80) == "a  \nb"
+    assert tidy_copied("  ▎ ğüş ıİ", 80) == "ğüş ıİ"
+}
+
+test "the Mac's editing keys reach a shell's line" {
+    assert line_key(127, 1u32, false) == "\x15" && line_key(63234, 1u32, true) == "\x01" && line_key(63235, 1u32, true) == "\x05"
+    assert line_key(63234, 4u32, true) == "\x1bb" && line_key(63234, 4u32, false) == "" && line_key(13, 2u32, true) == "\x1b\r" && line_key(13, 0u32, true) == ""
+}

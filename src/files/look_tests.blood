@@ -1,0 +1,47 @@
+/// What a file is, its first lines, and pages made of HTML and Markdown.
+namespace parcel
+
+test "every ending has one family" {
+    assert family_of("a/B.PNG") == .Image && family_of("x.svg") == .Vector && family_of("r.PDF") == .Page && family_of("a.tar.gz") == .Archive && family_of("Makefile") == .Text && family_of("main.rs") == .Text
+    assert kind_words("r.pdf") == "PDF document" && kind_words("a.zip") == "ZIP archive" && kind_words("a.xlsx") == "XLSX spreadsheet" && kind_words("LICENSE") == "File" && kind_words("x.dmg") == "DMG disk image"
+    assert looked_at("README.md") && looked_at("a.html") && looked_at("a.png") && !looked_at("a.rs")
+}
+
+test "the first lines of a file" {
+    let s = words_of(std.bytes.of_str("a\tb\nİki\u{200B}\nüç").view_of(), false, 12)
+    assert s.is == .Words && s.lines == ["a    b", "İki", "üç"]
+    assert words_of(std.bytes.of_str("a\nhal").view_of(), true, 12).lines == ["a"]
+    assert words_of(std.bytes.of_str("a\nb\n").view_of(), false, 1).lines == ["a"]
+    assert words_of(std.bytes.of_str("").view_of(), false, 5).is == .Empty
+    assert words_of(std.bytes.of_str("a\x00b").view_of(), false, 5).is == .Note
+}
+
+test "a picture fits its room" {
+    assert fit(100.0, 50.0, 200.0, 200.0) == (200.0, 100.0) && fit(50.0, 100.0, 200.0, 200.0) == (100.0, 200.0) && fit(0.0, 5.0, 9.0, 9.0) == (0.0, 0.0)
+}
+
+test "HTML reads as a page" {
+    let b = page_of("a.html", "<!doctype html><html><head><title>no</title><style>p{}</style></head><body><h1>Merhaba &amp; <b>dünya</b></h1><p>Bir\n  <strong>iki</strong> üç.</p><ul><li>a</li><li>b<ul><li>c</li></ul></li></ul><ol><li>x</li><li>y</li></ol><pre>let a = 1 &lt; 2;\n  b</pre><script>var x = '<p>';</script><!-- <p>gone</p> --><table><tr><th>K</th><th>V</th></tr><tr><td>1</td><td>2</td></tr></table></body></html>")
+    let said: str = ""
+    for x in b { said.push(match x.shape { .Head => "H", .Para => "P", .Item => "I", .Code => "C", .Row => "R", .Rule => "-", .Quote => "Q", .Pic => "p" }) }
+    assert said == "HPIIIIICRR"
+    assert b[0].runs[0].text == "Merhaba & dünya" && b[4].deep == 1 && b[6].mark == "2." && b[7].runs[0].text == "let a = 1 < 2;\n  b" && b[9].runs.len() == 2
+}
+
+test "Markdown leaves its settings out" {
+    let b = page_of("a.md", "---\ntitle: x\n---\n# Hi\n\ntext")
+    assert b.len() == 2 && b[0].shape == .Head
+}
+
+test "pictures and tags in Markdown" {
+    let b = page_of("/r/a.md", "<p align=\"center\"><img src=\"assets/b.png\" alt=\"Banner\"></p>\n\n**[Site](https://x.y)** · [i](z)\n![Demo](d/e.svg \"t\")\n[![CI](https://ci/b.svg)](https://ci)\n```\n<b>![x](y.png)\n```")
+    assert b.len() == 5
+    assert b[0].shape == .Pic && b[0].mark == "/r/assets/b.png" && b[0].runs[0].text == "Banner"
+    assert b[1].runs[0].text == "Site" && b[2].shape == .Pic && b[2].mark == "/r/d/e.svg" && b[3].shape == .Para && b[3].runs[0].text == "CI" && b[4].shape == .Code
+}
+
+test "a card's hint" {
+    let t = Tip { label: card_of("/a"), rect: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, tab: 0, at_ns: 0 }
+    assert t.wait() == CARD_NS
+    assert card_gone("a", "Deleted").split("\x1f").len() == 4 && card_at("/r", "ab", "x").split("\x1f").len() == 3
+}

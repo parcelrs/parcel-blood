@@ -1,0 +1,38 @@
+namespace parcel
+
+priv const SOME_DIFF: str = "diff --git a/src/b.rs b/src/b.rs\nindex 1..2 100644\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -10,4 +10,5 @@ fn main() {\n one\n-- old note\n+\tnew\n+more\n two\n\\ No newline at end of file\ndiff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+hi\ndiff --git a/p.png b/p.png\nBinary files a/p.png and b/p.png differ\n"
+
+test "a diff reads into files and lines" {
+    let f = parse_diff(SOME_DIFF)
+    assert f.len() == 3
+    assert f[0].path == "a.txt" && f[0].status == "A" && f[0].added == 1
+    assert f[1].path == "p.png" && f[1].binary
+    let b = f[2]
+    assert b.path == "src/b.rs" && b.added == 2 && b.removed == 1 && b.lines.len() == 6
+    assert b.lines[2].kind == 3 && b.lines[2].old == 11 && b.lines[2].text == "- old note"
+    assert b.lines[3].text == "    new" && b.lines[4].new == 12
+    assert b.lines[5].old == 12 && b.lines[5].new == 13
+}
+
+test "a change's heading reads as lines and context" {
+    assert hunk_label("@@ -10,6 +10,9 @@ fn main() {") == ("Lines 10–18", "fn main() {")
+    assert hunk_label("@@ -0,0 +1,50 @@") == ("Lines 1–50", "")
+    assert hunk_label("@@ -5 +5 @@") == ("Line 5", "")
+    assert hunk_label("@@") == ("@@", "")
+}
+
+test "side by side pairs what went with what came" {
+    let d = Diff { files: parse_diff(SOME_DIFF) }
+    d.lay(false)
+    // Each file: a header, its lines, a footer.
+    assert d.rows.len() == (1 + 2 + 1) + (1 + PICTURE_ROWS + 1) + (1 + 6 + 1)
+    d.lay(true)
+    let at: u64 = d.header_row("src/b.rs") ?? 0
+    assert d.rows[at + 3].left == 2 && d.rows[at + 3].right == 3
+    assert d.rows[at + 4].left == NONE && d.rows[at + 4].right == 4
+    d.tick(2)
+    d.lay(true)
+    assert d.is_seen(d.files[2]) && d.rows.len() == 4 + (PICTURE_ROWS + 2) + 1
+    d.tick(2)
+    assert !d.is_seen(d.files[2]) && d.folded.is_empty()
+}

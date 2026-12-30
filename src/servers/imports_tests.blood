@@ -1,0 +1,45 @@
+namespace parcel
+
+fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let raw = std.bytes.of_str(text)
+    for i in 0..(raw.len() / 2) {
+        let n: u64 = 0
+        for k in 0..2u64 { let b: u64 = raw[i * 2 + k].to_u64(); n = n * 16 + (if b >= 97 { b - 87 } else { b - 48 }) }
+        out.push(n.to_u8())
+    }
+    out
+}
+
+test "Transmit's favorites come with their group, letters of every kind and the usual port" {
+    let raw = unhex("62706c6973743030d4010203040506282b5924617263686976657258246f626a656374735424746f70582476657273696f6e5f100f4e534b657965644172636869766572ab0708090c0d0e0f101e1f2055246e756c6c6a004d00fc015f0074006500720069006c00650072d10a0b546e616d6580016d015e00690072006b0065007400200053006900740065007300695b6f6e652e6578616d706c65566465706c6f79582f7372762f777777d7110a12131415161718191a1b1c1d576164647265737356706172656e7454706f72745870726f746f636f6c5a72656d6f74655061746858757365726e616d658004800380021108ae125346545080068005505b74776f2e6578616d706c65d7110a1213141516212223242526278009800880001000124654502080008000d1292a54726f6f74800112000186a000080011001b002400290032004400500056006b006e007300750090009c00a300ac00bb00c300ca00cf00d800e300ec00ee00f000f200f500fa00fc00fe00ff010b011a011c011e0120012201270129012b012e013301350000000000000201000000000000002c0000000000000000000000000000013a")
+    let l = parse_transmit(raw)
+    assert l.len() == 2
+    assert l[0].server.name == "Şirket Sitesi" && l[0].server.protocol == "sftp" && l[0].server.port == 2222 && l[0].server.username == "deploy" && l[0].server.remotePath == "/srv/www" && l[0].server.group == "Müşteriler"
+    assert l[1].server.name == "two.example" && l[1].server.protocol == "ftp" && l[1].server.port == 21 && l[1].server.remotePath == "/" && l[1].server.group == ""
+    // A file cut short anywhere is no reason to fall over.
+    for n in 0..raw.len() { let part: Vec<u8> = []; for i in 0..n { part.push(raw[i]) }; let _ = parse_transmit(part) }
+}
+
+test "FileZilla's sites keep their folders and paths, ForkLift's their groups" {
+    let l = parse_filezilla("<Servers><Folder expanded=\"1\">Shops<Folder>Old<Server><Host>a.example</Host><Port>990</Port><Protocol>3</Protocol><User>u</User><Pass encoding=\"base64\">c2VjcmV0</Pass><Name>A &amp; B</Name><RemoteDir>1 0 3 var 7 my site</RemoteDir></Server></Folder></Folder><Server><Host>b.example</Host><Protocol>1</Protocol><Keyfile>/k</Keyfile></Server><Server><Host>-bad</Host></Server></Servers>")
+    assert l.len() == 2 && l[0].server.name == "A & B" && l[0].server.group == "Shops / Old" && l[0].server.protocol == "ftpsi" && l[0].secret == "secret" && l[0].server.remotePath == "/var/my site"
+    assert l[1].server.name == "b.example" && l[1].server.port == 22 && l[1].server.group == "" && l[1].server.privateKeyPath == "/k" && l[1].secret == ""
+    let f = parse_forklift("{\"favorites\":[{\"type\":\"Group\",\"attributes\":{\"Name\":\"Work\"},\"childItems\":[{\"type\":\"SFTP\",\"attributes\":{\"Name\":\"M\",\"Server\":\"m.example\",\"Port\":2200,\"Username\":\"u\"}}]},{\"type\":\"Folder\",\"attributes\":{\"Name\":\"Local\"}}]}")
+    assert f.len() == 1 && f[0].server.group == "Work" && f[0].server.port == 2200 && f[0].server.name == "M"
+    assert from_base64("cHc=") == "pw" && from_base64("*") == "" && filezilla_path("1 0 11 public_html") == "/public_html"
+}
+
+test "Cyberduck's bookmarks and WinSCP's sessions" {
+    let d = parse_duck("<dict><key>Protocol</key>\n<string>sftp</string><key>Nickname</key><string>D &amp; E</string><key>Hostname</key><string>d.example</string><key>Port</key><string>2222</string><key>Path</key><string>www</string></dict>")
+    assert match d { .Some(l) => l.server.name == "D & E" && l.server.port == 2222 && l.server.remotePath == "/www", .None => false }
+    assert parse_duck("<dict><key>Protocol</key><string>s3</string><key>Hostname</key><string>d.example</string></dict>") is .None
+    let w = parse_winscp("[Configuration]\nx=1\n[Sessions\\Work/My%20Site]\r\nHostName=w.example\r\nPortNumber=2022\r\nUserName=me\r\n[Sessions\\F]\nHostName=f.example\nFSProtocol=5\nFtps=3\n")
+    assert w.len() == 2 && w[0].server.name == "My Site" && w[0].server.group == "Work" && w[0].server.port == 2022 && w[0].server.username == "me" && w[1].server.protocol == "ftps" && w[1].server.port == 21
+}
+
+test "groups in the order they were found" {
+    let g = lead_groups(parse_winscp("[Sessions\\a/1]\nHostName=x\n[Sessions\\b/2]\nHostName=y\n[Sessions\\a/3]\nHostName=z\n"), 4)
+    assert g.len() == 2 && g[0].0 == "a" && g[0].1.len() == 2 && g[1].1.len() == 1
+    assert client_icons_script().contains("for a in \"Transmit\" \"FileZilla\"") && client_icons_script().contains("Utilities; do")
+}

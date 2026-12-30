@@ -1,0 +1,41 @@
+namespace parcel
+
+priv const LIST: str = r#"{"stable":{"version":"9.0.0","artifacts":{"aarch64-apple-darwin":{"url":"https://x/rust.zip","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}},"blood":{"version":"0.2.0","changes":[{"kind":"new","title":"A","detail":"b"},{"kind":"fixed","title":""}],"artifacts":{"aarch64-apple-darwin":{"url":"https://x/blood.zip","sha256":"1111111111111111111111111111111111111111111111111111111111111111"}}}}"#
+
+test "only this app's own release is taken, for this kind of Mac" {
+    let .Some(r) = parse_release(LIST, "aarch64-apple-darwin", false) else { assert false; return }
+    assert r.version == "0.2.0" && r.url == "https://x/blood.zip" && r.notes.len() == 1 && r.notes[0].1 == "b"
+    assert parse_release(LIST, "x86_64-apple-darwin", false) is .None
+    // Without an entry of its own, the other Parcel's is not taken instead.
+    assert parse_release(std.text.replace(LIST, "\"blood\":", "\"other\":"), "aarch64-apple-darwin", false) is .None
+    assert parse_release(std.text.replace(LIST, "0.2.0", "../../x"), "aarch64-apple-darwin", false) is .None && parse_release("<html>", "aarch64-apple-darwin", false) is .None
+}
+
+test "versions follow each other as semver has it" {
+    assert is_newer("0.2.0", "0.1.9") && is_newer("v0.10.0", "0.9.0") && is_newer("1.0.0", "1.0.0-beta.2")
+    assert is_newer("1.0.0-beta.10", "1.0.0-beta.2") && is_newer("1.0.0-beta.1.1", "1.0.0-beta.1") && is_newer("1.0.0-rc", "1.0.0-beta")
+    assert !is_newer("0.1.0", "0.1.0") && !is_newer("0.1.0-beta.1", "0.1.0") && !is_newer("0.0.9", "0.1.0") && !is_newer("new", "0.1.0") && !is_newer("2.0.0-a b", "0.1.0")
+}
+
+test "a list counts only with the key's own signature of the same bytes" {
+    let seed: [u8; 32] = [7u8; 32]
+    let key: str = std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let bytes: Vec<u8> = std.bytes.of_str(LIST).view_of().to_vec()
+    let raw: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, bytes.view_of())
+    let sig: str = std.enc.base64_str(raw, .Standard)
+    assert signed_by(key, bytes, "$sig\n") && !signed_by(UPDATE_KEY, bytes, sig) && !signed_by(key, bytes, "") && !signed_by("", bytes, sig)
+    bytes.push(32u8)
+    assert !signed_by(key, bytes, sig)
+}
+
+test "only an app that can be replaced is" {
+    assert bundle_of("/Applications/Parcel Blood.app/Contents/MacOS/Parcel Blood") == "/Applications/Parcel Blood.app" && bundle_of("/w/parcel") == ""
+    assert renew_why("/Applications/Parcel Blood.app").is_empty() && !renew_why("").is_empty() && !renew_why("/private/var/x/AppTranslocation/y/Parcel Blood.app").is_empty()
+}
+
+test "nightly takes the newer of the two, and a release only when it is" {
+    let both: str = "{\"blood\":{\"version\":\"0.3.0\",\"artifacts\":{\"a\":{\"url\":\"https://x/3\",\"sha256\":\"${"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}\"}}},\"blood-nightly\":{\"version\":\"0.4.0-1\",\"artifacts\":{\"a\":{\"url\":\"https://x/4\",\"sha256\":\"${"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}\"}}}}"
+    assert parse_release(both, "a", false) is .Some(r) && r.version == "0.3.0"
+    assert parse_release(both, "a", true) is .Some(n) && n.version == "0.4.0-1"
+    assert parse_release(std.text.replace(both, "0.4.0-1", "0.2.9"), "a", true) is .Some(o) && o.version == "0.3.0"
+}

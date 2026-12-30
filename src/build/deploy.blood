@@ -1,0 +1,918 @@
+/// What a project can run and where it can be put online, found in its folders after the Rust Parcel: the tools of
+/// each folder (package.json, Cargo, Laravel…), the platforms (Wrangler, Vercel, Fly…) and their commands.
+namespace parcel
+
+/// One command. `risky` ones publish or change something shared and ask first.
+pub struct Cmd { label: str, line: str, risky: bool = false, main: bool = false }
+
+/// `kind` is its name for people. A `platform` puts things online; the others build and run here.
+pub struct Target {
+    id: str, kind: str, platform: bool = false, logo: str = "", name: str, dir: str, file: str
+    details: Vec<(str, str)> = [], envs: Vec<str> = [], cmds: Vec<Cmd> = [], dash: str = ""
+}
+
+/// A command that was started: where, and how it went. `code` is -1 while it isn't known.
+pub struct Started { tab: u64, dir: str, line: str, label: str, name: str, at: u64, deploy: bool }
+
+priv fn safe(label: str, line: str) -> Cmd { Cmd { label: label.clone(), line: line.clone() } }
+priv fn asks(label: str, line: str) -> Cmd { Cmd { label: label.clone(), line: line.clone(), risky: true } }
+
+/// The logo of a kind in the icon theme; empty when it has none.
+priv fn kind_logo(kind: str) -> str {
+    match kind {
+        "Cloudflare Workers" | "Cloudflare Pages" => "cloudflare-workers", "Vercel" => "vercel", "Netlify" => "netlify", "Firebase" => "firebase"
+        "Docker Compose" | "Docker" => "docker", "Cargo" => "rust", "Laravel" => "laravel", "Python" => "python", "Go" => "go", "Xcode" => "swift"
+        "PHP" | "WordPress" | "CodeIgniter" => "php", "Rails" => "ruby", ".NET" => "csharp", "Maven" => "java", "Gradle" => "gradle", "Flutter" => "flutter"
+        "Symfony" => "php", "Elixir" => "elixir", "Deno" => "deno", "Unity" => "unity", "Godot" => "godot", "Unreal Engine" => "unreal", "Supabase" => "supabase", "Fly.io" => "fly", "Render" => "render", "package.json" => "node", _ => ""
+    }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.stat(path)).ok() { .Some(s) => s.kind is .Dir, .None => false } }
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() { .Some(s) => if !(s.kind is .File) || s.len > 2_000_000 { return "" }, .None => return "" }
+    std.text.replace((try std.sys.Fs.read_text(path)).ok() ?? "", "\r", "")
+}
+priv fn json_of(path: str) -> std.json.Value needs { std.sys.Fs } { (try std.json.Value.parse(plain_json(text_of(path)))).ok() ?? std.json.Value.Null }
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { out.push(e.name.clone()) }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+priv fn below(v: std.json.Value, key: str) -> std.json.Value {
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] == key { return values[i].clone() } } }
+    std.json.Value.Null
+}
+priv fn has_key(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+/// `key` of a TOML file's `section` ("" for its top), as text; enough for the few names asked for here.
+pub fn toml_at(text: str, section: str, key: str) -> str {
+    let at: str = ""
+    for raw in text.split("\n") {
+        let line: str = raw.trim()
+        if line.starts_with("[") { at = std.text.replace(std.text.replace(line.split("]")[0].clone(), "[", ""), " ", ""); continue }
+        if at != section || !line.starts_with(key) { continue }
+        let rest: str = line[key.len()..line.len()].trim()
+        if !rest.starts_with("=") { continue }
+        let value: str = rest[1u64..rest.len()].trim()
+        if value.starts_with("\"") || value.starts_with("'") { let q: str = value[0u64..1u64].clone(); return value.split(q)[1].clone() }
+        return value.split("#")[0].trim()
+    }
+    ""
+}
+
+/// Every name in quotes in the list `key`.
+priv fn toml_list(text: str, section: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: str = ""
+    let on: bool = false
+    for raw in text.split("\n") {
+        let line: str = raw.trim()
+        if !on {
+            if line.starts_with("[") { at = std.text.replace(std.text.replace(line.split("]")[0].clone(), "[", ""), " ", ""); continue }
+            if at != section || !line.starts_with(key) || !line.contains("=") { continue }
+            on = true
+        }
+        let parts = line.split("\"")
+        for i in 0..parts.len() { if i % 2 == 1 { out.push(parts[i].clone()) } }
+        if line.contains("]") { break }
+    }
+    out
+}
+
+/// "bundle-macos" as "Bundle macos".
+pub fn humanize(name: str) -> str {
+    let s: str = std.text.replace(std.text.replace(std.text.replace(name, "-", " "), "_", " "), ":", " ").trim()
+    if s.is_empty() { return "" }
+    "${s[0u64..1u64].upper()}${s[1u64..s.len()]}"
+}
+
+/// Where a script comes in a list: what runs the project, then what builds it, then the rest.
+pub fn script_rank(name: str) -> u64 {
+    let k: str = name.lower()
+    match k { "dev" | "start" | "serve" | "run" => return 0, "setup" | "install" | "bootstrap" | "init" => return 1, "build" => return 2, "preview" => return 4, "deploy" => return 5, "migrate" => return 6, "test" => return 8, "typecheck" | "check" => return 9, "lint" | "format" => return 10, _ => {} }
+    for r in [("dev:", 1u64), ("start:", 1u64), ("build:", 3u64), ("deploy:", 5u64), ("migrate:", 6u64), ("db:", 6u64), ("sync:", 7u64), ("test:", 8u64), ("typecheck:", 9u64), ("lint:", 10u64)] { if k.starts_with(r.0) { return r.1 } }
+    50
+}
+
+/// Scripts that publish, or change something shared. Staging, checks and dry runs don't.
+pub fn is_risky(name: str) -> bool {
+    let k: str = name.lower()
+    if k.contains("staging") || k.contains("check") || k.contains("dry") { return false }
+    k.starts_with("deploy") || k.starts_with("release") || k.starts_with("publish") || k.ends_with(":reset") || k == "db:push" || k == "prisma:deploy" || k.contains("migrate") && k.contains("deploy")
+}
+
+/// npm's own hooks, which run by themselves, and `eject`, which can't be undone.
+priv fn is_hook(k: str, all: Vec<str>) -> bool {
+    match k { "prepare" | "prepublish" | "prepublishOnly" | "vscode:prepublish" | "eject" => return true, _ => {} }
+    for pre in ["pre", "post"] {
+        if !k.starts_with(pre) { continue }
+        let rest: str = k[pre.len()..k.len()].clone()
+        for h in ["install", "uninstall", "publish", "pack", "version", "test", "start", "stop", "restart", "shrinkwrap"] { if h == rest { return true } }
+        if all.contains(rest) { return true }
+    }
+    false
+}
+
+/// Whether a tool is there, also where an app started from the Dock doesn't look.
+priv fn on_path(bin: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = (std.sys.Env.var("PATH") ?? "").split(":")
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    for d in ["$home/.local/bin", "$home/.composer/vendor/bin", "/opt/homebrew/bin", "/usr/local/bin"] { dirs.push(d.clone()) }
+    for d in dirs { if !d.is_empty() && there("$d/$bin") { return true } }
+    false
+}
+
+/// `dir` and the folders over it, up to `root`.
+priv fn upwards(root: str, dir: str) -> Vec<str> {
+    let out: Vec<str> = [dir.clone()]
+    let at: str = dir.clone()
+    while at != root && at.starts_with("$root/") { at = parent_of(at); out.push(at.clone()) }
+    out
+}
+
+/// The package manager: the one a package.json names, else the one whose lock file is nearest.
+priv fn npm_of(root: str, dir: str) -> str needs { std.sys.Fs } {
+    let up = upwards(root, dir)
+    for d in up {
+        let named: str = word_at(json_of("$d/package.json"), "packageManager").split("@")[0].clone()
+        if named == "pnpm" || named == "yarn" || named == "bun" || named == "npm" { return named }
+    }
+    for d in up {
+        for l in [("pnpm-lock.yaml", "pnpm"), ("pnpm-workspace.yaml", "pnpm"), ("bun.lockb", "bun"), ("bun.lock", "bun"), ("yarn.lock", "yarn"), ("package-lock.json", "npm")] { if there("$d/${l.0}") { return l.1.clone() } }
+    }
+    "npm"
+}
+
+/// How to run a tool that comes from npm: the project's own, else the one installed, else one fetched for once.
+priv fn npm_tool(root: str, dir: str, bin: str, package: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    for d in upwards(root, dir) {
+        let v = json_of("$d/package.json")
+        if has_key(below(v, "dependencies"), package) || has_key(below(v, "devDependencies"), package) {
+            return match npm_of(root, dir) { "pnpm" => "pnpm exec $bin", "bun" => "bunx $bin", "yarn" => "yarn $bin", _ => "npx $bin" }
+        }
+    }
+    if on_path(bin) { bin.clone() } else { "npx --yes $package" }
+}
+
+priv fn go_main(dir: str) -> bool needs { std.sys.Fs } {
+    for n in names_in(dir) { if n.ends_with(".go") && !n.ends_with("_test.go") { for l in text_of("$dir/$n").split("\n") { if l.trim() == "package main" { return true } } } }
+    false
+}
+
+/// A script that sets a server up rather than this computer.
+priv fn for_a_server(text: str) -> bool {
+    for l in text.split("\n") {
+        if l.trim().starts_with("#") { continue }
+        for w in ["apt-get", "apt install", "systemctl", "useradd", "ldconfig", "www-data", "/var/www", "nginx -t", "/etc/nginx", "/etc/php"] { if l.contains(w) { return true } }
+    }
+    false
+}
+
+/// The shell scripts, make, just and Procfile entries of a folder: the file, whether it starts something, the command.
+priv fn scripts_in(dir: str) -> Vec<(str, bool, Cmd)> needs { std.sys.Fs } {
+    let found: Vec<(u64, str, bool, Cmd)> = []
+    for sub in ["", "scripts/", "bin/"] {
+        let n: u64 = 0
+        for name in names_in("$dir/$sub") {
+            if name.starts_with(".") || n >= 40 { continue }
+            let script: bool = name.ends_with(".sh") || name.ends_with(".bash") || name.ends_with(".zsh") || name.ends_with(".command")
+            if !script && (sub != "bin/" || name.contains(".")) { continue }
+            let .Some(st) = (try std.sys.Fs.stat("$dir/$sub$name")).ok() else { continue }
+            if !(st.kind is .File) || !script && st.mode % 2 == 0 { continue }
+            n += 1
+            let stem: str = name.split(".")[0].clone()
+            let starts: bool = false
+            for w in ["start", "dev", "run", "serve", "server", "setup", "install", "build", "deploy", "release", "bundle", "up"] { let s: str = stem.lower(); if s == w || s.starts_with("$w-") || s.starts_with("${w}_") { starts = true } }
+            if starts && for_a_server(text_of("$dir/$sub$name")) { starts = false }
+            add_script(mut found, stem, "$sub$name", starts, "./$sub$name", humanize(stem))
+        }
+    }
+    for f in ["Makefile", "makefile", "GNUmakefile"] {
+        let text: str = text_of("$dir/$f")
+        if text.is_empty() { continue }
+        for l in text.split("\n") {
+            if l.starts_with("\t") || l.starts_with(" ") || l.starts_with("#") || l.starts_with(".") || !l.contains(":") { continue }
+            let name: str = l.split(":")[0].clone()
+            if name.is_empty() || l[(name.len() + 1u64)..l.len()].starts_with("=") || !plain_name(name) { continue }
+            add_script(mut found, name, f, true, "make $name", "${humanize(name)} (make)")
+        }
+        break
+    }
+    for f in ["justfile", "Justfile", ".justfile"] {
+        let text: str = text_of("$dir/$f")
+        if text.is_empty() { continue }
+        for l in text.split("\n") {
+            if l.starts_with("\t") || l.starts_with(" ") || l.starts_with("#") || l.starts_with("@") || l.starts_with("[") || !l.contains(":") || l.contains(":=") { continue }
+            let name: str = l.split(":")[0].split(" ")[0].clone()
+            if name == "set" || name == "alias" || name == "export" || name == "import" || name == "mod" || !plain_name(name) { continue }
+            add_script(mut found, name, f, true, "just $name", "${humanize(name)} (just)")
+        }
+        break
+    }
+    for l in text_of("$dir/Procfile").split("\n") {
+        if l.trim().starts_with("#") || !l.contains(":") { continue }
+        let name: str = l.split(":")[0].trim()
+        let line: str = l[(l.split(":")[0].len() + 1u64)..l.len()].trim()
+        if !line.is_empty() && !name.is_empty() { add_script(mut found, name, "Procfile", true, line, "${humanize(name)} (Procfile)") }
+    }
+    let out: Vec<(str, bool, Cmd)> = []
+    // In the order of their ranks, and as found within one.
+    for rank in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 50u64] { for f in found { if f.0 == rank && out.len() < 40 { out.push((f.1.clone(), f.2, f.3.clone())) } } }
+    out
+}
+
+priv fn plain_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for b in std.bytes.of_str(name) { if !(b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 45u8 || b == 95u8) { return false } }
+    true
+}
+
+priv fn add_script(mut found: Vec<(u64, str, bool, Cmd)>, name: str, file: str, starts: bool, line: str, label: str) {
+    let low: str = name.lower()
+    let risky: bool = low.contains("release") || low.contains("deploy") || low.contains("publish") || low.contains("store")
+    let rank: u64 = script_rank(name)
+    for i in 0..found.len() {
+        if found[i].3.line == line { return }
+        if found[i].3.label.lower() == label.lower() { if rank >= found[i].0 { return }; let _ = found.try_remove(i); break }
+    }
+    found.push((rank, file.clone(), starts, Cmd { label: label.clone(), line: line.clone(), risky }))
+}
+
+priv const PHP_LINT: str = "find . -name '*.php' -not -path './vendor/*' -not -path './system/*' -not -path './node_modules/*' -print0 | xargs -0 -n1 php -l"
+
+priv fn composer_cmds(dir: str, v: std.json.Value) -> Vec<Cmd> needs { std.sys.Fs } {
+    let out: Vec<Cmd> = []
+    if !there("$dir/composer.json") { return out }
+    for k in keys_of(below(v, "scripts")) { if !k.starts_with("post-") && !k.starts_with("pre-") && out.len() < 12 { out.push(safe(humanize(k), "composer run-script $k")) } }
+    out.push(safe("Install", "composer install"))
+    out
+}
+
+/// The tools of one folder. `before` is what was found in the folders over it.
+pub fn detect_dir(root: str, dir: str, before: Vec<Target>) -> Vec<Target> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Target> = []
+    let base: str = base_name(dir)
+    let rel: str = if dir == root { "." } else { dir[(root.len() + 1u64)..dir.len()].clone() }
+    let names = names_in(dir)
+    let pkg = if names.contains("package.json") { json_of("$dir/package.json") } else { std.json.Value.Null }
+    let deps: Vec<str> = keys_of(below(pkg, "dependencies"))
+    for k in keys_of(below(pkg, "devDependencies")) { deps.push(k.clone()) }
+    let scripts = below(pkg, "scripts")
+    let fresh: bool = names.contains("package.json") && !names.contains("node_modules")
+    let pm: str = if names.contains("package.json") { npm_of(root, dir) } else { "npm" }
+    let prep: str = if fresh { "$pm install && " } else { "" }
+
+    if names.contains("Cargo.toml") {
+        let text: str = text_of("$dir/Cargo.toml")
+        let workspace: bool = false
+        let bins: Vec<str> = []
+        let at: str = ""
+        for l in text.split("\n") {
+            let t: str = l.trim()
+            if t.starts_with("[") { at = t.clone(); if t.starts_with("[workspace") { workspace = true } }
+            if at == "[[bin]]" && t.starts_with("name") && t.contains("\"") { bins.push(t.split("\"")[1].clone()) }
+        }
+        // A member of a workspace over it is built and run from there.
+        let folded: bool = false
+        if !workspace { for t in before { if t.kind == "Cargo" && dir.starts_with("${t.dir}/") { for d in t.details { if d.0 == "Workspace members" { folded = true } } } } }
+        if !folded {
+            let name: str = toml_at(text, "package", "name")
+            let list: Vec<Cmd> = []
+            if !name.is_empty() && (there("$dir/src/main.rs") || is_folder("$dir/src/bin") || !bins.is_empty()) { list.push(safe("Run", "cargo run")) }
+            let members: Vec<str> = []
+            if workspace {
+                for mem in toml_list(text, "workspace", "members") {
+                    if mem.ends_with("*") { let p: str = parent_of("$dir/$mem"); for n in names_in(p) { if there("$p/$n/Cargo.toml") { members.push("$p/$n") } } } else { members.push("$dir/$mem") }
+                }
+                for mem in members { if there("$mem/src/main.rs") || is_folder("$mem/src/bin") { let n: str = toml_at(text_of("$mem/Cargo.toml"), "package", "name"); if !n.is_empty() { list.push(safe("Run $n", "cargo run -p $n")) } } }
+            }
+            let ws: str = if workspace { " --workspace" } else { "" }
+            for x in [("Build", "cargo build"), ("Release build", "cargo build --release"), ("Test", "cargo test$ws"), ("Check", "cargo check$ws"), ("Clippy", "cargo clippy$ws"), ("Format", "cargo fmt")] { list.push(safe(x.0, x.1)) }
+            list.push(asks("Update dependencies", "cargo update"))
+            list.push(safe("Clear cache", "cargo clean"))
+            let details: Vec<(str, str)> = [("Manifest", "$rel/Cargo.toml")]
+            for x in [("Version", "version"), ("Edition", "edition")] { let val: str = toml_at(text, "package", x.1); if !val.is_empty() { details.push((x.0.clone(), val)) } }
+            if !bins.is_empty() { details.push(("Binaries", listed_words(bins))) }
+            if workspace { let short: Vec<str> = []; for mem in members { short.push(mem[(dir.len() + 1u64)..mem.len()].clone()) }; details.push(("Workspace members", listed_words(short))) }
+            out.push(target(dir, "Cargo", if name.is_empty() { base } else { name }, "Cargo.toml", details, list))
+        }
+    }
+
+    if names.contains("package.json") {
+        let all: Vec<str> = keys_of(scripts)
+        let capacitor: bool = deps.contains("@capacitor/core") || deps.contains("@capacitor/cli")
+        let expo: bool = deps.contains("expo") || !capacitor && has_key(json_of("$dir/app.json"), "expo")
+        let tauri: bool = there("$dir/src-tauri/tauri.conf.json") || there("$dir/src-tauri/Tauri.toml")
+        let prisma: bool = there("$dir/prisma/schema.prisma") || is_folder("$dir/prisma/schema") || names.contains("prisma.config.ts")
+        let drizzle: bool = names.contains("drizzle.config.ts") || names.contains("drizzle.config.js")
+        let bodies: str = ""
+        for k in all { bodies = "$bodies\n${word_at(scripts, k)} " }
+        let list: Vec<Cmd> = [safe("Install", "$pm install")]
+        let some: bool = false
+        let kept: Vec<(u64, str)> = []
+        for k in all { if !is_hook(k, all) && !(tauri && k == "tauri") { kept.push((script_rank(k), k.clone())) } }
+        kept.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        for i in 0..std.num.min(kept.len(), 28) {
+            let (rank, k) = (kept[i].0, kept[i].1.clone())
+            // Nothing is installed yet: what needs the packages installs them first.
+            let wants: bool = rank == 0 || rank == 1 && (k.starts_with("dev:") || k.starts_with("start:")) || rank >= 2 && rank <= 4
+            list.push(Cmd { label: k.clone(), line: if fresh && wants { "$pm install && $pm run $k" } else { "$pm run $k" }, risky: is_risky(k) })
+            some = true
+        }
+        let extra: Vec<Cmd> = []
+        if expo {
+            for x in [("Start (Expo)", "expo start"), ("Run iOS", "expo run:ios"), ("Run Android", "expo run:android"), ("Prebuild (Expo)", "expo prebuild")] { if !bodies.contains("\n${x.1} ") { extra.push(Cmd { label: x.0.clone(), line: "npx ${x.1}", main: x.1 == "expo start" }) } }
+            if names.contains("eas.json") {
+                let eas: str = npm_tool(root, dir, "eas", "eas-cli")
+                extra.push(safe("Build iOS (EAS)", "$eas build --platform ios"))
+                extra.push(safe("Build Android (EAS)", "$eas build --platform android"))
+                extra.push(asks("Submit (EAS)", "$eas submit"))
+            }
+        }
+        if tauri { let t: str = if all.contains("tauri") { "$pm run tauri" } else { "npx tauri" }; extra.push(safe("Dev (Tauri)", "$t dev")); extra.push(safe("Build (Tauri)", "$t build")) }
+        if prisma {
+            let px: str = "$prep${npm_tool(root, dir, "prisma", "prisma")}"
+            for x in [("Generate (Prisma)", "generate", false), ("Migrate dev (Prisma)", "migrate dev", false), ("Studio (Prisma)", "studio", false), ("DB push (Prisma)", "db push", true), ("Migrate deploy (Prisma)", "migrate deploy", true)] { if !bodies.contains("\nprisma ${x.1} ") { extra.push(Cmd { label: x.0.clone(), line: "$px ${x.1}", risky: x.2 }) } }
+        }
+        if drizzle {
+            let dk: str = "$prep${npm_tool(root, dir, "drizzle-kit", "drizzle-kit")}"
+            for x in [("Generate (Drizzle)", "generate", false), ("Migrate (Drizzle)", "migrate", true), ("Push (Drizzle)", "push", true), ("Studio (Drizzle)", "studio", false)] { if !bodies.contains("\ndrizzle-kit ${x.1} ") { extra.push(Cmd { label: x.0.clone(), line: "$dk ${x.1}", risky: x.2 }) } }
+        }
+        if capacitor {
+            if names.contains("ios") { extra.push(safe("Open iOS (Xcode)", "npx cap open ios")) }
+            if names.contains("android") { extra.push(safe("Open Android", "npx cap open android")) }
+        }
+        let caches: Vec<str> = []
+        for c in ["node_modules/.cache", ".next", ".nuxt", ".svelte-kit", ".astro", ".turbo", ".parcel-cache", ".vite", ".angular/cache", ".expo"] { if there("$dir/$c") { caches.push(c.clone()) } }
+        if !caches.is_empty() { let l: str = "rm -rf"; for c in caches { l = "$l $c" }; extra.push(safe("Clear cache", l)) }
+        if some || !extra.is_empty() {
+            for x in extra { list.push(x.clone()) }
+            let details: Vec<(str, str)> = [("Manifest", "$rel/package.json"), ("Package manager", pm.clone())]
+            if !word_at(pkg, "version").is_empty() { details.push(("Version", word_at(pkg, "version"))) }
+            for x in [("Framework", "Expo", expo), ("Desktop", "Tauri", tauri), ("Database", "Prisma", prisma), ("Database", "Drizzle", drizzle), ("Mobile runtime", "Capacitor (iOS / Android)", capacitor)] { if x.2 { details.push((x.0.clone(), x.1.clone())) } }
+            let name: str = word_at(pkg, "name")
+            out.push(target(dir, "package.json", if name.is_empty() { base } else { name }, "package.json", details, list))
+        }
+    }
+
+    // PHP: the first that matches owns the folder.
+    let composer = if names.contains("composer.json") { json_of("$dir/composer.json") } else { std.json.Value.Null }
+    let needs_php: str = word_at(below(composer, "require"), "php")
+    let php_details: Vec<(str, str)> = []
+    if !needs_php.is_empty() { php_details.push(("PHP", needs_php)) }
+    if names.contains("artisan") {
+        let list: Vec<Cmd> = []
+        for x in composer_cmds(dir, composer) { if x.label != "Install" { list.push(x.clone()) } }
+        for x in [("Serve", "serve"), ("Queue listen", "queue:listen"), ("Tinker", "tinker"), ("Test", "test"), ("Route list", "route:list"), ("Migrate status", "migrate:status")] { list.push(safe(x.0, "php artisan ${x.1}")) }
+        // It changes whatever database .env points at.
+        list.push(asks("Migrate", "php artisan migrate"))
+        list.push(safe("Clear cache", "php artisan optimize:clear"))
+        list.push(safe("Install", "composer install"))
+        let name: str = word_at(composer, "name")
+        let _ = try php_details.insert(0, ("Framework", "Laravel (artisan)"))
+        out.push(target(dir, "Laravel", if name.is_empty() || name == "laravel/laravel" { base } else { name }, "artisan", php_details, list))
+    } else if there("$dir/app/Config/App.php") && (names.contains("spark") || there("$dir/vendor/codeigniter4/framework")) {
+        let list: Vec<Cmd> = [safe("Serve", "php spark serve"), asks("Migrate", "php spark migrate"), safe("Migrate status", "php spark migrate:status"), safe("Routes", "php spark routes"), safe("Clear cache", "php spark cache:clear"), safe("Test", "vendor/bin/phpunit")]
+        for x in composer_cmds(dir, composer) { list.push(x.clone()) }
+        let _ = try php_details.insert(0, ("Framework", "CodeIgniter 4"))
+        out.push(target(dir, "CodeIgniter", base, if names.contains("spark") { "spark" } else { "app/Config/App.php" }, php_details, list))
+    } else if there("$dir/application/config/config.php") {
+        let list: Vec<Cmd> = [safe("Serve", "php -S 127.0.0.1:8000 -t ."), safe("Lint", PHP_LINT)]
+        for x in composer_cmds(dir, composer) { list.push(x.clone()) }
+        let _ = try php_details.insert(0, ("Framework", "CodeIgniter 3"))
+        out.push(target(dir, "CodeIgniter", base, "application/config/config.php", php_details, list))
+    } else if there("$dir/bin/console") && (names.contains("symfony.lock") || !word_at(below(composer, "require"), "symfony/framework-bundle").is_empty()) {
+        let list: Vec<Cmd> = [safe("Serve", if on_path("symfony") { "symfony serve" } else { "php -S 127.0.0.1:8000 -t public" }), safe("Clear cache", "php bin/console cache:clear"), asks("Migrate", "php bin/console doctrine:migrations:migrate"), safe("Test", if there("$dir/bin/phpunit") { "php bin/phpunit" } else { "vendor/bin/phpunit" })]
+        for x in composer_cmds(dir, composer) { list.push(x.clone()) }
+        let _ = try php_details.insert(0, ("Framework", "Symfony"))
+        out.push(target(dir, "Symfony", base, "bin/console", php_details, list))
+    } else if there("$dir/wp-includes/version.php") {
+        let wp: bool = on_path("wp")
+        let list: Vec<Cmd> = [safe("Serve", if wp { "wp server --port=8000" } else { "php -S 127.0.0.1:8000" })]
+        if wp { for x in [("Core version", "wp core version"), ("Plugin list", "wp plugin list"), ("Flush cache", "wp cache flush"), ("Export database", "wp db export backup.sql")] { list.push(safe(x.0, x.1)) } }
+        out.push(target(dir, "WordPress", base, "wp-includes/version.php", [("Framework", "WordPress")], list))
+    } else if names.contains("composer.json") {
+        let list: Vec<Cmd> = []
+        if names.contains("index.php") { list.push(safe("Serve", "php -S 127.0.0.1:8000")) }
+        for x in composer_cmds(dir, composer) { list.push(x.clone()) }
+        list.push(safe("Dump autoload", "composer dump-autoload -o"))
+        list.push(asks("Update dependencies", "composer update"))
+        let name: str = word_at(composer, "name")
+        let _ = try php_details.insert(0, ("Manifest", "$rel/composer.json"))
+        out.push(target(dir, "PHP", if name.is_empty() { base } else { name }, "composer.json", php_details, list))
+    }
+
+    let py_file: str = ""
+    for f in ["pyproject.toml", "requirements.txt", "Pipfile", "setup.py", "manage.py"] { if py_file.is_empty() && names.contains(f) { py_file = f.clone() } }
+    if !py_file.is_empty() {
+        let toml: str = text_of("$dir/pyproject.toml")
+        let uv: bool = names.contains("uv.lock") || names.contains("pyproject.toml") && there("$root/uv.lock")
+        let poetry: bool = names.contains("poetry.lock")
+        let pipenv: bool = names.contains("Pipfile")
+        let venv: str = ""
+        for d in [".venv", "venv", "env"] { if venv.is_empty() && there("$dir/$d/bin/python") { venv = d.clone() } }
+        let py: str = if uv { "uv run python" } else if poetry { "poetry run python" } else if pipenv { "pipenv run python" } else if !venv.is_empty() { "./$venv/bin/python" } else { "python3" }
+        let wants: str = "$toml${text_of("$dir/requirements.txt")}${text_of("$dir/Pipfile")}".lower()
+        let details: Vec<(str, str)> = [("Manifest", "$rel/$py_file")]
+        if uv { details.push(("Package manager", "uv")) } else if poetry { details.push(("Package manager", "Poetry")) } else if pipenv { details.push(("Package manager", "Pipenv")) }
+        let list: Vec<Cmd> = []
+        if names.contains("manage.py") {
+            details.push(("Framework", "Django"))
+            list.push(safe("Run server", "$py manage.py runserver"))
+            list.push(asks("Migrate", "$py manage.py migrate"))
+            list.push(safe("Make migrations", "$py manage.py makemigrations"))
+            list.push(safe("Shell", "$py manage.py shell"))
+        } else if wants.contains("fastapi") || wants.contains("uvicorn") {
+            for f in ["app/main.py", "src/main.py", "main.py", "app.py"] {
+                if !there("$dir/$f") { continue }
+                details.push(("Framework", "FastAPI"))
+                list.push(safe("Dev", "$py -m uvicorn ${std.text.replace(f[0u64..(f.len() - 3u64)].clone(), "/", ".")}:app --reload"))
+                break
+            }
+        } else if wants.contains("flask") { details.push(("Framework", "Flask")); list.push(safe("Dev", "$py -m flask run --debug")) }
+        if wants.contains("pytest") || is_folder("$dir/tests") { list.push(safe("Test", "$py -m pytest")) }
+        let req: str = if names.contains("requirements.txt") { "-r requirements.txt" } else { "-e ." }
+        list.push(safe("Install", if uv { "uv sync" } else if poetry { "poetry install" } else if pipenv { "pipenv install" } else if !venv.is_empty() { "$py -m pip install $req" } else { "python3 -m venv .venv && .venv/bin/pip install $req" }))
+        let name: str = toml_at(toml, "project", "name")
+        out.push(target(dir, "Python", if name.is_empty() { base } else { name }, py_file, details, list))
+    }
+
+    if names.contains("go.mod") {
+        let module: str = base.clone()
+        for l in text_of("$dir/go.mod").split("\n") { if l.starts_with("module ") { module = l[7u64..l.len()].trim(); break } }
+        let list: Vec<Cmd> = []
+        if go_main(dir) { list.push(safe("Run", "go run .")) }
+        let mains: Vec<str> = []
+        for n in names_in("$dir/cmd") { if is_folder("$dir/cmd/$n") { if go_main("$dir/cmd/$n") { mains.push(n.clone()) } } }
+        for n in mains { list.push(safe("Run $n", "go run ./cmd/$n")) }
+        for n in mains { list.push(safe("Build $n", "go build -o bin/$n ./cmd/$n")) }
+        for x in [("Build", "go build ./..."), ("Test", "go test ./..."), ("Vet", "go vet ./..."), ("Update dependencies", "go mod tidy")] { list.push(safe(x.0, x.1)) }
+        out.push(target(dir, "Go", base_name(module), "go.mod", [("Module", module.clone()), ("Manifest", "$rel/go.mod")], list))
+    }
+
+    let xcode: str = ""
+    let space: str = ""
+    for n in names { if n.ends_with(".xcodeproj") && xcode.is_empty() { xcode = n.clone() } else if n.ends_with(".xcworkspace") && space.is_empty() { space = n.clone() } }
+    if !xcode.is_empty() {
+        let stem: str = xcode[0u64..(xcode.len() - 10u64)].clone()
+        let spec: str = text_of("$dir/project.yml")
+        let scheme: str = stem.clone()
+        let inside: bool = false
+        for l in spec.split("\n") {
+            if !l.starts_with(" ") { inside = l.trim() == "targets:"; continue }
+            if inside && l.starts_with("  ") && !l.starts_with("   ") && l.trim().ends_with(":") { scheme = l.trim()[0u64..(l.trim().len() - 1u64)].clone(); break }
+        }
+        let pbx: str = text_of("$dir/$xcode/project.pbxproj")
+        let ios: bool = spec.contains("platform: iOS") || pbx.contains("SDKROOT = iphoneos") || pbx.contains("UIDeviceFamily") || base == "ios"
+        // A build for a device needs signing.
+        let dest: str = if ios { "generic/platform=iOS Simulator" } else { "platform=macOS" }
+        let what: str = if space.is_empty() { "-project ${quoted(xcode)}" } else { "-workspace ${quoted(space)}" }
+        let build: str = "xcodebuild $what -scheme ${quoted(scheme)} -destination ${quoted(dest)}"
+        let list: Vec<Cmd> = []
+        if !spec.is_empty() { list.push(safe("Generate project", "xcodegen generate")) }
+        list.push(safe("Open in Xcode", "xed ."))
+        list.push(safe("Build", "$build -configuration Debug build"))
+        list.push(safe("Release build", "$build -configuration Release build"))
+        list.push(safe("Clean", "xcodebuild $what -scheme ${quoted(scheme)} clean"))
+        out.push(target(dir, "Xcode", stem, if spec.is_empty() { "$xcode/project.pbxproj" } else { "project.yml" }, [("Xcode project", "$rel/$xcode"), ("Scheme", scheme.clone()), ("Destination", dest.clone())], list))
+    } else if names.contains("Package.swift") {
+        let text: str = text_of("$dir/Package.swift")
+        let library: bool = text.contains(".library(") && !text.contains(".executable(") && !text.contains("executableTarget(")
+        if !library || dir == root {
+            let list: Vec<Cmd> = [safe("Open in Xcode", "xed .")]
+            if !library { list.push(safe("Run", "swift run")) }
+            for x in [("Build", "swift build"), ("Test", "swift test"), ("Clear cache", "swift package clean")] { list.push(safe(x.0, x.1)) }
+            out.push(target(dir, "Xcode", base, "Package.swift", [("Manifest", "$rel/Package.swift")], list))
+        }
+    }
+
+    // The project's own dev script runs its dev server; a platform's would be a second one.
+    let dev: bool = !word_at(scripts, "dev").is_empty()
+    for f in ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] {
+        if !names.contains(f) { continue }
+        let text: str = text_of("$dir/$f")
+        let toml: bool = f == "wrangler.toml"
+        let v = if toml { std.json.Value.Null } else { (try std.json.Value.parse(plain_json(text))).ok() ?? std.json.Value.Null }
+        let name: str = if toml { toml_at(text, "", "name") } else { word_at(v, "name") }
+        let pages: str = if toml { toml_at(text, "", "pages_build_output_dir") } else { word_at(v, "pages_build_output_dir") }
+        let envs: Vec<str> = if toml { [] } else { keys_of(below(v, "env")) }
+        if toml { for l in text.split("\n") { let t: str = l.trim(); if t.starts_with("[env.") { let e: str = std.text.replace(t[5u64..t.len()].clone(), "]", "").split(".")[0].clone(); if !envs.contains(e) { envs.push(e) } } } }
+        let wx: str = npm_tool(root, dir, "wrangler", "wrangler")
+        let details: Vec<(str, str)> = [("Config", "$rel/$f")]
+        for x in [("Entry", "main"), ("Compatibility date", "compatibility_date"), ("Account", "account_id"), ("Build output", "pages_build_output_dir")] { let val: str = if toml { toml_at(text, "", x.1) } else { word_at(v, x.1) }; if !val.is_empty() { details.push((x.0.clone(), val)) } }
+        let list: Vec<Cmd> = []
+        if !pages.is_empty() {
+            // Pages goes by branch, not by environment.
+            envs = []
+            list.push(Cmd { label: "Deploy", line: "$prep$wx pages deploy $pages", risky: true, main: true })
+            list.push(safe("Dev", "$prep$wx pages dev $pages"))
+            list.push(safe("Deployments", "$wx pages deployment list"))
+        } else {
+            list.push(Cmd { label: "Deploy", line: "$prep$wx deploy", risky: true, main: true })
+            for e in envs { list.push(Cmd { label: "Deploy $e", line: "$prep$wx deploy --env $e", risky: e.contains("prod") }) }
+            if !dev { list.push(safe("Dev", "$prep$wx dev")) }
+            list.push(safe("Tail logs", "$wx tail"))
+            list.push(safe("Deployments", "$wx deployments list"))
+        }
+        let db: str = if toml { toml_at(text, "d1_databases", "database_name") } else { match below(v, "d1_databases").at_view(0) { .Some(d) => word_at(d, "database_name"), .None => "" } }
+        if !db.is_empty() {
+            details.push(("D1", db.clone()))
+            list.push(safe("D1 list", "$wx d1 list"))
+            list.push(safe("D1 migrate (local)", "$wx d1 migrations apply $db --local"))
+            list.push(asks("D1 migrate (remote)", "$wx d1 migrations apply $db --remote"))
+        }
+        list.push(safe("Who am I", "$wx whoami"))
+        let t = target(dir, if pages.is_empty() { "Cloudflare Workers" } else { "Cloudflare Pages" }, if name.is_empty() { "worker" } else { name }, f, details, list)
+        t.envs = move envs
+        t.dash = "https://dash.cloudflare.com/"
+        out.push(move t)
+        break
+    }
+    if names.contains("vercel.json") || names.contains("vercel.ts") || there("$dir/.vercel/project.json") {
+        let v = json_of("$dir/vercel.json")
+        let linked: str = word_at(json_of("$dir/.vercel/project.json"), "projectName")
+        let name: str = word_at(v, "name")
+        let vx: str = npm_tool(root, dir, "vercel", "vercel")
+        let list: Vec<Cmd> = [Cmd { label: "Deploy preview", line: vx.clone(), main: true }, asks("Deploy production", "$vx --prod")]
+        if !dev { list.push(safe("Dev", "$vx dev")) }
+        list.push(safe("Logs", "$vx logs"))
+        list.push(safe("Deployments", "$vx ls"))
+        let file: str = if names.contains("vercel.json") { "vercel.json" } else if names.contains("vercel.ts") { "vercel.ts" } else { ".vercel/project.json" }
+        let details: Vec<(str, str)> = [("Config", "$rel/$file")]
+        if !word_at(v, "framework").is_empty() { details.push(("Framework", word_at(v, "framework"))) }
+        let t = target(dir, "Vercel", if !name.is_empty() { name } else if !linked.is_empty() { linked } else { base }, file, details, list)
+        t.envs = ["preview", "production"]
+        t.dash = "https://vercel.com/dashboard"
+        out.push(move t)
+    }
+    if names.contains("netlify.toml") || there("$dir/.netlify/state.json") {
+        let text: str = text_of("$dir/netlify.toml")
+        let nx: str = npm_tool(root, dir, "netlify", "netlify-cli")
+        let list: Vec<Cmd> = [Cmd { label: "Deploy draft", line: "$prep$nx deploy", main: true }, asks("Deploy production", "$prep$nx deploy --prod")]
+        if !dev { list.push(safe("Dev", "$prep$nx dev")) }
+        list.push(safe("Status", "$nx status"))
+        let details: Vec<(str, str)> = [("Config", if text.is_empty() { "$rel/.netlify/state.json" } else { "$rel/netlify.toml" })]
+        for x in [("Build command", "command"), ("Publish", "publish")] { let val: str = toml_at(text, "build", x.1); if !val.is_empty() { details.push((x.0.clone(), val)) } }
+        let t = target(dir, "Netlify", base, if text.is_empty() { ".netlify/state.json" } else { "netlify.toml" }, details, list)
+        for l in text.split("\n") { let s: str = l.trim(); if s.starts_with("[context.") { let e: str = std.text.replace(s[9u64..s.len()].clone(), "]", "").split(".")[0].clone(); if !t.envs.contains(e) { t.envs.push(e) } } }
+        t.dash = "https://app.netlify.com/"
+        out.push(move t)
+    }
+    if names.contains("firebase.json") {
+        let v = json_of("$dir/firebase.json")
+        let projects = below(json_of("$dir/.firebaserc"), "projects")
+        let name: str = word_at(projects, "default")
+        if name.is_empty() { name = "firebase" }
+        let fx: str = npm_tool(root, dir, "firebase", "firebase-tools")
+        let list: Vec<Cmd> = [Cmd { label: "Deploy", line: "$fx deploy", risky: true, main: true }]
+        for x in [("hosting", "Deploy hosting"), ("apphosting", "Deploy App Hosting"), ("functions", "Deploy functions")] { if has_key(v, x.0) { list.push(asks(x.1, "$fx deploy --only ${x.0}")) } }
+        list.push(safe("Emulators", "$fx emulators:start"))
+        let services: Vec<str> = []
+        for k in keys_of(v) { if !k.starts_with("$$") { services.push(k.clone()) } }
+        let t = target(dir, "Firebase", name, "firebase.json", [("Config", "$rel/firebase.json"), ("Services", listed_words(services))], list)
+        t.envs = keys_of(projects)
+        t.dash = "https://console.firebase.google.com/project/$name"
+        out.push(move t)
+    }
+    if names.contains("fly.toml") {
+        let text: str = text_of("$dir/fly.toml")
+        let app: str = toml_at(text, "", "app")
+        if app.is_empty() { app = "app" }
+        let fx: str = if !on_path("fly") && on_path("flyctl") { "flyctl" } else { "fly" }
+        let list: Vec<Cmd> = [Cmd { label: "Deploy", line: "$fx deploy", risky: true, main: true }, safe("Status", "$fx status"), safe("Logs", "$fx logs"), safe("SSH console", "$fx ssh console")]
+        let details: Vec<(str, str)> = [("Config", "$rel/fly.toml")]
+        let place: str = toml_at(text, "", "primary_region")
+        if !place.is_empty() { details.push(("Region", place)) }
+        let t = target(dir, "Fly.io", app, "fly.toml", details, list)
+        t.dash = "https://fly.io/apps/$app"
+        out.push(move t)
+    }
+    if names.contains("render.yaml") {
+        let t = target(dir, "Render", base, "render.yaml", [("Config", "$rel/render.yaml")], [Cmd { label: "Deploy", line: "render deploys create", risky: true, main: true }, safe("Services", "render services"), safe("Logs", "render logs"), safe("Validate blueprint", "render blueprints validate render.yaml"), safe("Sign in", "render login")])
+        t.dash = "https://dashboard.render.com/"
+        out.push(move t)
+    }
+    if names.contains("railway.json") || names.contains("railway.toml") {
+        let rx: str = npm_tool(root, dir, "railway", "@railway/cli")
+        let f: str = if names.contains("railway.json") { "railway.json" } else { "railway.toml" }
+        let t = target(dir, "Railway", base, f, [("Config", "$rel/$f")], [Cmd { label: "Deploy", line: "$rx up", risky: true, main: true }, safe("Logs", "$rx logs"), safe("Status", "$rx status"), safe("Open", "$rx open"), safe("Link", "$rx link")])
+        t.dash = "https://railway.com/dashboard"
+        out.push(move t)
+    }
+    // Heroku: a `heroku` remote, or a Procfile with a Heroku app.json (Expo's has an `expo` key). Deploying pushes the branch
+    // to that remote, so it needs one.
+    let remote: str = ""
+    let in_remote: bool = false
+    for raw in text_of("$dir/.git/config").split("\n") {
+        let l: str = raw.trim()
+        if l.starts_with("[") { in_remote = l == "[remote \"heroku\"]"; continue }
+        if in_remote && remote.is_empty() && l.starts_with("url = ") { remote = l[6u64..l.len()].clone() }
+    }
+    let app_json = json_of("$dir/app.json")
+    let heroku_app: bool = names.contains("Procfile") && app_json is .Object { .. } && !(below(app_json, "expo") is .Object { .. })
+    if !remote.is_empty() || heroku_app {
+        let hx: str = npm_tool(root, dir, "heroku", "heroku")
+        let app: str = if remote.is_empty() { word_at(app_json, "name") } else { std.text.replace(base_name(remote), ".git", "") }
+        if app.is_empty() { app = base.clone() }
+        let list: Vec<Cmd> = []
+        if !remote.is_empty() { list.push(Cmd { label: "Deploy", line: "git push heroku HEAD:main", risky: true, main: true }) }
+        for x in [("Logs", "logs --tail"), ("Open", "open"), ("Console", "run bash"), ("Releases", "releases")] { list.push(safe(x.0, "$hx ${x.1}")) }
+        let t = target(dir, "Heroku", app, if names.contains("app.json") { "app.json" } else { "Procfile" }, [("App", app.clone())], list)
+        t.dash = if remote.is_empty() { "https://dashboard.heroku.com/apps" } else { "https://dashboard.heroku.com/apps/$app" }
+        out.push(move t)
+    }
+    // Convex: dev pushes to the person's own dev deployment.
+    if names.contains("convex.json") || is_folder("$dir/convex/_generated") {
+        let cx: str = "$prep${npm_tool(root, dir, "convex", "convex")}"
+        let scripted: bool = false
+        for k in keys_of(scripts) { if word_at(scripts, k).contains("convex dev") { scripted = true } }
+        let list: Vec<Cmd> = []
+        if !scripted { list.push(Cmd { label: "Dev", line: "$cx dev", main: true }) }
+        list.push(Cmd { label: "Deploy", line: "$cx deploy", risky: true, main: scripted })
+        list.push(safe("Dashboard", "$cx dashboard"))
+        let t = target(dir, "Convex", base, if names.contains("convex.json") { "convex.json" } else { "convex" }, [("Functions", "$rel/convex")], list)
+        t.dash = "https://dashboard.convex.dev/"
+        out.push(move t)
+    }
+    if there("$dir/supabase/config.toml") {
+        let text: str = text_of("$dir/supabase/config.toml")
+        let sx: str = npm_tool(root, dir, "supabase", "supabase")
+        let port: str = toml_at(text, "studio", "port")
+        let list: Vec<Cmd> = [Cmd { label: "Start", line: "$sx start", main: true }, safe("Stop", "$sx stop"), safe("Status", "$sx status"), safe("Studio", "open http://127.0.0.1:${if port.is_empty() { "54323" } else { port }}"), safe("Migrations", "$sx migration list"), safe("DB reset (local)", "$sx db reset"), asks("DB push (remote)", "$sx db push --linked")]
+        if is_folder("$dir/supabase/functions") { list.push(asks("Deploy functions", "$sx functions deploy")) }
+        list.push(safe("Link", "$sx link"))
+        let name: str = toml_at(text, "", "project_id")
+        let t = target(dir, "Supabase", if name.is_empty() { base } else { name }, "supabase/config.toml", [("Config", "$rel/supabase/config.toml")], list)
+        t.dash = "https://supabase.com/dashboard"
+        out.push(move t)
+    }
+    for f in ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"] {
+        if !names.contains(f) { continue }
+        out.push(target(dir, "Docker Compose", base, f, [("Config", "$rel/$f")], [Cmd { label: "Up", line: "docker compose up -d", main: true }, safe("Logs", "docker compose logs -f --tail 200"), safe("Status", "docker compose ps"), asks("Down", "docker compose down")]))
+        break
+    }
+    drop_twice(scripts, mut out)
+
+    if names.contains("pubspec.yaml") {
+        let text: str = text_of("$dir/pubspec.yaml")
+        let flutter: bool = text.contains("sdk: flutter")
+        let name: str = base.clone()
+        for l in text.split("\n") { if l.starts_with("name:") { name = l[5u64..l.len()].trim(); break } }
+        let list: Vec<Cmd> = []
+        if flutter { for x in [("Run", "run"), ("Build APK", "build apk"), ("Build iOS", "build ios"), ("Build web", "build web"), ("Test", "test"), ("Install", "pub get"), ("Clean", "clean")] { list.push(safe(x.0, "flutter ${x.1}")) } }
+        else { for x in [("Run", "run"), ("Test", "test"), ("Install", "pub get")] { list.push(safe(x.0, "dart ${x.1}")) } }
+        if flutter && names.contains("ios") { list.push(safe("Open iOS (Xcode)", "xed ios")) }
+        out.push(target(dir, "Flutter", name, "pubspec.yaml", [("Manifest", "$rel/pubspec.yaml"), ("Framework", if flutter { "Flutter" } else { "Dart" })], list))
+    }
+    if names.contains("Gemfile") && there("$dir/config/application.rb") {
+        out.push(target(dir, "Rails", base, "Gemfile", [("Framework", "Rails")], [safe("Serve", "bin/rails server"), safe("Console", "bin/rails console"), asks("Migrate", "bin/rails db:migrate"), safe("Test", "bin/rails test"), safe("Install", "bundle install")]))
+    }
+    let net: str = ""
+    let sln: str = ""
+    for n in names { if n.ends_with(".csproj") || n.ends_with(".fsproj") { net = n.clone() } else if n.ends_with(".sln") { sln = n.clone() } }
+    if !net.is_empty() || !sln.is_empty() {
+        let list: Vec<Cmd> = []
+        if !net.is_empty() { list.push(safe("Run", "dotnet run")) }
+        for x in [("Build", "dotnet build"), ("Test", "dotnet test"), ("Install", "dotnet restore")] { list.push(safe(x.0, x.1)) }
+        let f: str = if net.is_empty() { sln } else { net }
+        out.push(target(dir, ".NET", f.split(".")[0], f, [("Project", "$rel/$f")], list))
+    }
+    if names.contains("pom.xml") {
+        let mvn: str = if names.contains("mvnw") { "./mvnw" } else { "mvn" }
+        let list: Vec<Cmd> = []
+        if text_of("$dir/pom.xml").contains("spring-boot") { list.push(safe("Run", "$mvn spring-boot:run")) }
+        for x in [("Build", "package"), ("Test", "test"), ("Clean", "clean")] { list.push(safe(x.0, "$mvn ${x.1}")) }
+        out.push(target(dir, "Maven", base, "pom.xml", [("Manifest", "$rel/pom.xml")], list))
+    }
+    let gradle: str = ""
+    for f in ["build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle"] { if gradle.is_empty() && names.contains(f) { gradle = f.clone() } }
+    let nested: bool = false
+    for t in before { if t.kind == "Gradle" && dir.starts_with("${t.dir}/") { nested = true } }
+    if !gradle.is_empty() && !nested {
+        let gw: str = if names.contains("gradlew") { "./gradlew" } else { "gradle" }
+        let text: str = "${text_of("$dir/build.gradle.kts")}${text_of("$dir/build.gradle")}${text_of("$dir/app/build.gradle.kts")}${text_of("$dir/app/build.gradle")}"
+        let list: Vec<Cmd> = []
+        if text.contains("com.android.application") { list.push(safe("Build debug APK", "$gw assembleDebug")); list.push(safe("Install debug", "$gw installDebug")) }
+        if text.contains("org.springframework.boot") { list.push(safe("Run", "$gw bootRun")) } else if text.contains("mainClass") { list.push(safe("Run", "$gw run")) }
+        for x in [("Build", "build"), ("Test", "test"), ("Clean", "clean")] { list.push(safe(x.0, "$gw ${x.1}")) }
+        out.push(target(dir, "Gradle", base, gradle, [("Manifest", "$rel/$gradle")], list))
+    }
+
+    if names.contains("mix.exs") {
+        let text: str = text_of("$dir/mix.exs")
+        let phoenix: bool = text.contains("{:phoenix,")
+        let name: str = base.clone()
+        for raw in text.split("\n") { let l: str = raw.trim(); if l.starts_with("app: :") { name = std.text.replace(l[6u64..l.len()].clone(), ",", ""); break } }
+        let list: Vec<Cmd> = if phoenix { [safe("Serve", "mix phx.server"), asks("Migrate", "mix ecto.migrate")] } else { [safe("Run", "iex -S mix"), safe("Build", "mix compile")] }
+        list.push(safe("Test", "mix test"))
+        list.push(safe("Install", "mix deps.get"))
+        out.push(target(dir, "Elixir", name, "mix.exs", [("Framework", if phoenix { "Phoenix" } else { "Elixir" })], list))
+    }
+    // Deno without tasks of its own; its tasks come with the scripts.
+    for f in ["deno.json", "deno.jsonc"] {
+        if !names.contains(f) { continue }
+        if keys_of(below(json_of("$dir/$f"), "tasks")).is_empty() && names.contains("main.ts") {
+            out.push(target(dir, "Deno", base, f, [("Entry", "main.ts")], [safe("Run", "deno run -A main.ts"), safe("Test", "deno test -A"), safe("Lint", "deno lint"), safe("Format", "deno fmt")]))
+        }
+        break
+    }
+    out.append_move(games(dir, rel, base, names))
+
+    let owned: bool = false
+    for t in out { if !t.platform { owned = true } }
+    let within: bool = false
+    for t in before { if !t.platform && t.kind != "Scripts" && t.dir != dir && dir.starts_with("${t.dir}/") { within = true } }
+    if names.contains("index.php") && !owned && !within {
+        let text: str = text_of("$dir/index.php")
+        if text.len() > 20 && !text.lower().contains("silence is golden") {
+            out.push(target(dir, "PHP", base, "index.php", [("Entry", "$rel/index.php")], [safe("Serve", "php -S 127.0.0.1:8000"), safe("Lint", PHP_LINT)]))
+            owned = true
+        }
+    }
+    let compose: bool = false
+    for t in out { if t.kind == "Docker Compose" { compose = true } }
+    if names.contains("Dockerfile") && !compose {
+        let tag: str = std.text.replace(base.lower(), " ", "-")
+        let list: Vec<Cmd> = [safe("Build image", "docker build -t $tag ."), safe("Run container", "docker run --rm -p 8080:8080 $tag")]
+        if owned { for t in mut out { if !t.platform { for x in list { t.cmds.push(x.clone()) }; break } } } else if !within { out.push(target(dir, "Docker", base, "Dockerfile", [], list)); owned = true }
+    }
+    let found = scripts_in(dir)
+    if !found.is_empty() {
+        let starts: bool = false
+        for f in found { if f.1 { starts = true } }
+        if owned {
+            for i in 0..out.len() {
+                if out[i].platform { continue }
+                let taken: Vec<str> = []
+                for c in out[i].cmds { taken.push(c.label.lower()) }
+                for f in found { if !taken.contains(f.2.label.lower()) { out[i].cmds.push(f.2.clone()) } }
+                break
+            }
+        } else if dir == root || starts && !within {
+            let list: Vec<Cmd> = []
+            for f in found { list.push(f.2.clone()) }
+            out.push(target(dir, "Scripts", base, found[0].0, [("Launcher", found[0].0.clone())], list))
+        }
+    }
+    // What puts it online comes first.
+    let sorted: Vec<Target> = []
+    for first in [true, false] { for t in out { if t.platform == first { sorted.push(t.clone()) } } }
+    sorted
+}
+
+/// Unity, Godot and Unreal projects: opened with the editor that is there.
+priv fn games(dir: str, rel: str, base: str, names: Vec<str>) -> Vec<Target> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Target> = []
+    if there("$dir/ProjectSettings/ProjectVersion.txt") && is_folder("$dir/Assets") {
+        let version: str = ""
+        for raw in text_of("$dir/ProjectSettings/ProjectVersion.txt").split("\n") { if raw.starts_with("m_EditorVersion:") { version = raw[16u64..raw.len()].trim() } }
+        // It goes into a command between quotes.
+        if version.contains("'") || version.contains("/") { version = "" }
+        let editor: str = "/Applications/Unity/Hub/Editor/$version/Unity.app/Contents/MacOS/Unity"
+        let has: bool = !version.is_empty() && there(editor)
+        let details: Vec<(str, str)> = [("Project", "$rel/ProjectSettings"), ("Unity", if version.is_empty() { "unknown version" } else { version.clone() })]
+        if !has && !version.is_empty() { details.push(("Editor", "not installed in Unity Hub")) }
+        let list: Vec<Cmd> = if has {
+            [safe("Open in Unity", "'$editor' -projectPath ."), safe("Test (Edit mode)", "'$editor' -batchmode -nographics -runTests -testPlatform EditMode -projectPath . -logFile -"), safe("Test (Play mode)", "'$editor' -batchmode -runTests -testPlatform PlayMode -projectPath . -logFile -")]
+        } else { [safe("Open Unity Hub", "open -a 'Unity Hub'")] }
+        list.push(safe("Clear cache", "rm -rf Library/ScriptAssemblies Library/Bee Temp Logs"))
+        let name: str = ""
+        for raw in text_of("$dir/ProjectSettings/ProjectSettings.asset").split("\n") { let l: str = raw.trim(); if name.is_empty() && l.starts_with("productName:") { name = l[12u64..l.len()].trim() } }
+        out.push(target(dir, "Unity", if name.is_empty() { base } else { name }, "ProjectSettings/ProjectVersion.txt", details, list))
+    }
+    if names.contains("project.godot") {
+        let (name, features): (str, str) = ("", "")
+        for l in text_of("$dir/project.godot").split("\n") {
+            if name.is_empty() && l.starts_with("config/name=") { name = std.text.replace(l[12u64..l.len()].trim(), "\"", "") }
+            if l.starts_with("config/features=") { for part in l.split("\"") { if !part.contains("(") && !part.contains(")") && !part.contains("[") && !part.contains("]") && part.trim() != "," { features = if features.is_empty() { part.clone() } else { "$features, $part" } } } }
+        }
+        let app: str = "/Applications/Godot.app/Contents/MacOS/Godot"
+        let run: str = if !on_path("godot") && there(app) { app } else { "godot" }
+        let details: Vec<(str, str)> = [("Project", "$rel/project.godot")]
+        if !features.is_empty() { details.push(("Godot", features)) }
+        out.push(target(dir, "Godot", if name.is_empty() { base } else { name }, "project.godot", details, [safe("Run", "$run --path ."), safe("Open editor", "$run --path . --editor"), asks("Export (release)", "$run --headless --path . --export-release")]))
+    }
+    for n in names {
+        if !n.ends_with(".uproject") { continue }
+        let details: Vec<(str, str)> = [("Project", "$rel/$n")]
+        let engine: str = word_at(json_of("$dir/$n"), "EngineAssociation")
+        if !engine.is_empty() { details.push(("Engine", engine)) }
+        out.push(target(dir, "Unreal Engine", n[0u64..(n.len() - 9u64)].clone(), n, details, [safe("Open in Unreal Editor", "open ${quoted(n)}"), safe("Clear cache", "rm -rf Intermediate DerivedDataCache Saved/Logs")]))
+        break
+    }
+    out
+}
+
+priv fn listed_words(list: Vec<str>) -> str { let s: str = ""; for w in list { s = if s.is_empty() { w.clone() } else { "$s, $w" } }; s }
+
+priv fn target(dir: str, kind: str, name: str, file: str, details: Vec<(str, str)>, cmds: Vec<Cmd>) -> Target {
+    let platform: bool = match kind { "Cloudflare Workers" | "Cloudflare Pages" | "Vercel" | "Netlify" | "Firebase" | "Fly.io" | "Render" | "Docker Compose" | "Supabase" | "Railway" | "Heroku" | "Convex" => true, _ => false }
+    Target { id: "$dir:$kind", kind: kind.clone(), platform, logo: kind_logo(kind), name: name.clone(), dir: dir.clone(), file: "$dir/$file", details: details.clone(), cmds: cmds.clone() }
+}
+
+/// A script of package.json that is only a platform's own command is the same button twice; the platform's stays.
+priv fn drop_twice(scripts: std.json.Value, mut out: Vec<Target>) {
+    let own: Vec<str> = []
+    for t in out { if t.platform { for c in t.cmds { own.push(bare(c.line)) } } }
+    if own.is_empty() { return }
+    let same: Vec<str> = []
+    for k in keys_of(scripts) {
+        let body: str = word_at(scripts, k)
+        if body.contains("&&") || body.contains(";") || body.contains("|") || body.is_empty() { continue }
+        let b: str = bare(body)
+        let tool: str = b.split(" ")[0].clone()
+        let twin: bool = own.contains(b)
+        if !twin && tool != "git" && tool != "docker" && tool != "open" && (script_rank(k) == 5 || is_risky(k)) { for o in own { if o.split(" ")[0] == tool { twin = true } } }
+        if twin { same.push(k.clone()) }
+    }
+    for t in mut out { if t.kind == "package.json" { t.cmds.retain { c => !same.contains(c.label) } } }
+}
+
+/// A command without what runs it: `npx --yes wrangler deploy` is `wrangler deploy`.
+priv fn bare(line: str) -> str {
+    let parts = line.split("&& ")
+    let c: str = parts[parts.len() - 1].trim()
+    let more: bool = true
+    while more {
+        more = false
+        for p in ["npx --yes ", "npx -y ", "npx ", "pnpm exec ", "pnpm dlx ", "bunx ", "yarn dlx ", "yarn "] { if c.starts_with(p) { c = c[p.len()..c.len()].trim(); more = true; break } }
+    }
+    for t in [("firebase-tools", "firebase"), ("netlify-cli", "netlify"), ("eas-cli", "eas"), ("@railway/cli", "railway"), ("flyctl", "fly")] { if c == t.0 || c.starts_with("${t.0} ") { return "${t.1}${c[t.0.len()..c.len()]}" } }
+    c
+}
+
+/// Where a command belongs: 0 run, 1 build and check, 2 deploy, 3 upkeep.
+pub fn Cmd.group(c: Cmd) -> u64 {
+    let l: str = c.label.lower()
+    if c.risky || l == "deploy" || l.starts_with("deploy:") || l.starts_with("deploy ") || l.contains("publish") || l.contains("release") && !l.contains("build") || l == "migrate" || l.starts_with("migrate:") || l.starts_with("d1 migrate") { return 2 }
+    if l == "install" || l.contains("clean") || l.contains("cache") || l.starts_with("update") || l.contains("dump autoload") || l.contains("generate project") || l.contains("who am i") || l.contains("deployments") || l.contains("d1 list") { return 3 }
+    for k in ["dev", "start", "stop", "serve", "preview", "run", "watch", "up", "down", "status", "tinker", "emulators"] { if l == k || l.starts_with("$k:") || l.starts_with("$k ") { return 0 } }
+    if l.starts_with("open ") || l.contains("queue") || l.contains("ssh console") || l.contains("tail") || l.contains("log") { 0 } else { 1 }
+}
+
+priv fn run_rank(c: Cmd) -> Option<u64> {
+    let l: str = c.label.lower()
+    match l { "dev" => return .Some(0), "start" => return .Some(1), "serve" => return .Some(2), "run" => return .Some(3), "up" => return .Some(5), "open in xcode" => return .Some(6), _ => {} }
+    if l.starts_with("dev:") || l.starts_with("run ") || l.starts_with("start:") || l.starts_with("serve:") { .Some(4) } else { .None }
+}
+
+priv fn like_deploy(c: Cmd) -> bool { c.risky || c.label.lower().contains("deploy") }
+
+/// The command an app is started with: the tool's own before the platform's, never a deploy. The target's place and the command's.
+pub fn run_pick(list: Vec<Target>, dir: str) -> Option<(u64, u64)> {
+    for platform in [false, true] {
+        let best: Option<(u64, u64)> = .None
+        let rank: u64 = 99
+        for i in 0..list.len() {
+            if list[i].dir != dir || list[i].platform != platform { continue }
+            for k in 0..list[i].cmds.len() {
+                if like_deploy(list[i].cmds[k]) { continue }
+                if run_rank(list[i].cmds[k]) is .Some(r) { if r < rank { rank = r; best = .Some((i, k)) } }
+                if platform && list[i].cmds[k].main && best is .None { rank = 0; best = .Some((i, k)) }
+            }
+        }
+        if best is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+/// What puts it online: a platform's production deploy, else any deploy.
+pub fn deploy_pick(list: Vec<Target>, dir: str) -> Option<(u64, u64)> {
+    for pass in 0..3u64 {
+        for i in 0..list.len() {
+            if list[i].dir != dir || pass < 2 && !list[i].platform { continue }
+            for k in 0..list[i].cmds.len() { if list[i].cmds[k].label.lower().starts_with("deploy") && (pass > 0 || list[i].cmds[k].risky) { return .Some((i, k)) } }
+        }
+    }
+    .None
+}
+
+/// The target with its commands for one of its environments; "" leaves the tool's own.
+pub fn Target.for_env(t: Target, env: str) -> Target {
+    let out: Target = t.clone()
+    if env.is_empty() || !t.envs.contains(env) { return out }
+    if t.kind == "Vercel" { for c in mut out.cmds { if c.label.starts_with("Deploy ") { c.main = c.label.lower().ends_with(env) } }; return out }
+    let flag: str = match t.kind {
+        "Cloudflare Workers" => "--env $env", "Firebase" => "--project $env"
+        "Netlify" => if env == "production" || env == "deploy-preview" || env == "branch-deploy" || env == "dev" { "--context $env" } else { "--context branch:$env" }
+        _ => ""
+    }
+    if flag.is_empty() { return out }
+    out.cmds.retain { c => !c.line.contains(" --env ") }
+    for c in mut out.cmds {
+        let takes: bool = false
+        for w in ["deploy", "dev", "tail", "logs", "emulators", "d1 migrations"] { if c.line.contains(w) { takes = true } }
+        if !takes { continue }
+        c.line = "${c.line} $flag"
+        if c.line.contains("deploy") && !c.line.contains("deployments") { c.risky = env.contains("prod") || c.line.contains("--prod") }
+    }
+    out
+}

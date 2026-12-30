@@ -1,0 +1,83 @@
+/// Keeping the Mac awake with the lid closed while agents work. `pmset -a disablesleep 1` is the one setting that does it on
+/// battery and it needs root, so the password is asked for once, in the system's own dialog, to put a rule in
+/// `/etc/sudoers.d` that lets this user run exactly the two commands without one: the same rule the other Parcel uses.
+/// A command holds the switch only while there is work and lets go when this app ends, however it ends.
+namespace parcel
+
+/// How long after the last work the Mac may sleep: a turn that ends and the next one a minute later are one run. And how
+/// long one that waits for an answer from the phone keeps it awake.
+pub const AWAKE_GRACE: u64 = 90_000_000_000
+pub const AWAKE_WAIT: u64 = 1_800_000_000_000
+
+/// Whether the switch may be used without a password, whether it is held now, and whether the dialog is open.
+pub struct Awake { ready: bool = false, holding: bool = false, busy: bool = false }
+
+pub enum AwakeDo { Toggle, Forget }
+
+pub const AWAKE_RULE: str = "/etc/sudoers.d/parcel-keep-awake"
+
+/// `$$1` what to do, `$$2` the note that says this app holds the switch, `$$3` stand-ins for the system's tools in a check,
+/// `$$4` what the system's dialog runs as root. `hold` stays: it ends when its terminal goes, or the battery runs low.
+pub const AWAKE_SCRIPT: str = r#"op=$1; mark=$2
+if [ -n "$3" ]; then P=$3/pmset; S=$3/sudo; O=$3/osascript; else P=/usr/bin/pmset; S=/usr/bin/sudo; O=/usr/bin/osascript; fi
+say() { printf '\035%s\036' "$1"; }
+off() { "$S" -n /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1 </dev/null && rm -f "$mark"; }
+ready() { if "$S" -n -l /usr/bin/pmset -a disablesleep 1 >/dev/null 2>&1 </dev/null; then say ready; else say locked; fi; }
+low() { "$P" -g batt | awk 'NR == 1 && !/Battery Power/ { exit } match($0, /[0-9]+%/) { n = substr($0, RSTART, RLENGTH - 1); f = n + 0 <= 20; exit } END { exit !f }'; }
+as_root() {
+  if e=$("$O" -e "$1" 2>&1); then ready; else case $e in *-128*) say cancelled ;; *) say "failed"; esac; fi
+}
+case $op in
+look) [ -e "$mark" ] && off; ready ;;
+allow|forget) as_root "$4" ;;
+hold)
+  if low; then say low; exit; fi
+  # Switched off by the person: left as it is, and not let go of later.
+  if "$P" -g | awk '$1 == "SleepDisabled" && $2 == 1 { f = 1 } END { exit !f }'; then say theirs; exit; fi
+  # What ends this may not wait for it, so letting go is left to a command of its own.
+  trap 'trap "" HUP TERM INT; (off) >/dev/null 2>&1 </dev/null & kill $w 2>/dev/null; exit 0' HUP TERM INT
+  # The note first, so whatever happens after it the next start lets go.
+  : > "$mark"
+  "$S" -n /usr/bin/pmset -a disablesleep 1 >/dev/null 2>&1 </dev/null || { rm -f "$mark"; say refused; exit; }
+  say held
+  while :; do
+    sleep 20 </dev/null >/dev/null 2>&1 & w=$!
+    wait $w
+    if low; then off; say low; exit; fi
+    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = 1 ] && { off; exit; }
+  done ;;
+esac"#
+
+/// The last word the script said.
+pub fn awake_said(out: str) -> str {
+    let parts = out.split("\x1d")
+    if parts.len() < 2 { return "" }
+    parts[parts.len() - 1].split("\x1e")[0].trim()
+}
+
+/// Whether the Mac is to be kept awake: `worked` is how long ago there was work, `.None` for never.
+pub fn stay_awake(on: bool, waits: bool, worked: Option<u64>) -> bool {
+    if !on { return false }
+    match worked { .Some(ns) => ns < AWAKE_GRACE || waits && ns < AWAKE_WAIT, .None => false }
+}
+
+/// A name that may go into the rule: only the plain characters accounts are made of.
+pub fn plain_user(name: str) -> bool {
+    if name.is_empty() { return false }
+    for b in std.bytes.of_str(name) {
+        if !(b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 45u8 || b == 46u8 || b == 95u8) { return false }
+    }
+    true
+}
+
+/// What root runs to write the rule: checked with visudo before it goes in, owned by root and read-only.
+pub fn rule_script(user: str) -> str {
+    let rule: str = "$user ALL = (root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0"
+    "t=$$(/usr/bin/mktemp) && /usr/bin/printf '%s\\n' '# Added by Parcel: lets this user keep the Mac awake with the lid closed.' '$rule' > \"$$t\" && /usr/sbin/visudo -cf \"$$t\" > /dev/null && /bin/mkdir -p /etc/sudoers.d && /usr/bin/install -m 440 -o root -g wheel \"$$t\" $AWAKE_RULE; r=$$?; /bin/rm -f \"$$t\"; exit $$r"
+}
+
+/// A command as the system's password dialog takes it.
+pub fn for_dialog(script: str) -> str {
+    let quoted: str = std.text.replace(std.text.replace(script, "\\", "\\\\"), "\"", "\\\"")
+    "do shell script \"$quoted\" with administrator privileges"
+}

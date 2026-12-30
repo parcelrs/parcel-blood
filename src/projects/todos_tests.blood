@@ -1,0 +1,17 @@
+/// To-dos and notes, read and changed.
+namespace parcel
+
+test "to-dos and notes come from the file and go back" {
+    let t: str = "# Notes\n\n## To do\n- [ ] one\n* [X] two\n\n## Notes\n- 2026-12-30 · first\n  more\n- plain\n"
+    let n = parse_todos(t)
+    assert n.items.len() == 2 && n.open() == 1 && n.items[1].done && n.items[1].text == "two"
+    assert n.notes.len() == 2 && n.notes[0].day == "2026-12-30" && n.notes[0].text == "first\nmore" && n.notes[1].day.is_empty()
+    assert parse_todos(add_todo(t, " three ")).items[2].text == "three"
+    assert add_todo(t, "three").contains("* [X] two\n- [ ] three\n\n## Notes")
+    assert tick_todo(t, 1).contains("* [ ] two") && tick_todo(t, 0).contains("- [x] one")
+    assert !drop_jot(t, 0).contains("more") && drop_jot(t, 0).contains("- plain")
+    assert !clear_done(t).contains("two") && drop_todo(t, 0).contains("two")
+    assert add_jot("hi", "x", "2026-01-02") == "hi\n\n## Notes\n- 2026-01-02 x\n"
+    assert short_day("2026-01-02") == "Jan 2"
+    assert parse_todos(add_todo(NOTES_TEMPLATE, "a")).items.len() == 1
+}

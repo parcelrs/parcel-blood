@@ -1,0 +1,100 @@
+/// The settings, under the names the Rust Parcel gives them. What wasn't changed here follows that Parcel's own
+/// choice; what was is kept with the tabs, and its file is never written.
+namespace parcel
+
+@derive(std.Json) pub struct OwnPref { key: str, value: str }
+
+pub struct Prefs { base: Map<str, str> = Map.new(), own: Map<str, str> = Map.new() }
+
+/// Every setting that does something here, with what it is when nobody chose.
+pub const PREFS: [(str, str); 43] = [
+    // "All", "Open", "Agents": which projects the sidebar lists.
+    ("project_filter", "All")
+    ("max_open_goals", "3")
+    ("deck_scope", "all")
+    ("file_icons", "symbols")
+    ("terminal_font_size", "12")
+    ("terminal_font_family", "")
+    ("shell", "")
+    ("bypass_permissions", "false")
+    ("tab_agent_icons", "true")
+    ("restore_session", "true")
+    ("hide_agent_credits", "true")
+    ("notify_waiting", "true")
+    ("notify_done", "true")
+    ("notify_github", "true")
+    ("notify_background_only", "true")
+    ("changes_tree", "false")
+    ("auto_switch_accounts", "false")
+    ("diff_split", "false")
+    ("commit_style", "")
+    // Who writes the message: "claude", "codex", "opencode", "off".
+    ("commit_agent", "claude")
+    ("clean_hidden_chars", "true")
+    ("recent_count", "5")
+    ("ui_font_size", "13")
+    ("editor_font_size", "12")
+    ("notify_failed", "true")
+    ("notify_uploads", "true")
+    ("notify_limits", "false")
+    ("notify_sound", "false")
+    // "always", "smart" (hidden files and many), "never".
+    ("confirm_transfers", "smart")
+    // How a server's folder is listed.
+    ("browser_show_hidden", "true")
+    ("browser_folders_first", "true")
+    ("auto_hide_sidebars", "true")
+    ("onboarded", "false")
+    // 0 today, 1 the week, 2 everything.
+    ("history_range", "2")
+    ("history_all", "false")
+    ("sync_workspaces", "false")
+    // Not the other Parcel's name for it: both would put the same item in the menu bar.
+    ("dev_menu_bar", "false")
+    ("review_agent", "")
+    ("review_rounds", "3")
+    ("keep_awake", "false")
+    ("auto_update", "true")
+    ("relay_url", "")
+    // "stable", "nightly".
+    ("update_channel", "stable")
+]
+
+pub fn Prefs.text(p: Prefs, key: str) -> str {
+    if p.own.lookup(key) is .Some(v) { return v }
+    if p.base.lookup(key) is .Some(v) { return v }
+    for d in PREFS { if d.0 == key { return d.1.clone() } }
+    ""
+}
+
+pub fn Prefs.on(p: Prefs, key: str) -> bool { p.text(key) == "true" }
+
+pub fn Prefs.number(p: Prefs, key: str) -> f64 { std.num.parse_f64(p.text(key)) ?? 0.0 }
+
+pub fn Prefs.put(mut p: Prefs, key: str, value: str) { p.own.insert(key.clone(), value.clone()) }
+
+/// The other Parcel's choices, from the settings in its file.
+pub fn Prefs.follow(mut p: Prefs, settings: std.json.Value) {
+    for d in PREFS {
+        let key: str = d.0.clone()
+        let .Some(v) = settings.get_view(key) else { continue }
+        if v.as_bool() is .Some(b) { p.base.insert(key, if b { "true" } else { "false" }) }
+        else if v.as_str() is .Some(s) { p.base.insert(key, s.clone()) }
+        else { p.base.insert(key.clone(), "${number_at(settings, key).to_i64()}") }
+    }
+}
+
+/// What to remember, in one order, so the file only changes when a setting did.
+pub fn Prefs.kept(p: Prefs) -> Vec<OwnPref> {
+    let out: Vec<OwnPref> = []
+    for d in PREFS { if p.own.lookup(d.0) is .Some(v) { out.push(OwnPref { key: d.0.clone(), value: v }) } }
+    out
+}
+
+/// `agent_command` with its permission prompts off.
+pub fn without_prompts(run: str) -> str {
+    if run.starts_with("claude") { return "claude --dangerously-skip-permissions${run[6u64..run.len()]}" }
+    let codex: str = "codex -c check_for_update_on_startup=false"
+    if run.starts_with(codex) { return "$codex --dangerously-bypass-approvals-and-sandbox${run[codex.len()..run.len()]}" }
+    quiet_bypass(run)
+}

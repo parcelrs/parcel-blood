@@ -1,0 +1,59 @@
+namespace parcel
+
+test "a lone slash word lists the commands it begins" {
+    assert slash_matches(false, "/co").any({ c => c.0 == "/compact" })
+    assert slash_matches(false, "/compact").is_empty()
+    assert slash_matches(false, "/compact now").is_empty()
+    assert slash_matches(false, "hello").is_empty()
+    assert slash_matches(true, "/d").any({ c => c.0 == "/diff" })
+}
+
+test "the next steps follow the last answer" {
+    let a = next_steps("I can also add tests. Should I?", false)
+    assert a[0] == "Yes, go ahead" && a[1] == "No"
+    let b = next_steps("Bunu da ekleyeyim mi?", true)
+    assert b[0] == "Evet, devam et" && b[1] == "Hayır"
+    assert next_steps("The build failed with an error", false)[0] == "Fix it"
+    assert next_steps("", false).is_empty()
+    assert next_steps("Here is how it works", false)[0] == "Continue"
+}
+
+test "what is typed is completed from prompts and words" {
+    assert complete("fix the", ["Fix the login page"], []) == " login page"
+    assert complete("open work", [], ["the workspace and workspace.", "worked"]) == "space"
+    assert complete("a", [], ["abcdef"]).is_empty()
+    assert complete("değ", [], ["değişiklik"]) == "işiklik"
+    assert complete("/com", ["/compact"], []).is_empty()
+}
+
+test "the mode is read from the foot of the screen" {
+    assert screen_mode("  bypass permissions on (shift+tab to cycle)", true) == "Bypass"
+    assert screen_mode("? for shortcuts", true) == "Default" && screen_mode("? for shortcuts", false).is_empty()
+}
+
+test "the newest model of each family is offered" {
+    let l = parse_models("haiku-4-5\nopus-4-5\nopus-5-6\"\nfable-5-2 \n")
+    assert l.len() == 3 && l[0].1 == "Opus 5.6" && l[2].0 == "claude-fable-5-2"
+    assert models_of(false, []).len() == 4
+}
+
+test "Turkish is told by the letters" {
+    assert prefers_turkish(["düzelt", "çalıştır"]) && !prefers_turkish(["fix it"]) && !prefers_turkish([])
+}
+
+test "goes on the way earlier prompts did" {
+    let h: Vec<str> = ["fix the login page and run the tests", "please run the tests on the server", "now check the login page"]
+    assert complete("then run ", h, []) == "the tests"
+    assert complete("ok run the te", h, []) == "sts on the server"
+    assert complete("I now ", h, []).is_empty()
+    let tr: Vec<str> = ["değişiklikleri commitle ve pushla", "hepsini commitle ve pushla"]
+    assert complete("şimdi commitle ", tr, []) == "ve pushla" && complete("Şimdi Commitle v", tr, []) == "e pushla"
+}
+
+test "the empty box guesses what is said most" {
+    let said: Vec<str> = ["devam et", "Devam et", "hata var", "devam et"]
+    assert likely_next("Tamam, eklendi.", said, true).lower() == "devam et"
+    assert likely_next("Bunu da ekleyeyim mi?", said, true) == "Evet, devam et"
+    assert likely_next("Done.", ["hata var"], false) == "Run the tests"
+    assert likely_next("", said, true).is_empty()
+}

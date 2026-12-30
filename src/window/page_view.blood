@@ -1,0 +1,493 @@
+/// The project's own page after the Rust Parcel's: what it can run, where it goes online, its servers and its notes;
+/// and the page of one tool with everything it can do.
+namespace parcel
+
+pub enum Act {
+    /// A part of the project's page: 0 Run, 1 Deploy, 2 Servers, 3 Notes.
+    Part(u64)
+    /// A command of the target `id`: asked for, and started once the question was answered.
+    Run { id: str, line: str }, Go { id: str, line: str }
+    /// The same from the sidebar, where the project may be another one: its tool's page, or a command when `line` says one; and a new worktree.
+    There { path: str, id: str, line: str }, Tree(str)
+    /// All of a group's commands, one target's page, and the environment its commands use.
+    More(str), Detail(str), Env { id: str, env: str }, Web(str)
+    /// The notes: the box adds a note instead of a to-do, its text, one added, ticked, taken out, the done ones taken out.
+    Mode(bool), Words(ui.FieldChange), Add, Tick(u64), Drop(u64), DropJot(u64), Clear, EditNotes, Notes
+    Ask { text: str, agent: Agent }
+}
+
+/// A command and the target it belongs to.
+pub struct Put { id: str, cmd: Cmd }
+
+pub fn jot_field(m: Model, id: u64) -> ui.Id { ui.Id.root().child("root").child("main").child("body").child("center").child("stack").child("top").child("card").child("pane$id").child("home").child("home${m.path}").child("notes").child("entry").child("words") }
+
+/// The tools of a project, each with the environment chosen for it.
+pub fn Model.tools(m: Model, path: str) -> Vec<Target> {
+    let out: Vec<Target> = []
+    if m.targets.get_view(path) is .Some(l) { for t in l { out.push(t.for_env(m.envs.lookup(t.id) ?? "")) } }
+    out
+}
+pub fn Model.tool(m: Model, path: str, id: str) -> Option<Target> {
+    for t in m.tools(path) { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+/// The bottom terminal a command runs in now.
+pub fn Model.running(m: Model, dir: str, line: str) -> Option<u64> {
+    for s in m.started { if s.dir == dir && s.line == line { return .Some(s.tab) } }
+    .None
+}
+
+/// "just now", "25 min ago", "3 h ago", "2 d ago".
+pub fn long_ago(at: u64, now: i64) -> str {
+    let s: i64 = std.num.max(now - at.to_i64(), 0)
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60} min ago" } else if s < 86400 { "${s / 3600} h ago" } else { "${s / 86400} d ago" }
+}
+pub fn took(secs: u64) -> str { if secs < 60 { "${secs}s" } else if secs < 3600 { "${secs / 60}m ${secs % 60}s" } else { "${secs / 3600}h ${secs / 60 % 60}m" } }
+
+priv fn below_dir(root: str, dir: str) -> str { if dir == root { base_name(dir) } else { dir[(root.len() + 1u64)..dir.len()].clone() } }
+
+/// Everything the project's own folder can do, each command once: what puts it online first, as its tools come.
+priv fn root_puts(list: Vec<Target>, root: str) -> Vec<Put> {
+    let out: Vec<Put> = []
+    let lines: Vec<str> = []
+    for t in list { if t.dir == root { for c in t.cmds { if !lines.contains(c.line) { lines.push(c.line.clone()); out.push(Put { id: t.id.clone(), cmd: c.clone() }) } } } }
+    out
+}
+
+priv fn cmd_icon(c: Cmd, group: u64) -> str {
+    let l: str = c.label.lower()
+    if c.risky { "rocket" } else if l == "clear cache" || l.contains("clean") { "trash" } else if group == 1 { "hammer" } else if group == 3 { "wrench" } else if l.contains("log") || l.contains("tail") { "scroll-text" } else if group == 2 { "rocket" } else { "play" }
+}
+
+/// Puts boxes of these widths into rows no wider than `room`: the first of each row.
+pub fn row_breaks(widths: Vec<f32>, gap: f32, room: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let x: f32 = 0.0
+    for i in 0..widths.len() {
+        if i == 0 || x + widths[i] > room { out.push(i); x = 0.0 }
+        x += widths[i] + gap
+    }
+    out
+}
+
+/// The commands in the groups asked for, five of each until more are wanted.
+priv fn draw_cmds(m: Model, p: Palette, key: str, dir: str, list: Vec<Put>, groups: Vec<u64>, room: f32, mut v: ui.View<Msg>) {
+    let titles: [str; 4] = ["Run", "Build & check", "Deploy", "Maintenance"]
+    let first: u64 = 9
+    for g in [2u64, 0u64, 1u64, 3u64] { if first == 9 && groups.contains(g) { for c in list { if c.cmd.group() == g { first = g } } } }
+    v.col(key, ui.Box { gap: 12.0 }) { mut v =>
+        for g in [0u64, 1u64, 2u64, 3u64] {
+            if !groups.contains(g) { continue }
+            // Plain ones first (dev), their kinds for each app (dev:api) after.
+            let mine: Vec<Put> = []
+            for kinds in [false, true] { for c in list { if c.cmd.group() == g && c.cmd.label.contains(":") == kinds { mine.push(Put { id: c.id.clone(), cmd: c.cmd.clone() }) } } }
+            if mine.is_empty() { continue }
+            let what: str = "$key:$g:$dir"
+            let all: bool = m.more.contains(what)
+            let shown: u64 = if all { mine.len() } else { std.num.min(mine.len(), 5) }
+            let widths: Vec<f32> = []
+            let font: ui.Font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+            for i in 0..shown { widths.push(v.measure_text(mine[i].cmd.label, font) + 34.0 + (if mine[i].cmd.risky { 11.0 } else { 0.0 })) }
+            let more: str = if all { "Fewer" } else { "+${mine.len() - shown} more" }
+            if mine.len() > 5 { widths.push(v.measure_text(more, font) + 17.0) }
+            let breaks = row_breaks(widths, 4.0, room)
+            v.col("g$g", ui.Box { gap: 4.0 }) { mut v =>
+                v.row("t", ui.Box { h: fixed(18.0), align: .Center }) { mut v => v.text("t", titles[g], ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+                for b in 0..breaks.len() {
+                    let to: u64 = if b + 1 < breaks.len() { breaks[b + 1] } else { widths.len() }
+                    v.row("r$b", ui.Box { h: fixed(26.0), gap: 4.0 }) { mut v =>
+                        for i in breaks[b]..to {
+                            if i >= shown {
+                                v.row("more", ui.Box { w: fixed(widths[i]), h: fixed(26.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                                    v.on_click(.Act(.More(what.clone())))
+                                    v.describe_label(more)
+                                    v.text("t", more, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+                                }
+                                continue
+                            }
+                            let c = mine[i].cmd
+                            let main: bool = g == first && i == 0
+                            let st = v.style(if main { ui.Style { radius: 6.0, bg: .Some(p.update), hover_bg: .Some(p.update_over), pressed_bg: .Some(p.update_over) } } else { ui.Style { radius: 6.0, bg: .Some(ui.Color.over_srgb(p.card, p.text, if p.dark { 0.035 } else { 0.028 })), hover_bg: .Some(ui.Color.over_srgb(p.card, p.text, 0.06)), pressed_bg: .Some(p.card_press) } })
+                            v.row("c$i", ui.Box { w: fixed(widths[i]), h: fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                                v.on_click(.Act(.Run { id: mine[i].id.clone(), line: c.line.clone() }))
+                                v.describe_label(c.label)
+                                if m.running(dir, c.line) is .Some(_) { ui.kit.spinner(mut v, "s", 11.0, if main { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { p.icon }) } else { lucide(m, mut v, "i", cmd_icon(c, g), 11.0, 11.0, if main { "x" } else { "i" }) }
+                                v.text("t", c.label, ink(mut v, if main { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { p.text }, 12.0, ui.FACE_REGULAR))
+                                if c.risky { v.rect("d", ui.Box { w: fixed(5.0), h: fixed(5.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(if main { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { p.warning }) }) }) }
+                            }
+                            hint(mut v, if c.risky { "${c.line} · production, asks first" } else { c.line.clone() }, 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn titled(mut v: ui.View<Msg>, p: Palette, title: str, words: str) {
+    v.text("t", title, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+    v.text_box("w", words, .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+}
+
+/// A button with a line around it: the one command a project or an app is started or put online with.
+priv fn big(m: Model, mut v: ui.View<Msg>, p: Palette, key: str, icon: str, tone: str, dir: str, c: Put, tall: f32) {
+    let busy: bool = m.running(dir, c.cmd.line) is .Some(_)
+    let label: str = if busy { "Running" } else { c.cmd.label.clone() }
+    v.row(key, ui.Box { w: .Hug, h: fixed(tall), gap: 6.0, align: .Center, pad: ui.Insets.xy(if tall > 26.0 { 10.0 } else { 8.0 }, 0.0), style: v.style(ui.Style { radius: 7.0, border_w: 1.0, border: .Some(p.card_line), bg: .Some(p.card), hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+        v.on_click(.Act(.Run { id: c.id.clone(), line: c.cmd.line.clone() }))
+        v.describe_label(label)
+        if busy { ui.kit.spinner(mut v, "s", 11.0, p.icon) } else { lucide(m, mut v, "i", icon, 11.0, 11.0, tone) }
+        v.text("t", label, ink(mut v, p.text, if tall > 26.0 { 12.5 } else { 12.0 }, ui.FACE_REGULAR))
+    }
+    hint(mut v, c.cmd.line, 0)
+}
+
+priv fn tool_logo(m: Model, mut v: ui.View<Msg>, key: str, t: Target, pt: f32) {
+    if !t.logo.is_empty() && m.images.contains(t.logo) { picture(m, mut v, key, t.logo, pt) } else { lucide(m, mut v, key, if t.platform { "cloud" } else { "square-terminal" }, pt, pt, "i") }
+}
+
+/// The parts this project's page has.
+pub fn Model.parts(m: Model) -> Vec<u64> {
+    let list = m.tools(m.path)
+    let (local, ships, apps): (bool, bool, bool) = (false, false, false)
+    for t in list {
+        if t.dir != m.path { apps = true }
+        for c in t.cmds { if c.group() == 2 { ships = true } else if t.dir == m.path { local = true } }
+    }
+    let far: bool = !m.near(m.path).is_empty()
+    let out: Vec<u64> = []
+    if local || apps || !ships && !far { out.push(0) }
+    if ships { out.push(1) }
+    if far { out.push(2) }
+    out.push(3)
+    out
+}
+
+/// The project's own page.
+priv fn draw_home(m: Model, p: Palette, pw: f32, mut v: ui.View<Msg>) {
+    let pr = current(m)
+    let root: str = m.path.clone()
+    let list = m.tools(root)
+    let branch: str = match m.git.get_view(root) { .Some(g) => g.branch.clone(), .None => "" }
+    let where_at: str = short_path(root, m.home)
+    if !branch.is_empty() { where_at = "$where_at · $branch" }
+    let wide: f32 = std.num.min(pw, 1000.0) - 48.0
+    let left: f32 = (pw - wide) / 2.0
+    let puts = root_puts(list, root)
+    let parts = m.parts()
+    let part: u64 = if parts.contains(m.home_part) { m.home_part } else { parts[0] }
+    v.scroll("home$root", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets { left, right: left, top: 24.0, bottom: 24.0 } }) { mut v =>
+        v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            avatar(m, p, mut v, pr, 36.0)
+            v.col("t", ui.Box { gap: 8.0 }) { mut v =>
+                v.text_box("n", pr.name, .Fill, .Hug, ink(mut v, p.text, 17.0, ui.FACE_BOLD))
+                v.text_box("p", where_at, .Fill, .Hug, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+            }
+            // What it is started with: a run command, the tool's own first, else what builds it.
+            let main: Option<u64> = .None
+            for pass in 0..3u64 { if main is .None { for i in 0..puts.len() { let c = puts[i].cmd; if main is .None && (if pass == 0 { c.group() == 0 && c.main && !c.risky } else { c.group() == pass - 1 }) { main = .Some(i) } } } }
+            if main is .Some(i) { big(m, mut v, p, "main", "play", "g", root, puts[i], 28.0) }
+            icon_button(m, mut v, p, "reveal", "folder", "Show in Finder", 24.0, .Reveal)
+            icon_button(m, mut v, p, "term", "square-terminal", "Terminal in this folder", 24.0, .New(.Shell))
+            if !parts.contains(2) { icon_button(m, mut v, p, "server", "server", "Add a server to upload to", 24.0, .Srv(.New(root.clone()))) }
+        }
+        if parts.len() > 1 {
+            let labels: Vec<str> = []
+            let chosen: u64 = 0
+            let todos: u64 = match m.todos.get_view(root) { .Some(t) => t.open(), .None => 0 }
+            for k in 0..parts.len() { if parts[k] == part { chosen = k }; labels.push(match parts[k] { 0 => "Run", 1 => "Deploy", 2 => "Servers", _ => if todos == 0 { "Notes" } else { "Notes · $todos" } }) }
+            v.row("parts", ui.Box { h: .Hug }) { mut v => tracked(mut v, p, "seg", 12.0, ui.Color.over_srgb(p.card, p.text, 0.035), labels, chosen, { i => Msg.Act(.Part(parts[i])) }) }
+        }
+        match part {
+            0 => draw_run(m, p, list, puts, wide, mut v)
+            1 => {
+                for t in list {
+                    let mine: Vec<Put> = []
+                    for c in t.cmds { if c.group() == 2 { mine.push(Put { id: t.id.clone(), cmd: c.clone() }) } }
+                    if mine.is_empty() { continue }
+                    v.col("d${t.id}", ui.Box { gap: 12.0 }) { mut v =>
+                        v.row("h", ui.Box { h: fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+                            tool_logo(m, mut v, "i", t, 14.0)
+                            let env: str = m.envs.lookup(t.id) ?? ""
+                            titled(mut v, p, if t.dir == root { t.name } else { below_dir(root, t.dir) }, if env.is_empty() { t.kind.clone() } else { "${t.kind} · $env" })
+                            small(mut v, p, "more", "Details", .Act(.Detail(t.id.clone())))
+                        }
+                        draw_cmds(m, p, "ship", t.dir, mine, [2], wide, mut v)
+                    }
+                }
+                draw_recent(m, p, list, true, mut v)
+            }
+            2 => draw_home_servers(m, p, mut v)
+            _ => draw_notes(m, p, wide, mut v)
+        }
+    }
+}
+
+priv fn draw_run(m: Model, p: Palette, list: Vec<Target>, puts: Vec<Put>, wide: f32, mut v: ui.View<Msg>) {
+    let root: str = m.path.clone()
+    let kinds: str = ""
+    let front: str = ""
+    let dirs: Vec<str> = []
+    for t in list { if t.dir == root { if front.is_empty() { front = t.id.clone() }; kinds = if kinds.is_empty() { t.kind.clone() } else { "$kinds · ${t.kind}" } } else if !dirs.contains(t.dir) { dirs.push(t.dir.clone()) } }
+    let local: bool = puts.any({ x => x.cmd.group() != 2 })
+    if !local && dirs.is_empty() {
+        if !m.targets.contains(root) { return }
+        v.col("none", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 32.0) }) { mut v =>
+            v.text("t", "Nothing to run here yet", ink(mut v, p.text, 14.0, ui.FACE_REGULAR))
+            v.text_box("w", "Parcel finds commands in package.json, composer.json, Cargo.toml, Go, Python and Xcode projects, Makefiles and deploy configs such as Vercel, Netlify, Cloudflare and Fly. Servers you add here can receive uploads.", fixed(std.num.min(440.0, wide)), .Hug, prose(mut v, p.muted, 12.0, ui.FACE_REGULAR, 18.0))
+            v.row("b", ui.Box { w: .Hug, gap: 8.0 }) { mut v => small(mut v, p, "t", "Open terminal", .New(.Shell)); ghost(mut v, p, "s", "Add server", .Srv(.New(root.clone()))) }
+        }
+        return
+    }
+    if local {
+        v.col("own", ui.Box { gap: 12.0 }) { mut v =>
+            v.row("h", ui.Box { h: fixed(22.0), gap: 8.0, align: .Center }) { mut v => titled(mut v, p, "Commands", kinds); small(mut v, p, "more", "Details", .Act(.Detail(front.clone()))) }
+            draw_cmds(m, p, "run", root, puts, [0, 1, 3], wide, mut v)
+        }
+    }
+    if !dirs.is_empty() {
+        let cols: u64 = std.num.clamp((wide + 10.0) / 250.0, 1.0, 4.0).to_u64()
+        let w: f32 = (wide - 10.0 * (cols - 1).to_f32()) / cols.to_f32()
+        v.col("apps", ui.Box { gap: 10.0 }) { mut v =>
+            v.row("h", ui.Box { h: fixed(18.0), gap: 8.0, align: .Center }) { mut v => titled(mut v, p, "Apps", "Tools found in each folder") }
+            let rows: u64 = (dirs.len() + cols - 1) / cols
+            for r in 0..rows {
+                v.row("r$r", ui.Box { gap: 10.0 }) { mut v => for k in (r * cols)..std.num.min((r + 1) * cols, dirs.len()) { draw_app_card(m, p, list, dirs[k], w, mut v) } }
+            }
+        }
+    }
+    draw_recent(m, p, list, false, mut v)
+}
+
+/// One folder with tools of its own: what starts it and what puts it online.
+priv fn draw_app_card(m: Model, p: Palette, list: Vec<Target>, dir: str, w: f32, mut v: ui.View<Msg>) {
+    let front: Option<u64> = .None
+    let kinds: str = ""
+    let live: str = ""
+    for i in 0..list.len() {
+        if list[i].dir != dir { continue }
+        if front is .None { front = .Some(i) }
+        kinds = if kinds.is_empty() { list[i].kind.clone() } else { "$kinds · ${list[i].kind}" }
+        for c in list[i].cmds { if live.is_empty() && m.running(dir, c.line) is .Some(_) { live = c.label.clone() } }
+    }
+    let .Some(f) = front else { return }
+    v.col("a$dir", ui.Box { w: fixed(w), h: fixed(100.0), gap: 9.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.card_line), hover_bg: .Some(p.card_hover), clip_children: true }) }) { mut v =>
+        v.on_click(.Act(.Detail(list[f].id.clone())))
+        v.describe_label(below_dir(m.path, dir))
+        v.row("t", ui.Box { h: fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
+            tool_logo(m, mut v, "i", list[f], 16.0)
+            v.text_box("n", below_dir(m.path, dir), .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+            if !live.is_empty() {
+                v.row("live", ui.Box { w: .Hug, h: fixed(18.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.card_hover) }) }) { mut v =>
+                    v.rect("d", ui.Box { w: fixed(6.0), h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.accent) }) })
+                    v.text("t", live, ink(mut v, p.muted, 10.5, ui.FACE_REGULAR))
+                }
+            }
+        }
+        v.row("k", ui.Box { h: fixed(12.0), align: .Center }) { mut v => v.text_box("k", kinds, .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+        v.row("b", ui.Box { h: fixed(26.0), gap: 6.0 }) { mut v =>
+            let run: Option<(u64, u64)> = run_pick(list, dir)
+            // Nothing that is known to start it: whatever else belongs to running.
+            if run is .None { for i in 0..list.len() { if list[i].dir == dir { for k in 0..list[i].cmds.len() { if run is .None && list[i].cmds[k].group() == 0 { run = .Some((i, k)) } } } } }
+            if run is .Some(r) { big(m, mut v, p, "run", "play", "g", dir, Put { id: list[r.0].id.clone(), cmd: list[r.0].cmds[r.1].clone() }, 26.0) }
+            if deploy_pick(list, dir) is .Some(r) { big(m, mut v, p, "ship", "rocket", "i", dir, Put { id: list[r.0].id.clone(), cmd: list[r.0].cmds[r.1].clone() }, 26.0) }
+        }
+    }
+}
+
+priv fn inside(root: str, dir: str) -> bool { dir == root || dir.starts_with("$root/") }
+
+/// What ran here lately: what runs now, then what ended, the last one first. A finished one offers itself again.
+priv fn draw_recent(m: Model, p: Palette, list: Vec<Target>, ships: bool, mut v: ui.View<Msg>) {
+    let root: str = m.path.clone()
+    let any: bool = m.started.any({ s => s.deploy == ships && inside(root, s.dir) }) || m.runs.any({ r => r.deploy == ships && inside(root, r.dir) })
+    if !any { return }
+    v.col("recent", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("h", ui.Box { h: fixed(18.0), gap: 8.0, align: .Center }) { mut v => titled(mut v, p, "Recent", if ships { "Deploys started here" } else { "Commands started here" }) }
+        for s in m.started {
+            if s.deploy != ships || !inside(root, s.dir) { continue }
+            v.row("s${s.tab}", ui.Box { h: fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                v.on_click(.DockPick(s.tab))
+                v.describe_label(s.label)
+                ui.kit.spinner(mut v, "i", 12.0, p.icon)
+                v.text("n", s.label, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+                v.text_box("l", s.line, .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                v.text("r", "Running", ink(mut v, p.muted, 11.0, ui.FACE_REGULAR))
+            }
+        }
+        let n: u64 = 0
+        let branch: str = match m.git.get_view(root) { .Some(g) => g.branch.clone(), .None => "" }
+        for r in m.runs {
+            if r.deploy != ships || !inside(root, r.dir) || n >= 8 { continue }
+            n += 1
+            let again: str = ""
+            for t in list { if t.dir == r.dir { for c in t.cmds { if c.line == r.command { again = t.id.clone() } } } }
+            v.stack("e$n", ui.Box { h: fixed(36.0), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.card_hover), clip_children: true }) }) { mut v =>
+                v.on_click(.Nothing)
+                let over: bool = v.hover_within(v.scope_id())
+                v.row("r", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    lucide(m, mut v, "i", if r.code == 0 { "circle-check" } else if r.code > 0 { "circle-x" } else { "ban" }, 14.0, 14.0, if r.code == 0 { "g" } else if r.code > 0 { "r" } else { "f" })
+                    v.text("n", r.label, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+                    v.text_box("l", r.command, .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                    // The branch only when it isn't the one checked out now.
+                    if !r.branch.is_empty() && r.branch != branch { v.row("b", ui.Box { w: .Hug, h: fixed(18.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.card_hover) }) }) { mut v => v.text("t", r.branch, ink(mut v, p.muted, 10.5, ui.FACE_REGULAR)) } }
+                    v.text("w", "${long_ago(r.started, m.clock)}${if r.secs > 0 { " · ${took(r.secs)}" } else { "" }}", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                    if r.code > 0 { v.text("f", "Failed", ink(mut v, p.danger, 11.0, ui.FACE_REGULAR)) }
+                }
+                if over && !again.is_empty() { over_end(mut v, p.card_hover, 7.0) { mut v => small(mut v, p, "again", "Run again", .Act(.Run { id: again.clone(), line: r.command.clone() })) } }
+            }
+        }
+    }
+}
+
+/// Everything one tool can do, the environment its commands use, and what is in its file.
+priv fn draw_tool(m: Model, p: Palette, id: str, pw: f32, mut v: ui.View<Msg>) {
+    let wide: f32 = std.num.min(pw, 900.0) - 48.0
+    let left: f32 = (pw - wide) / 2.0
+    v.scroll("tool$id", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets { left, right: left, top: 24.0, bottom: 24.0 } }) { mut v =>
+        let .Some(t) = m.tool(m.path, id) else {
+            if m.targets.contains(m.path) { note(mut v, p, "gone", "This tool isn't in the project any more") }
+            return
+        }
+        v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.row("i", ui.Box { w: fixed(42.0), h: fixed(42.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 11.0, bg: .Some(p.card_hover) }) }) { mut v => tool_logo(m, mut v, "l", t, 22.0) }
+            v.col("t", ui.Box { gap: 8.0 }) { mut v =>
+                v.text_box("n", t.name, .Fill, .Hug, ink(mut v, p.text, 15.0, ui.FACE_BOLD))
+                v.text_box("d", "${t.kind} · ${short_path(t.dir, m.home)}", .Fill, .Hug, ink(mut v, p.muted, 13.0, ui.FACE_REGULAR))
+            }
+            ghost(mut v, p, "open", "Open config", .ViewFile(t.file.clone()))
+            if !t.dash.is_empty() { small(mut v, p, "dash", "Dashboard", .Act(.Web(t.dash.clone()))) }
+        }
+        let puts: Vec<Put> = []
+        for c in t.cmds { puts.push(Put { id: t.id.clone(), cmd: c.clone() }) }
+        v.col("cmds", ui.Box { gap: 12.0 }) { mut v =>
+            draw_cmds(m, p, "tool", t.dir, puts, [0, 1, 2, 3], wide, mut v)
+            v.text_box("say", "Commands run in the terminal below, in this folder. Production deploys ask before running.", .Fill, .Hug, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR))
+        }
+        if !t.envs.is_empty() {
+            let labels: Vec<str> = ["Default"]
+            let chosen: u64 = 0
+            let now: str = m.envs.lookup(t.id) ?? ""
+            for e in t.envs { if e == now { chosen = labels.len() }; labels.push(e.clone()) }
+            v.row("env", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.text("t", "Environment", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+                tracked(mut v, p, "seg", 11.5, ui.Color.over_srgb(p.card, p.text, 0.035), labels, chosen, { i => Msg.Act(.Env { id: id.clone(), env: if i == 0 { "" } else { labels[i].clone() } }) })
+            }
+        }
+        for o in m.tools(m.path) {
+            if o.dir != t.dir || o.id == t.id { continue }
+            let more: Vec<Put> = []
+            for c in o.cmds { more.push(Put { id: o.id.clone(), cmd: c.clone() }) }
+            v.col("o${o.id}", ui.Box { gap: 8.0 }) { mut v =>
+                v.row("h", ui.Box { h: fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+                    tool_logo(m, mut v, "i", o, 14.0)
+                    v.text_box("n", "${o.kind} · ${o.name}", .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                    small(mut v, p, "open", "Open", .ViewFile(o.file.clone()))
+                }
+                draw_cmds(m, p, "tool", o.dir, more, [0, 1, 2, 3], wide, mut v)
+            }
+        }
+        if !t.details.is_empty() {
+            v.col("conf", ui.Box { gap: 10.0 }) { mut v =>
+                v.text("t", "Configuration", ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+                v.col("list", ui.Box { style: v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.card_line), clip_children: true }) }) { mut v =>
+                    for i in 0..t.details.len() {
+                        if i > 0 { v.rect("l$i", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) }) }
+                        v.row("d$i", ui.Box { h: fixed(39.0), gap: 16.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                            v.text_box("k", t.details[i].0, fixed(150.0), .Hug, ink(mut v, p.muted, 13.0, ui.FACE_REGULAR))
+                            v.text_box("v", t.details[i].1, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_notes(m: Model, p: Palette, wide: f32, mut v: ui.View<Msg>) {
+    draw_jots(m, p, wide, mut v)
+    draw_issues(m, p, mut v)
+}
+
+priv fn draw_jots(m: Model, p: Palette, wide: f32, mut v: ui.View<Msg>) {
+    let none = Todos {}
+    let n = m.todos.get_view(m.path) ?? none
+    let (open, all, jots): (u64, u64, u64) = (n.open(), n.items.len(), n.notes.len())
+    v.col("notes", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("h", ui.Box { h: fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+            titled(mut v, p, "Notes", if open + jots == 0 { ".parcel/notes.md" } else { "${plural(open, "open to-do")} · ${plural(jots, "note")} · .parcel/notes.md" })
+            if all > open { ghost(mut v, p, "clear", "Clear done", .Act(.Clear)); hint(mut v, "Remove the ${plural(all - open, "done to-do")} from the file", 0) }
+            small(mut v, p, "edit", "Edit file", .Act(.EditNotes))
+        }
+        v.row("entry", ui.Box { h: fixed(36.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 6.0, right: 10.0 }, style: v.style(ui.Style { radius: 9.0, border_w: 1.0, border: .Some(p.border), bg: .Some(p.card) }) }) { mut v =>
+            icon_button(m, mut v, p, "mode", if m.jotting { "notebook-pen" } else { "square-check" }, if m.jotting { "Adding a note. Click to add a to-do" } else { "Adding a to-do. Click to write a note" }, 24.0, .Act(.Mode(!m.jotting)))
+            let st = v.style(ui.Style { pad: ui.Insets.xy(2.0, 3.0), bg: .Some(p.card), color: .Some(if m.jot.value.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+            v.text_field("words", if m.jotting { "Write a note…" } else { "Add a to-do…" }, m.jot, ui.FieldSpec { h: fixed(26.0), style: st }, { move c => .Act(.Words(move c)) })
+            v.on_key(.Enter, ui.Mods {}, .Act(.Add))
+            v.text("say", if m.jotting { "⏎ saves the note" } else { "⏎ adds it" }, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+        }
+    }
+    if all + jots == 0 {
+        v.row("empty", ui.Box { justify: .Center, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+            v.text_box("t", "Nothing here yet. To-dos and notes go in .parcel/notes.md, where agents working in this project read them too. Press ⇧⌘N from anywhere to add one.", fixed(std.num.min(wide, 560.0)), .Hug, prose(mut v, p.faint, 12.0, ui.FACE_REGULAR, 18.0))
+        }
+        return
+    }
+    if all > 0 {
+        v.col("todos", ui.Box { gap: 2.0 }) { mut v =>
+            v.row("h", ui.Box { h: fixed(18.0), align: .Center }) { mut v => v.text("t", "To do", ink(mut v, p.muted, 12.0, ui.FACE_BOLD)) }
+            // Open ones first, the done ones faint below them.
+            for done in [false, true] {
+                for i in 0..all {
+                    let t = n.items[i]
+                    if t.done != done { continue }
+                    v.stack("t$i", ui.Box { h: fixed(30.0) }) { mut v =>
+                        v.on_click(.Nothing)
+                        let over: bool = v.hover_within(v.scope_id())
+                        v.row("r", ui.Box { h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                            v.row("tick", ui.Box { w: fixed(14.0), h: fixed(14.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(if done { p.accent } else { ui.Color.over_srgb(p.card, p.text, 0.20) }), bg: if done { .Some(p.accent) } else { .None }, hover_bg: if done { .Some(p.accent) } else { .Some(p.card_press) } }) }) { mut v =>
+                                v.on_click(.Act(.Tick(i)))
+                                v.describe_label(if done { "Open again" } else { "Done" })
+                                if done { lucide(m, mut v, "i", "check", 10.0, 10.0, "x") }
+                            }
+                            if done {
+                                let w: f32 = std.num.min(v.measure_text(t.text, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0, wide - 24.0)
+                                v.stack("x", ui.Box { w: fixed(w), h: fixed(18.0) }) { mut v =>
+                                    v.row("t", ui.Box { h: .Fill, align: .Center }) { mut v => v.text_box("t", t.text, .Fill, .Hug, ink(mut v, p.faint, 13.0, ui.FACE_REGULAR)) }
+                                    v.row("l", ui.Box { h: .Fill, align: .Center }) { mut v => v.rect("l", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.faint) }) }) }
+                                }
+                            } else { v.text_box("x", t.text, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR)) }
+                        }
+                        if over {
+                            over_end(mut v, p.card, 0.0) { mut v =>
+                                if !done {
+                                    let agent: Agent = if m.last_new.smart() { m.last_new } else { m.kinds()[0] }
+                                    ghost(mut v, p, "ask", "Ask", .Act(.Ask { text: t.text.clone(), agent }))
+                                    hint(mut v, "Start ${agent.label()} with this as the prompt", 0)
+                                }
+                                icon_button(m, mut v, p, "x", "x", "Remove", 20.0, .Act(.Drop(i)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if jots > 0 {
+        v.col("jots", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("h", ui.Box { h: fixed(18.0), align: .Center }) { mut v => v.text("t", "Notes", ink(mut v, p.muted, 12.0, ui.FACE_BOLD)) }
+            for i in 0..jots {
+                let j = n.notes[i]
+                v.stack("j$i", ui.Box { }) { mut v =>
+                    v.on_click(.Nothing)
+                    let over: bool = v.hover_within(v.scope_id())
+                    v.row("r", ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                        v.text_box("d", if j.day.is_empty() { "" } else { short_day(j.day) }, fixed(46.0), .Hug, prose(mut v, p.faint, 11.0, ui.FACE_REGULAR, 19.0))
+                        v.text_box("t", j.text, fixed(wide - 56.0), .Hug, prose(mut v, p.text, 13.0, ui.FACE_REGULAR, 19.0))
+                    }
+                    if over { v.row("x", ui.Box { h: fixed(27.0) }) { mut v => over_end(mut v, p.card, 0.0) { mut v => icon_button(m, mut v, p, "x", "x", "Remove", 20.0, .Act(.DropJot(i))) } } }
+                }
+            }
+        }
+    }
+}

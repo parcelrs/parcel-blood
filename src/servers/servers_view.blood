@@ -1,0 +1,581 @@
+/// Servers as the window shows them, after the Rust Parcel: the Connections under the projects, a server's files in
+/// a tab, and the panel a connection is written in.
+namespace parcel
+
+pub enum Srv {
+    /// The tab of the server with this id: opened, or gone to. What one can do with it, and it written, copied, taken out.
+    Open(str), More(str), Edit(str), Copy(str), Drop(str), Sure(str), New(str), Import
+    /// Its section folded (""), or one group of it.
+    Fold(str)
+    /// The tab `tab` connects, goes to a folder, sorts by a column; its row is pressed or right-clicked.
+    Connect(u64), Goto { tab: u64, path: str }, Sort { tab: u64, by: u64 }, Row { tab: u64, i: u64 }, RowMenu { tab: u64, i: u64 }, Enter { tab: u64, i: u64 }
+    /// The field that filters the rows, and the one asked for: 1 a new folder, 2 a new name, 3 where to go; 0 puts it away.
+    Find(u64), Words(ui.FieldChange), Ask { tab: u64, what: u64 }, Said(ui.FieldChange), Answer(u64)
+    Get(u64), Remove(u64), Shell { id: str, dir: str }, PathOf(u64)
+    /// Files here go to the server with this id.
+    Put { id: str, paths: Vec<str> }
+    /// The panel: a field, the kind of server, its other half, a box ticked, done, closed.
+    Field { which: u64, change: ui.FieldChange }, Kind(u64), Adv, Tick(u64), Ticks { ids: Vec<u64>, on: bool }, Done, Shut
+    /// The program connections are taken from (0: which one?), where they go ("": every project, "?": which one?),
+    /// and whether their passwords come along.
+    From(u64), Into(str), Secrets
+    /// How folders are listed.
+    Display
+    Hush
+}
+
+/// What a tab shows of a server. `state`: 0 not connected, 1 connecting, 2 connected, 3 it didn't work (`said` tells why).
+pub struct Far {
+    id: str, name: str = "", state: u64 = 0, said: str = "", dir: str = "", list: Vec<Remote> = [], busy: bool = false, error: str = "", by: u64 = 0, up: bool = true
+    picked: Vec<str> = [], pressed: str = "", pressed_ns: u64 = 0
+    finding: bool = false, words: ui.TextField = ui.TextField {}
+    ask: u64 = 0, at: str = "", answer: ui.TextField = ui.TextField {}
+}
+
+/// Something a server is asked to do, one after another: "list", "trust", "do", "there", "put", "get", "look".
+pub struct Job {
+    what: str, server: Server, tab: u64 = 0, dir: str = "", lines: str = "", words: Vec<str> = [], sends: Vec<Send> = [], then: str = "", label: str = ""
+    /// The transfer in the list it belongs to.
+    haul: u64 = 0
+}
+
+/// The panel over the window. `what`: 1 a connection, 2 a password, 3 a key to trust, 4 a question, 5 what can be brought in, 8 a pull request, 9 a branch to delete, 10 files that move, 11 leaving while they do, 12 one line, a name mostly.
+pub struct Sheet {
+    what: u64, title: str, text: str = "", yes: str = "Save", danger: bool = false, id: str = "", project: str = "", kind: u64 = 0, adv: bool = false, error: str = ""
+    fields: Vec<ui.TextField> = [], jobs: Vec<Job> = [], leads: Vec<Lead> = [], secrets: bool = false, ticks: Vec<bool> = [], left: bool = true, since_ns: u64 = 0
+    /// A text of several rows, where its caret was drawn last, and what is being worked on.
+    pad: Chat = Chat {}, pad_at: u64 = std.u64.MAX, say: str = ""
+}
+
+pub struct Toast { text: str, bad: bool = false, done: u64 = 0, all: u64 = 0, until_ns: u64 = 0 }
+
+pub const KINDS: [(str, str); 7] = [("sftp", "SFTP"), ("ssh", "SSH"), ("ftp", "FTP"), ("ftps", "FTPS"), ("ftpsi", "FTPS 990"), ("webdav", "WebDAV"), ("webdavs", "WebDAVS")]
+pub const FAR_ROW: f32 = 28.0
+priv const FAR_TOP: f32 = 66.0
+
+/// The connections of every project: the other Parcel's, then those added here.
+pub fn Model.globals(m: Model) -> Vec<Server> {
+    let out: Vec<Server> = []
+    for s in m.shared { out.push(s.clone()) }
+    for o in m.own_servers { if o.project.is_empty() { out.push(own_server(o)) } }
+    out
+}
+
+/// The servers of one project: from its files, then those added here for it.
+pub fn Model.near(m: Model, path: str) -> Vec<Server> {
+    let out: Vec<Server> = []
+    if m.project_servers.get_view(path) is .Some(l) { for s in l { out.push(s.clone()) } }
+    for o in m.own_servers { if o.project == path { out.push(own_server(o)) } }
+    out
+}
+
+pub fn Model.server(m: Model, id: str) -> Option<Server> {
+    for s in m.globals() { if s.id == id { return .Some(s.clone()) } }
+    for o in m.own_servers { if "own:${o.id}" == id { return .Some(own_server(o)) } }
+    if m.project_servers.get_view(m.path) is .Some(l) { for s in l { if s.id == id { return .Some(s.clone()) } } }
+    for w in m.workspaces { for pr in w.projects { if m.project_servers.get_view(pr.path) is .Some(l) { for s in l { if s.id == id { return .Some(s.clone()) } } } } }
+    .None
+}
+
+pub fn Model.servers(m: Model) -> u64 {
+    let n: u64 = m.shared.len() + m.own_servers.len()
+    for pr in m.workspaces[0].projects { if m.project_servers.get_view(pr.path) is .Some(l) { n += l.len() } }
+    n
+}
+
+/// The tab that shows the server `id` in the project in front.
+pub fn Model.far_tab(m: Model, id: str) -> Option<u64> {
+    for i in 0..m.tabs.len() { if m.tabs[i].path == m.path { if m.tabs[i].far is .Some(f) { if f.id == id { return .Some(i) } } } }
+    .None
+}
+
+/// How it stands with a server, from any of its tabs.
+priv fn dot_of(m: Model, p: Palette, id: str) -> Option<ui.Color> {
+    for t in m.tabs { if t.far is .Some(f) { if f.id == id { return .Some(match f.state { 1 => p.warning, 2 => p.success, 3 => p.danger, _ => p.faint }) } } }
+    .None
+}
+
+/// The rows a tab shows: what the filter leaves, as places in its list.
+pub fn Far.rows(f: Far, all: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q: str = if f.finding { f.words.value.trim().lower() } else { "" }
+    for i in 0..f.list.len() { if (all || !f.list[i].name.starts_with(".")) && (q.is_empty() || f.list[i].name.lower().contains(q)) { out.push(i) } }
+    out
+}
+
+priv fn far_root(id: u64) -> ui.Id { ui.Id.root().child("root").child("main").child("body").child("center").child("stack").child("top").child("card").child("pane$id").child("far") }
+pub fn far_log(id: u64, dir: str) -> ui.Id { far_root(id).child("list$dir") }
+pub fn far_field(id: u64, asks: bool) -> ui.Id { if asks { far_root(id).child("ask").child("box").child("said") } else { far_root(id).child("bar").child("find").child("words") } }
+pub fn sheet_field(which: u64) -> ui.Id { ui.Id.root().child("root").child("sheet").child("at").child("box").child("in").child("body").child("f$which").child("box").child("f") }
+
+// ---- the sidebar ----
+
+priv fn globe(m: Model, p: Palette, mut v: ui.View<Msg>, host: str, dot: Option<ui.Color>) {
+    let hue: u64 = letter_hue(host)
+    v.stack("g", ui.Box { w: fixed(24.0), h: fixed(24.0) }) { mut v =>
+        v.row("b", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, bg: .Some(hsl(hue.to_f32(), 0.40, if p.dark { 0.28 } else { 0.91 })) }) }) { mut v => lucide(m, mut v, "i", "globe", 13.0, 13.0, "h${hue / 45}") }
+        if dot is .Some(c) { v.row("d", ui.Box { w: fixed(25.0), h: fixed(25.0), align: .End, justify: .End }) { mut v => v.rect("r", ui.Box { w: fixed(9.0), h: fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(c), border_w: 2.0, border: .Some(p.window) }) }) } }
+    }
+}
+
+/// How tall the connections' section is, for what stands after it in the list.
+priv fn draw_connections(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let all = m.globals()
+    v.spacer("cgap", .Fill, fixed(12.0))
+    v.row("chead", ui.Box { h: fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 6.0, right: 4.0 } }) { mut v =>
+        v.on_click(.Srv(.Fold("")))
+        v.describe_label("Connections")
+        let over: bool = v.hover_within(v.scope_id())
+        v.text("t", "Connections", ink(mut v, p.muted, 13.0, ui.FACE_REGULAR))
+        if m.servers_folded || over { lucide(m, mut v, "c", if m.servers_folded { "chevron-right" } else { "chevron-down" }, 12.0, 12.0, "f") }
+        if m.servers_folded && !all.is_empty() { v.text("n", "${all.len()}", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+        v.space()
+        if over { icon_button(m, mut v, p, "in", "download", "Import connections", 26.0, .ImportServers) }
+        thin_plus(mut v, p, "add", "New connection  ⌘N", .AddServer)
+    }
+    if m.servers_folded { return }
+    if all.is_empty() {
+        for k in [("plus", "Add a connection", false), ("download", "Import connections…", true)] {
+            v.row("none${k.0}", ui.Box { h: fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 9.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+                v.on_click(if k.2 { .ImportServers } else { .AddServer })
+                v.describe_label(k.1)
+                lucide(m, mut v, "i", k.0, 14.0, 13.0, "i")
+                v.text_box("t", k.1, .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+    let groups: Vec<str> = []
+    for s in all { if s.group.is_empty() { draw_global(m, p, s, 0.0, mut v) } else if !groups.contains(s.group) { groups.push(s.group.clone()) } }
+    groups.sort_by { a, b => if a.lower() < b.lower() { .Less } else { .Greater } }
+    for g in groups {
+        let shut: bool = m.groups_folded.contains(g)
+        let n: u64 = 0
+        for s in all { if s.group == g { n += 1 } }
+        v.spacer("gg$g", .Fill, fixed(2.0))
+        v.row("group$g", ui.Box { h: fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0, right: 10.0 }, style: v.style(ui.Style { radius: 9.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+            v.on_click(.Srv(.Fold(g.clone())))
+            v.describe_label(g)
+            lucide(m, mut v, "i", if shut { "folder" } else { "folder-open" }, 22.0, 14.0, "i")
+            v.text_box("t", g, .Fill, .Hug, ink(mut v, p.muted, 12.5, ui.FACE_REGULAR))
+            v.text("n", "$n", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+            lucide(m, mut v, "c", if shut { "chevron-right" } else { "chevron-down" }, 12.0, 12.0, "f")
+        }
+        if !shut { for s in all { if s.group == g { draw_global(m, p, s, 14.0, mut v) } } }
+    }
+}
+
+priv fn draw_global(m: Model, p: Palette, s: Server, deep: f32, mut v: ui.View<Msg>) {
+    let on: bool = match m.active() { .Some(i) => match m.tabs[i].far { .Some(f) => f.id == s.id, .None => false }, .None => false }
+    let hovered: bool = v.hover_within(v.scope_id().child("c${s.id}"))
+    let ground: ui.Color = if on { p.row_active } else { p.row_hover }
+    v.spacer("cg${s.id}", .Fill, fixed(2.0))
+    v.stack("c${s.id}", ui.Box { h: fixed(36.0), style: v.style(ui.Style { radius: 9.0, clip_children: true, bg: if on { .Some(p.row_active) } else { .None }, hover_bg: .Some(ground), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+        v.on_click(.Srv(.Open(s.id.clone())))
+        v.on_right_click(.Srv(.More(s.id.clone())))
+        v.describe_label(s.name)
+        v.row("r", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0 + deep, right: 10.0 } }) { mut v =>
+            globe(m, p, mut v, s.host, dot_of(m, p, s.id))
+            let room: f32 = m.left_w - 8.0 - 8.0 - deep - 24.0 - 16.0 - 10.0
+            let w: f32 = std.num.min(v.measure_text(s.name, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0, room)
+            v.text_box("n", s.name, fixed(std.num.max(w, 40.0)), .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+            if room - w > 24.0 { v.text_box("h", "${protocol_name(s.kind)} · ${s.host}", .Fill, .Hug, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR)) }
+        }
+        if hovered {
+            over_end(mut v, ground, 9.0) { mut v =>
+                icon_button(m, mut v, p, "go", "play", "Connect", 20.0, .Srv(.Open(s.id.clone())))
+                icon_button(m, mut v, p, "more", "ellipsis", "More", 20.0, .Srv(.More(s.id.clone())))
+            }
+        }
+    }
+}
+
+/// A server of a project, under it.
+priv fn draw_near(m: Model, p: Palette, s: Server, path: str, mut v: ui.View<Msg>) {
+    let hovered: bool = v.hover_within(v.scope_id().child("s${s.id}").child("r"))
+    let on: bool = match m.active() { .Some(i) => match m.tabs[i].far { .Some(f) => f.id == s.id, .None => false }, .None => false }
+    let ground: ui.Color = if on { p.row_active } else { p.row_hover }
+    v.row("s${s.id}", ui.Box { h: fixed(30.0), pad: ui.Insets { left: 7.0, top: 2.0 } }) { mut v =>
+        v.stack("r", ui.Box { h: fixed(28.0), style: v.style(ui.Style { radius: 7.0, clip_children: true, bg: if on { .Some(p.row_active) } else { .None }, hover_bg: .Some(ground), pressed_bg: .Some(p.row_active) }) }) { mut v =>
+            if path != m.path { v.on_click(.Go { path: path.clone(), tab: 0 }) } else { v.on_click(.Srv(.Open(s.id.clone()))) }
+            v.on_right_click(.Srv(.More(s.id.clone())))
+            v.describe_label(s.name)
+            v.row("in", ui.Box { h: fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.stack("i", ui.Box { w: fixed(15.0), h: fixed(15.0) }) { mut v =>
+                    lucide(m, mut v, "i", "server", 15.0, 14.0, "i")
+                    if dot_of(m, p, s.id) is .Some(c) { v.row("d", ui.Box { w: fixed(17.0), h: fixed(16.0), align: .End, justify: .End }) { mut v => v.rect("r", ui.Box { w: fixed(7.0), h: fixed(7.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(c), border_w: 1.0, border: .Some(p.window) }) }) } }
+                }
+                v.text_box("n", s.name, .Fill, .Hug, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+                if !hovered { v.text("k", protocol_name(s.kind), ink(mut v, p.faint, 10.5, ui.FACE_REGULAR)) }
+            }
+            if hovered { over_end(mut v, ground, 7.0) { mut v => icon_button(m, mut v, p, "more", "ellipsis", "More", 20.0, .Srv(.More(s.id.clone()))) } }
+        }
+        hint(mut v, "${s.line()}${if s.path == "/" { "" } else { " · ${s.path}" }}", 0)
+    }
+}
+
+/// The project page's servers.
+priv fn draw_home_servers(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let all = m.near(m.path)
+    v.col("servers", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("h", ui.Box { h: fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+            v.text("t", "Servers", ink(mut v, p.text, 13.0, ui.FACE_BOLD))
+            v.text("s", "Where files are uploaded", ink(mut v, p.faint, 11.5, ui.FACE_REGULAR))
+            v.space()
+            ghost(mut v, p, "add", "Add", .Srv(.New(m.path.clone())))
+        }
+        if all.is_empty() { return }
+        v.col("list", ui.Box { style: v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.card_line), clip_children: true }) }) { mut v =>
+            for i in 0..all.len() {
+                let s = all[i]
+                if i > 0 { v.rect("l$i", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) }) }
+                v.row("s$i", ui.Box { h: fixed(38.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    let dot = dot_of(m, p, s.id)
+                    v.rect("d", ui.Box { w: fixed(8.0), h: fixed(8.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(dot ?? p.border) }) })
+                    v.text("n", s.name, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+                    v.text_box("h", if s.user.is_empty() { s.host } else { "${s.user}@${s.host}" }, .Fill, .Hug, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR))
+                    small(mut v, p, "go", if m.far_tab(s.id) is .Some(_) { "Open" } else { "Connect" }, .Srv(.Open(s.id.clone())))
+                }
+            }
+        }
+    }
+}
+
+/// 22 high, with a line around it; `ghost` is its quiet neighbour.
+priv fn small(mut v: ui.View<Msg>, p: Palette, key: str, label: str, msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.border), bg: .Some(p.card), hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        v.text("t", label, ink(mut v, p.text, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn ghost(mut v: ui.View<Msg>, p: Palette, key: str, label: str, msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.card_press), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_label(label)
+        v.text("t", label, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+// ---- a server's tab ----
+
+priv fn draw_far(m: Model, p: Palette, t: Tab, f: Far, pw: f32, ph: f32, mut v: ui.View<Msg>) {
+    let s = m.server(f.id)
+    let name: str = match s { .Some(x) => x.name.clone(), .None => f.name.clone() }
+    if f.state != 2 {
+        v.col("away", ui.Box { w: fixed(pw), h: fixed(ph), gap: 14.0, align: .Center, justify: .Center }) { mut v =>
+            if f.state == 1 {
+                ui.kit.spinner(mut v, "s", 20.0, p.icon)
+                v.text("t", match s { .Some(x) => "Connecting to ${x.host}:${x.port}…", .None => "Connecting…" }, ink(mut v, p.muted, 13.0, ui.FACE_REGULAR))
+                return
+            }
+            lucide(m, mut v, "i", if f.state == 3 { "unplug" } else { "server" }, 22.0, 22.0, if f.state == 3 { "r" } else { "i" })
+            v.text("t", if f.state == 3 { "Could not connect to $name" } else { name }, ink(mut v, p.text, 14.0, ui.FACE_REGULAR))
+            if f.state == 3 { v.text_box("e", f.said, fixed(std.num.min(pw - 60.0, 480.0)), .Hug, v.style(ui.Style { color: .Some(p.muted), text_align: .Some(.Center), font: ui.Font { line_height: 19.0, trim_line_height: false, ..ui.Font.sized(13.0, ui.FACE_REGULAR) } })) }
+            else { v.text("d", match s { .Some(x) => x.line(), .None => "This connection isn't there any more" }, ink(mut v, p.muted, 13.0, ui.FACE_REGULAR)) }
+            if s is .Some(_) { small(mut v, p, "go", if f.state == 3 { "Try again" } else { "Connect" }, .Srv(.Connect(t.id))) }
+        }
+        return
+    }
+    v.col("far", ui.Box { w: fixed(pw), h: fixed(ph) }) { mut v =>
+        let files: u64 = 0
+        for e in f.list { if !e.link && f.picked.contains(e.path) { files += 1 } }
+        v.row("bar", ui.Box { h: fixed(38.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            // Only what takes clicks knows of the pointer.
+            v.on_click(.Nothing)
+            let over: bool = v.hover_within(v.scope_id()) || m.menu is .Some(_)
+            icon_button(m, mut v, p, "up", "arrow-up", "Parent folder", 24.0, .Srv(.Goto { tab: t.id, path: parent_of(f.dir) }))
+            icon_button(m, mut v, p, "home", "house", "Connection's remote path", 24.0, .Srv(.Goto { tab: t.id, path: match s { .Some(x) => x.path.clone(), .None => "/" } }))
+            v.row("crumbs", ui.Box { gap: 2.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                let parts: Vec<str> = []
+                for x in f.dir.split("/") { if !x.is_empty() { parts.push(x.clone()) } }
+                crumb(mut v, p, "root", "/", t.id, "/")
+                // The end of a long path is what matters.
+                let from: u64 = 0
+                let room: f32 = pw - (if f.finding { 420.0 } else { 260.0 })
+                let sum: f32 = 0.0
+                for i in 0..parts.len() { let k: u64 = parts.len() - 1 - i; sum += v.measure_text(parts[k], ui.Font.sized(12.5, ui.FACE_REGULAR)) + 23.0; if sum > room && i > 0 { from = k + 1; break } }
+                let at: str = ""
+                for i in 0..parts.len() {
+                    at = "$at/${parts[i]}"
+                    if i + 1 < from { continue }
+                    v.row("a$i", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                        lucide(m, mut v, "c", "chevron-right", 11.0, 11.0, "f")
+                        crumb(mut v, p, "p", if i < from { "…" } else { parts[i] }, t.id, at)
+                    }
+                }
+            }
+            if over && s is .Some(x) {
+                icon_button(m, mut v, p, "show", "sliders-horizontal", "Display options", 24.0, .Srv(.Display))
+                icon_button(m, mut v, p, "goto", "corner-down-right", "Go to folder…", 24.0, .Srv(.Ask { tab: t.id, what: 3 }))
+                if x.ssh() { icon_button(m, mut v, p, "sh", "square-terminal", "Open terminal here (SSH)", 24.0, .Srv(.Shell { id: x.id.clone(), dir: f.dir.clone() })) }
+                icon_button(m, mut v, p, "mk", "folder-plus", "New folder", 24.0, .Srv(.Ask { tab: t.id, what: 1 }))
+            }
+            if f.busy { v.row("spin", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "s", 14.0, p.icon) } }
+            if f.finding {
+                v.row("find", ui.Box { w: fixed(170.0), h: fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 3.0 }, style: v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+                    lucide(m, mut v, "i", "search", 12.0, 12.0, "i")
+                    v.text_field("words", "Filter", f.words, ui.FieldSpec { h: fixed(22.0), style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 1.0), bg: .Some(p.card), color: .Some(if f.words.value.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_REGULAR) }) }, { move c => .Srv(.Words(move c)) })
+                    icon_button(m, mut v, p, "x", "x", "Close  Esc", 20.0, .Srv(.Find(t.id)))
+                }
+            } else { icon_button(m, mut v, p, "find", "search", "Find in this folder", 24.0, .Srv(.Find(t.id))) }
+            icon_button(m, mut v, p, "again", "refresh-cw", "Refresh", 24.0, .Srv(.Goto { tab: t.id, path: f.dir.clone() }))
+            if files > 0 {
+                v.row("get", ui.Box { w: .Hug, h: fixed(24.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(p.text), hover_bg: .Some(ui.Color.over_srgb(p.text, p.card, 0.14)) }) }) { mut v =>
+                    v.on_click(.Srv(.Get(t.id)))
+                    v.describe_label("Download $files")
+                    v.text("t", "Download $files", ink(mut v, p.card, 11.5, ui.FACE_REGULAR))
+                }
+            }
+        }
+        v.rect("l1", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+        let top: f32 = FAR_TOP + 2.0
+        if f.ask > 0 {
+            top += 36.0
+            v.row("ask", ui.Box { h: fixed(36.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.row("box", ui.Box { h: fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 }, style: v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.border) }) }) { mut v =>
+                    lucide(m, mut v, "i", match f.ask { 1 => "folder-plus", 2 => "pencil", _ => "corner-down-right" }, 14.0, 13.0, "i")
+                    v.text_field("said", match f.ask { 1 => "New folder in ${f.dir}", 2 => "New name", _ => "Go to folder" }, f.answer, ui.FieldSpec { h: fixed(24.0), style: v.style(ui.Style { pad: ui.Insets.xy(2.0, 2.0), bg: .Some(p.card), color: .Some(if f.answer.value.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }) }, { move c => .Srv(.Said(move c)) })
+                    v.on_key(.Enter, ui.Mods {}, .Srv(.Answer(t.id)))
+                    icon_button(m, mut v, p, "x", "x", "Close  Esc", 20.0, .Srv(.Ask { tab: t.id, what: 0 }))
+                }
+            }
+        }
+        v.row("cols", ui.Box { h: fixed(28.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            for k in [(0u64, "Name", 0.0f32), (1u64, "Size", 80.0f32), (2u64, "Modified", 90.0f32)] {
+                v.row_ix(k.0, ui.Box { w: if k.0 == 0 { .Fill } else { fixed(k.2) }, justify: if k.0 == 0 { .Start } else { .End } }) { mut v =>
+                    v.row("c", ui.Box { w: .Hug, h: fixed(24.0), gap: 4.0, align: .Center }) { mut v =>
+                        v.on_click(.Srv(.Sort { tab: t.id, by: k.0 }))
+                        v.describe_label(k.1)
+                        v.text("t", k.1, ink(mut v, if f.by == k.0 { p.muted } else { p.faint }, 11.0, if f.by == k.0 { ui.FACE_REGULAR } else { ui.FACE_REGULAR }))
+                        if f.by == k.0 { lucide(m, mut v, "a", if f.up { "arrow-up" } else { "arrow-down" }, 10.0, 10.0, "f") }
+                    }
+                }
+            }
+        }
+        v.rect("l2", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+        let rows = f.rows(m.prefs.on("browser_show_hidden"))
+        let room: f32 = std.num.max(ph - top, 20.0)
+        v.scroll("list${f.dir}", ui.Box { h: fixed(room), pad: ui.Insets { left: 4.0, right: 4.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+            if !f.error.is_empty() { v.row("err", ui.Box { h: fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text_box("t", f.error, .Fill, .Hug, ink(mut v, p.danger, 13.0, ui.FACE_REGULAR)) } }
+            else if rows.is_empty() && !f.busy { v.row("none", ui.Box { h: fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", if f.list.is_empty() { "This folder is empty" } else { "Nothing here has that in its name" }, ink(mut v, p.faint, 13.0, ui.FACE_REGULAR)) } }
+            // Only the rows in sight exist.
+            let from: u64 = std.num.min((std.num.max(m.far_scroll, 0.0) / FAR_ROW).to_u64(), rows.len())
+            let to: u64 = std.num.min(from + (room / FAR_ROW).to_u64() + 3, rows.len())
+            if from > 0 { v.spacer("above", .Fill, fixed(from.to_f32() * FAR_ROW)) }
+            for k in from..to {
+                let i: u64 = rows[k]
+                let e = f.list[i]
+                let on: bool = f.picked.contains(e.path)
+                v.row_ix(i, ui.Box { h: fixed(FAR_ROW), pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
+                    v.row("r", ui.Box { h: fixed(26.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { radius: 6.0, bg: if on { .Some(p.card_press) } else { .None }, hover_bg: .Some(if on { p.card_press } else { p.card_hover }) }) }) { mut v =>
+                        v.on_click(.Srv(.Row { tab: t.id, i }))
+                        v.on_right_click(.Srv(.RowMenu { tab: t.id, i }))
+                        v.describe_label(e.name)
+                        v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            lucide(m, mut v, "i", if e.link { "external-link" } else { file_symbol(e.name, e.dir, false) }, 15.0, 15.0, "i")
+                            v.text_box("t", e.name, .Fill, .Hug, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                        }
+                        v.row("s", ui.Box { w: fixed(80.0), justify: .End }) { mut v => if !e.dir && !e.link { v.text("t", size_text(e.size), ink(mut v, p.faint, 11.5, ui.FACE_REGULAR)) } }
+                        v.row("m", ui.Box { w: fixed(90.0), justify: .End }) { mut v => v.text("t", age_text(e.at, m.clock), ink(mut v, p.faint, 11.5, ui.FACE_REGULAR)) }
+                    }
+                }
+            }
+            if to < rows.len() { v.spacer("below", .Fill, fixed((rows.len() - to).to_f32() * FAR_ROW)) }
+        }
+    }
+}
+
+priv fn crumb(mut v: ui.View<Msg>, p: Palette, key: str, label: str, tab: u64, path: str) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(20.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { radius: 4.0, hover_bg: .Some(p.card_press), pressed_bg: .Some(p.press) }) }) { mut v =>
+        v.on_click(.Srv(.Goto { tab, path: path.clone() }))
+        v.describe_label(label)
+        v.text("t", label, ink(mut v, p.muted, 12.5, ui.FACE_REGULAR))
+    }
+}
+
+// ---- menus ----
+
+pub fn srv_menu(m: Model, msg: Srv) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    match msg {
+        .More(id) => {
+            let .Some(s) = m.server(id) else { return out }
+            out.push(MenuItem { label: "Open", icon: "play", msg: .Srv(.Open(id.clone())) })
+            if s.ssh() { out.push(MenuItem { label: "Open SSH terminal", icon: "square-terminal", msg: .Srv(.Shell { id: id.clone(), dir: "" }) }) }
+            if s.own { out.push(MenuItem { label: "Edit…", icon: "settings-2", msg: .Srv(.Edit(id.clone())) }) }
+            out.push(MenuItem { label: "Duplicate", icon: "copy", msg: .Srv(.Copy(id.clone())) })
+            if s.own && s.root.is_empty() {
+                out.push(MenuItem { label: if s.group.is_empty() { "Move to group…" } else { "Rename group…" }, icon: "folder", msg: .Name(.Group(id.clone())) })
+                if !s.group.is_empty() { out.push(MenuItem { label: "Remove from group", icon: "folder-minus", msg: .Name(.Ungroup(id.clone())) }) }
+            }
+            out.push(MenuItem { label: "Copy host", icon: "clipboard", msg: .CopyIt { text: "${s.user}${if s.user.is_empty() { "" } else { "@" }}${s.host}:${s.port}", say: "Host copied" } })
+            if s.own { out.push(MenuItem { label: "Delete…", icon: "trash", msg: .Srv(.Drop(id.clone())), line: true }) }
+            else if !s.root.is_empty() { out.push(MenuItem { label: "Open ${base_name(s.file)}", icon: "file-text", msg: .ViewFile(s.file.clone()) }) }
+        }
+        .Display => {
+            out.push(MenuItem { label: "Show hidden files", icon: "", tick: true, on: m.prefs.on("browser_show_hidden"), head: "Display", msg: .Choose { key: "browser_show_hidden", value: if m.prefs.on("browser_show_hidden") { "false" } else { "true" } } })
+            out.push(MenuItem { label: "Folders first", icon: "", tick: true, on: m.prefs.on("browser_folders_first"), msg: .Choose { key: "browser_folders_first", value: if m.prefs.on("browser_folders_first") { "false" } else { "true" } } })
+        }
+        .Drop(id) => {
+            out.push(MenuItem { label: "Remove it from this list", icon: "trash", msg: .Srv(.Sure(id.clone())) })
+            out.push(MenuItem { label: "Keep it", icon: "x", msg: .MenuClose })
+        }
+        .RowMenu { tab, i } => {
+            let .Some(k) = m.index_of(tab) else { return out }
+            let .Some(f) = m.tabs[k].far else { return out }
+            if i >= f.list.len() { return out }
+            let e = f.list[i]
+            let ssh: bool = match m.server(f.id) { .Some(s) => s.ssh(), .None => false }
+            out.push(MenuItem { label: if e.dir { "Open folder" } else { "Open" }, icon: if e.dir { "folder-open" } else { "file-pen" }, msg: .Srv(.Enter { tab, i }) })
+            if !e.link { out.push(MenuItem { label: if f.picked.len() > 1 { "Download ${f.picked.len()}" } else { "Download" }, icon: "download", msg: .Srv(.Get(tab)) }) }
+            out.push(MenuItem { label: "Copy path", icon: "copy", msg: .Srv(.PathOf(tab)) })
+            if ssh { out.push(MenuItem { label: "Open terminal here", icon: "square-terminal", msg: .Srv(.Shell { id: f.id.clone(), dir: if e.dir { e.path.clone() } else { f.dir.clone() } }) }) }
+            out.push(MenuItem { label: "Rename…", icon: "pencil", msg: .Srv(.Ask { tab, what: 2 }), line: true })
+            out.push(MenuItem { label: "New folder…", icon: "folder-plus", msg: .Srv(.Ask { tab, what: 1 }) })
+            out.push(MenuItem { label: "Delete…", icon: "trash", msg: .Srv(.Remove(tab)), line: true })
+            out.push(MenuItem { label: "Refresh", icon: "refresh-cw", msg: .Srv(.Goto { tab, path: f.dir.clone() }) })
+        }
+        _ => {}
+    }
+    out
+}
+
+// ---- the panel ----
+
+priv const OPEN_NS: u64 = 220_000_000
+
+pub fn new_sheet(m: Model, what: u64, title: str) -> Sheet {
+    let fields: Vec<ui.TextField> = []
+    for _ in 0..10u64 { fields.push(ui.TextField {}) }
+    Sheet { what, title: title.clone(), fields: move fields, left: m.mouse_x < m.win_w * 0.4, since_ns: m.now_ns }
+}
+
+pub fn Model.sheet_moves(m: Model, now: u64) -> bool { match m.sheet { .Some(s) => now.saturating_sub(s.since_ns) < OPEN_NS + 30_000_000, .None => false } }
+
+priv fn sheet_entry(mut v: ui.View<Msg>, p: Palette, s: Sheet, which: u64, w: ui.Sizing, label: str, empty: str) {
+    let f = s.fields[which]
+    let hidden: bool = which == 5
+    v.col("f$which", ui.Box { w, gap: 8.0 }) { mut v =>
+        if !label.is_empty() { v.text("l", label, ink(mut v, p.muted, 12.0, ui.FACE_REGULAR)) }
+        v.stack("box", ui.Box { h: fixed(28.0), style: v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.border), bg: .Some(p.card), clip_children: true }) }) { mut v =>
+            // A password is typed in the colour of the ground, under a dot for each letter.
+            let blank: bool = f.value.is_empty()
+            let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 3.0), bg: .Some(p.card), color: .Some(if blank { p.faint } else if hidden { p.card } else { p.text }), caret_ink: .Some(if hidden && !blank { p.card } else { p.text }), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+            v.text_field("f", empty, f, ui.FieldSpec { h: fixed(28.0), style: st }, { move c => .Srv(.Field { which, change: move c }) })
+            if s.what != 8 { v.on_key(.Enter, ui.Mods {}, .Srv(.Done)) }
+            if hidden && !blank {
+                let n: u64 = 0
+                for b in std.bytes.of_str(f.value) { if b < 0x80u8 || b >= 0xC0u8 { n += 1 } }
+                let dots: str = ""
+                for _ in 0..std.num.min(n, 40) { dots = "$dots•" }
+                v.row("dots", ui.Box { h: fixed(28.0), align: .Center, gap: 1.0, pad: ui.Insets.xy(9.0, 0.0), style: v.style(ui.Style { bg: .Some(p.card) }) }) { mut v =>
+                    v.text("d", dots, ink(mut v, p.text, 13.0, ui.FACE_REGULAR))
+                    v.rect("c", ui.Box { w: fixed(1.0), h: fixed(15.0), style: v.style(ui.Style { bg: .Some(p.text) }) })
+                }
+            }
+        }
+    }
+}
+
+priv fn tick_box(m: Model, p: Palette, mut v: ui.View<Msg>, on: bool) {
+    v.row("tick", ui.Box { w: fixed(14.0), h: fixed(14.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(if on { p.accent } else { p.faint }), bg: if on { .Some(p.accent) } else { .None } }) }) { mut v => if on { lucide(m, mut v, "i", "check", 12.0, 11.0, "x") } }
+}
+
+priv fn draw_sheet(m: Model, p: Palette, s: Sheet, mut v: ui.View<Msg>) {
+    let t: f32 = std.num.min(m.now_ns.saturating_sub(s.since_ns).to_f32() / OPEN_NS.to_f32(), 1.0)
+    let far: f32 = (1.0 - t) * (1.0 - t) * (1.0 - t) * 18.0
+    let w: f32 = std.num.min(if s.what == 10 || s.what == 5 { 560.0 } else if s.what == 1 { 500.0 } else if s.what == 8 { 480.0 } else { 420.0 }, m.win_w - 32.0)
+    let black = ui.Color.srgb(0u8, 0u8, 0u8, 0.05 * t)
+    v.stack("sheet", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(black) }) }) { mut v =>
+        v.on_click(.Srv(.Shut))
+        v.row("at", ui.Box { h: .Fill, pad: ui.Insets { left: if s.left { std.num.max(8.0 - far, 0.0) } else { m.win_w - w - 8.0 + far }, top: 8.0, bottom: 8.0 } }) { mut v =>
+            v.stack("box", ui.Box { w: fixed(w), h: fixed(m.win_h - 16.0), style: v.style(ui.Style { overlay: true, radius: 14.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border), shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.10, clip_children: true, opacity: t }) }) { mut v =>
+                v.on_click(.Nothing)
+                v.col("in", ui.Box { h: .Fill }) { mut v =>
+                    // The title goes below the window's own buttons.
+                    v.row("head", ui.Box { h: fixed(if s.left { 76.0 } else { 50.0 }), gap: 8.0, align: .Center, pad: ui.Insets { left: 16.0, right: 10.0, top: if s.left { 26.0 } else { 0.0 } } }) { mut v =>
+                        v.text_box("t", s.title, .Fill, .Hug, ink(mut v, p.text, 14.0, ui.FACE_BOLD))
+                        icon_button(m, mut v, p, "x", "x", "Close  Esc", 26.0, .Srv(.Shut))
+                    }
+                    v.scroll("body", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+                        if !s.text.is_empty() { v.text_box("say", s.text, fixed(w - 34.0), .Hug, prose(mut v, if s.what == 1 { p.faint } else { p.muted }, if s.what == 1 { 12.0 } else { 13.0 }, ui.FACE_REGULAR, 19.0)) }
+                        match s.what { 1 => draw_form(m, p, s, mut v), 2 => sheet_entry(mut v, p, s, 5, .Fill, "Password", ""), 12 => sheet_entry(mut v, p, s, 0, .Fill, "", ""), 5 => draw_leads(m, p, s, w - 34.0, mut v), 10 => draw_sends(m, p, s, w - 34.0, mut v), 7 => draw_going(m, p, w - 34.0, mut v), 8 | 13 => draw_pull_form(m, p, s, w - 34.0, mut v), _ => {} }
+                        if s.what == 2 { draw_remember(m, p, s, mut v) }
+                        if !s.error.is_empty() { v.text_box("err", s.error, fixed(w - 34.0), .Hug, prose(mut v, p.danger, 12.0, ui.FACE_REGULAR, 17.0)) }
+                    }
+                    v.rect("l", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.card_line) }) })
+                    v.row("foot", ui.Box { h: fixed(50.0), gap: 8.0, align: .Center, justify: .End, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                        let go: bool = if s.what == 13 { !s.pad.field.value.trim().is_empty() && m.doing.is_empty() } else if s.what == 8 { !s.fields[0].value.trim().is_empty() && m.doing.is_empty() } else { s.what != 5 || s.ticks.any({ x => x.clone() }) }
+                        let writer: str = m.prefs.text("commit_agent")
+                        if s.what == 13 {
+                            if writer != "off" { text_button(mut v, p, "write", "${if s.pad.field.value.trim().is_empty() { "Write" } else { "Polish" }} with ${writer_name(writer)}", false, s.say.is_empty(), .ShipWrite) }
+                            v.space()
+                            if !s.id.is_empty() { text_button(mut v, p, "local", "Commit only", false, go, .Save(false)) }
+                        }
+                        if s.what == 8 {
+                            if writer != "off" { text_button(mut v, p, "write", "Write with ${writer_name(writer)}", false, s.say.is_empty(), .Gh(.Write)) }
+                            v.space()
+                            text_button(mut v, p, "draft", "Create as draft", false, go, .Gh(.Create(true)))
+                        }
+                        // What can't be taken back is red.
+                        let q: Palette = p.clone()
+                        if s.danger { q.text = p.danger; q.card = white() }
+                        text_button(mut v, q, "ok", s.yes, true, go, if s.what == 8 { .Gh(.Create(false)) } else if s.what == 13 { .Save(!s.id.is_empty()) } else { .Srv(.Done) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether the password stays after the app quits: only when it is ticked.
+priv fn draw_remember(m: Model, p: Palette, s: Sheet, mut v: ui.View<Msg>) {
+    v.col("remember", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("r", ui.Box { w: .Hug, h: fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
+            v.on_click(.Srv(.Secrets))
+            v.describe_label("Remember password")
+            tick_box(m, p, mut v, s.secrets)
+            v.text("t", "Remember password", ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+        }
+        v.text_box("n", if s.secrets { "Kept in the macOS keychain, never in a file." } else { "Unless you choose to remember it, it is used until Parcel Blood quits." }, .Fill, .Hug, ink(mut v, p.faint, 11.5, ui.FACE_REGULAR))
+    }
+}
+
+priv fn draw_form(m: Model, p: Palette, s: Sheet, mut v: ui.View<Msg>) {
+    let labels: Vec<str> = []
+    for k in KINDS { labels.push(k.1.clone()) }
+    tracked(mut v, p, "seg", 11.5, ui.Color.over_srgb(p.card, p.text, 0.035), labels, s.kind, { i => .Srv(.Kind(i)) })
+    let ssh: bool = s.kind < 2
+    v.row("r1", ui.Box { gap: 12.0 }) { mut v => sheet_entry(mut v, p, s, 0, .Fill, "Name", "Production"); if s.project.is_empty() { sheet_entry(mut v, p, s, 1, fixed(190.0), "Group (optional)", "Clients") } }
+    sheet_entry(mut v, p, s, 2, .Fill, "Host", "example.com")
+    v.row("r2", ui.Box { gap: 12.0 }) { mut v => sheet_entry(mut v, p, s, 3, fixed(96.0), "Port", "${protocol_port(KINDS[s.kind].0)}"); sheet_entry(mut v, p, s, 4, .Fill, "Username", "deploy") }
+    sheet_entry(mut v, p, s, 5, .Fill, "Password", if m.kept.contains(s.id) { "In the keychain" } else { "Asked for when connecting" })
+    draw_remember(m, p, s, mut v)
+    sheet_entry(mut v, p, s, 6, .Fill, "Remote path", "/var/www/site")
+    v.row("adv", ui.Box { w: .Hug, h: fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+        v.on_click(.Srv(.Adv))
+        v.describe_label("Advanced")
+        lucide(m, mut v, "c", if s.adv { "chevron-down" } else { "chevron-right" }, 14.0, 14.0, "i")
+        v.text("t", "Advanced", ink(mut v, p.muted, 13.0, ui.FACE_REGULAR))
+    }
+    if !s.adv { return }
+    if ssh { sheet_entry(mut v, p, s, 7, .Fill, "Private key", "~/.ssh/id_ed25519") }
+    else { v.text_box("tls", match s.kind { 2 => "Plain FTP sends credentials unencrypted. Prefer FTPS or SFTP.", 3 => "Explicit TLS on the control port. Certificates are verified.", 5 => "Plain HTTP sends the password unencrypted. Prefer WebDAVS (HTTPS). The remote path is the WebDAV folder, like /remote.php/dav/files/you.", 6 => "WebDAV over HTTPS with basic authentication. Certificates are verified. The remote path is the WebDAV folder, like /remote.php/dav/files/you.", _ => "Implicit TLS, usually on port 990. Certificates are verified." }, .Fill, .Hug, ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) }
+    if !s.project.is_empty() { sheet_entry(mut v, p, s, 8, .Fill, "Local folder (relative to project)", "dist") }
+    sheet_entry(mut v, p, s, 9, .Fill, "Ignore (comma separated)", "node_modules, .DS_Store")
+}
+
+/// What a transfer is doing, or how it went, over the bottom bar.
+priv fn draw_toast(m: Model, p: Palette, t: Toast, mut v: ui.View<Msg>) {
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: BOTTOM_H + 10.0 } }) { mut v =>
+        let says: str = if t.all > 0 { "${t.text} · ${std.num.min(t.done, t.all)} of ${t.all}" } else { t.text.clone() }
+        let w: f32 = std.num.min(v.measure_text(says, ui.Font.sized(12.5, ui.FACE_REGULAR)) + 47.0, 460.0)
+        v.row("b", ui.Box { w: fixed(w), h: fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { overlay: true, corners: .Capsule, bg: .Some(p.peek), border_w: 1.0, border: .Some(if t.bad { ui.Color.over_srgb(p.peek, p.danger, 0.35) } else { p.border }), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: if p.dark { 0.3 } else { 0.08 } }) }) { mut v =>
+            v.on_click(.Srv(.Hush))
+            v.describe_label(says)
+            if t.until_ns == 0 { ui.kit.spinner(mut v, "s", 13.0, p.icon) } else { lucide(m, mut v, "i", if t.bad { "circle-x" } else { "check" }, 13.0, 13.0, if t.bad { "r" } else { "g" }) }
+            v.text_box("t", says, .Fill, .Hug, ink(mut v, p.text, 12.5, ui.FACE_REGULAR))
+        }
+    }
+}

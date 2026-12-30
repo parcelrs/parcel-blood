@@ -1,0 +1,505 @@
+/// The Changes and History pages of the right panel, laid out as the Rust Parcel's.
+namespace parcel
+
+priv const ROW: f32 = 28.0
+/// How many commits History shows at a time.
+priv const PAGE: u64 = 40
+
+pub fn commit_of(m: Model, hash: str) -> Option<Commit> {
+    let .Some(g) = m.git.get_view(m.path) else { return .None }
+    for c in g.commits { if c.hash == hash { return .Some(c.clone()) } }
+    for c in g.incoming { if c.hash == hash { return .Some(c.clone()) } }
+    // The Commit Graph knows other branches too.
+    for t in m.tabs { if t.path == m.path { if t.graph is .Some(q) { for c in q.commits { if c.hash == hash { return .Some(c.clone()) } } } } }
+    .None
+}
+
+pub fn is_incoming(m: Model, hash: str) -> bool {
+    let .Some(g) = m.git.get_view(m.path) else { return false }
+    for c in g.incoming { if c.hash == hash { return true } }
+    false
+}
+
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+priv fn git_button(m: Model, mut v: ui.View<Msg>, p: Palette, key: str, name: str, label: str, live: bool, msg: Msg) {
+    if live { icon_button(m, mut v, p, key, name, label, 22.0, msg); return }
+    v.row(key, ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { opacity: 0.4 }) }) { mut v => lucide(m, mut v, "i", name, 18.0, 13.0, "f") }
+    hint(mut v, label, 0)
+}
+
+/// The branch, how it stands against the remote, and what to do about it.
+priv fn draw_git_bar(m: Model, p: Palette, git: Git, mut v: ui.View<Msg>) {
+    if git.branch.is_empty() { return }
+    let free: bool = m.doing.is_empty()
+    v.col("gitbar", ui.Box { gap: 6.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 6.0 } }) { mut v =>
+        v.row("r", ui.Box { h: fixed(26.0), gap: 2.0, align: .Center, pad: ui.Insets { left: 4.0 } }) { mut v =>
+            lucide(m, mut v, "i", "git-branch", 12.0, 12.0, "f")
+            v.spacer("g", fixed(4.0), fixed(1.0))
+            v.text_box("b", git.branch, .Fill, .Hug, ink(mut v, p.muted, 11.0, ui.FACE_REGULAR))
+            if git.upstream && (git.ahead > 0 || git.behind > 0) { v.text("n", "↑${git.ahead} ↓${git.behind} ", ink(mut v, p.faint, 10.0, ui.FACE_REGULAR)) }
+            if !free && m.doing_path == m.path {
+                v.row("s", ui.Box { w: fixed(16.0), h: fixed(16.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "s", 12.0, p.icon) }
+                hint(mut v, m.doing, 0)
+                icon_button(m, mut v, p, "stop", "x", "Stop", 20.0, .Stop)
+            }
+            git_button(m, mut v, p, "pull", "arrow-down", if git.upstream { "Pull (fast-forward only)" } else { "Pull · no upstream branch" }, free && git.upstream, .Pull)
+            git_button(m, mut v, p, "push", "arrow-up", if git.upstream { "Push commits" } else if git.remote { "Publish branch to remote" } else { "Push · no remote configured" }, free && git.remote, .Push)
+            git_button(m, mut v, p, "fetch", "refresh-cw", "Fetch remote changes", free && git.remote, .Fetch)
+        }
+        if git.changes.is_empty() && git.remote && (git.ahead > 0 || git.behind > 0 || !git.upstream) {
+            let (label, icon, msg): (str, str, Msg) = if git.ahead > 0 && git.behind > 0 { ("Pull and push (↓${git.behind} ↑${git.ahead})", "arrow-up-down", .Sync) }
+                else if git.ahead > 0 { ("Push ${plural(git.ahead, "commit")}", "arrow-up", .Push) }
+                else if git.behind > 0 { ("Pull ${plural(git.behind, "commit")}", "arrow-down", .Pull) }
+                else { ("Publish branch", "arrow-up", .Push) }
+            v.row("sync", ui.Box { h: fixed(26.0), pad: ui.Insets.xy(4.0, 0.0) }) { mut v => wide_button(m, mut v, p, "b", label, icon, p.update, p.update_over, free, msg) }
+        }
+        let conflicts: u64 = 0
+        for c in git.changes { if c.conflict { conflicts += 1 } }
+        if conflicts > 0 { v.text_box("conf", "$conflicts merge conflicts need attention", .Fill, .Hug, ink(mut v, p.danger, 11.0, ui.FACE_REGULAR)) }
+        if m.errors.get_view(m.path) is .Some(failed) { for i in 0..failed.len() { v.text_box("e$i", failed[i], .Fill, .Hug, prose(mut v, p.danger, 11.0, ui.FACE_REGULAR, 15.0)) } }
+    }
+}
+
+/// A coloured button over the whole width.
+priv fn wide_button(m: Model, mut v: ui.View<Msg>, p: Palette, key: str, label: str, icon: str, bg: ui.Color, over: ui.Color, live: bool, msg: Msg) {
+    v.row(key, ui.Box { h: fixed(26.0), gap: 6.0, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: .Some(bg), hover_bg: .Some(if live { over } else { bg }), pressed_bg: .Some(if live { over } else { bg }), opacity: if live { 1.0 } else { 0.7 } }) }) { mut v =>
+        if live { v.on_click(msg.clone()) }
+        v.describe_label(label)
+        lucide(m, mut v, "i", icon, 12.0, 12.0, "x")
+        v.text("t", label, ink(mut v, white(), 11.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn white() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+
+/// "+18 −4"; a side with nothing is left out.
+priv fn counts(mut v: ui.View<Msg>, p: Palette, added: u64, removed: u64) {
+    v.row("counts", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        if added > 0 { v.text("a", "+$added", ink(mut v, p.success, 11.0, ui.FACE_REGULAR)) }
+        if removed > 0 { v.text("d", "-$removed", ink(mut v, p.danger, 11.0, ui.FACE_REGULAR)) }
+    }
+}
+
+/// A row of Changes as a tree: a folder, or a change by its place in the list; how deep, and which lines run past it.
+pub struct TreeRow { dir: str = "", name: str = "", at: u64 = 0, depth: u64 = 0, last: bool = false, runs: Vec<bool> = [], added: u64 = 0, removed: u64 = 0 }
+
+/// The rows of `picks` (places in `list`) under the folder `under` ("" or "src/"): folders first, then files, by name.
+pub fn tree_rows(list: Vec<Change>, picks: Vec<u64>, under: str, depth: u64, runs: Vec<bool>, scope: str, folded: Vec<str>, mut out: Vec<TreeRow>) {
+    let dirs: Vec<str> = []
+    let files: Vec<u64> = []
+    for i in picks {
+        let rest: str = list[i].path[under.len()..list[i].path.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() > 1 { if !dirs.contains(parts[0]) { dirs.push(parts[0].clone()) } } else { files.push(i) }
+    }
+    dirs.sort_by { a, b => std.text.cmp(a, b) }
+    files.sort_by { a, b => std.text.cmp(list[a].path, list[b].path) }
+    let n: u64 = dirs.len() + files.len()
+    for k in 0..dirs.len() {
+        let dir: str = "$under${dirs[k]}/"
+        let inside: Vec<u64> = []
+        let (added, removed): (u64, u64) = (0, 0)
+        for i in picks { if list[i].path.starts_with(dir) { inside.push(i); added += list[i].added; removed += list[i].removed } }
+        let last: bool = k + 1 == n
+        out.push(TreeRow { dir: dir.clone(), name: dirs[k].clone(), depth, last, runs: runs.clone(), added, removed })
+        if folded.contains("$scope:$dir") { continue }
+        let next: Vec<bool> = runs.clone()
+        next.push(!last)
+        tree_rows(list, inside, dir, depth + 1, next, scope, folded, mut out)
+    }
+    for k in 0..files.len() { out.push(TreeRow { at: files[k], depth, last: dirs.len() + k + 1 == n, runs: runs.clone(), added: list[files[k]].added, removed: list[files[k]].removed }) }
+}
+
+/// The hairlines that tie a row to its folder.
+priv fn draw_guides(mut v: ui.View<Msg>, p: Palette, r: TreeRow) {
+    if r.depth == 0 { return }
+    let st = v.style(ui.Style { bg: .Some(p.press) })
+    for level in 1..r.runs.len() {
+        if r.runs[level] { v.row("run$level", ui.Box { h: .Fill, pad: ui.Insets { left: 13.5 + (level - 1).to_f32() * 14.0 } }) { mut v => v.rect("l", ui.Box { w: fixed(1.0), h: .Fill, style: st }) } }
+    }
+    let x: f32 = 13.5 + (r.depth - 1).to_f32() * 14.0
+    v.row("down", ui.Box { h: .Fill, pad: ui.Insets { left: x } }) { mut v => v.rect("l", ui.Box { w: fixed(1.0), h: if r.last { fixed(ROW / 2.0) } else { .Fill }, style: st }) }
+    v.col("over", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: ROW / 2.0 } }) { mut v => v.rect("l", ui.Box { w: fixed(7.0), h: fixed(1.0), style: st }) }
+}
+
+/// One changed file. `scope` says where it stands, `i` which change it is, and `hash` which commit it belongs to, if any.
+priv fn draw_change(m: Model, p: Palette, c: Change, icon: str, r: TreeRow, tree: bool, i: u64, hash: str, mut v: ui.View<Msg>) {
+    let color: ui.Color = match c.status { "A" => p.success, "U" => p.success, "D" => p.danger, "!" => p.danger, _ => p.warning }
+    let name: str = base_name(c.path)
+    let key: str = "f${if c.staged { "s" } else { "u" }}$hash${c.path}"
+    let hovered: bool = v.hover_within(v.scope_id().child(key))
+    let dir: str = if tree || name.len() >= c.path.len() { "" } else { c.path[0u64..(c.path.len() - name.len() - 1u64)].clone() }
+    v.stack(key, ui.Box { h: fixed(ROW) }) { mut v =>
+        v.on_click(if hash.is_empty() { .Change(i) } else { .CommitFile { hash: hash.clone(), path: c.path.clone() } })
+        if hash.is_empty() { v.on_right_click(.ChangeMenu(i)) }
+        v.describe_label(c.path)
+        v.col("shade", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => v.rect("s", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 7.0, bg: if hovered { .Some(p.row_hover) } else { .None } }) }) }
+        draw_guides(mut v, p, r)
+        v.row("r", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0 + r.depth.to_f32() * 14.0, right: 8.0 } }) { mut v =>
+            v.text_box("s", c.status, fixed(12.0), .Hug, ink(mut v, color, 10.0, ui.FACE_BOLD))
+            picture(m, mut v, "i", icon, 14.0)
+            let room: f32 = std.num.max(m.right_w - 66.0 - r.depth.to_f32() * 14.0 - (if !hovered && c.added + c.removed > 0 { 46.0 } else { 0.0 }), 40.0)
+            let w: f32 = std.num.min(v.measure_text(name, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 1.0, room)
+            v.stack("n", ui.Box { w: fixed(w), h: fixed(ROW) }) { mut v =>
+                v.row("t", ui.Box { h: .Fill, align: .Center }) { mut v => v.text_box("t", name, .Fill, .Hug, ink(mut v, p.text, 12.0, ui.FACE_REGULAR)) }
+                if c.status == "D" { v.row("gone", ui.Box { h: .Fill, align: .Center }) { mut v => v.rect("l", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.text) }) }) } }
+            }
+            v.text_box("d", dir, .Fill, .Hug, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR))
+            if !hovered || !hash.is_empty() { counts(mut v, p, c.added, c.removed) }
+        }
+        // Over the end of the row, so names keep their width.
+        if hovered && hash.is_empty() && m.doing.is_empty() && !c.conflict {
+            over_end(mut v, p.row_hover, 7.0) { mut v =>
+                let paths: Vec<str> = [c.path.clone()]
+                if !c.from.is_empty() { paths.push(c.from.clone()) }
+                if c.staged { icon_button(m, mut v, p, "b", "minus", "Unstage file", 20.0, .Unstage(move paths)) }
+                else {
+                    icon_button(m, mut v, p, "x", "rotate-ccw", "Discard changes", 20.0, .AskDiscard(paths.clone()))
+                    icon_button(m, mut v, p, "b", "plus", "Stage file", 20.0, .Stage(move paths))
+                }
+            }
+        }
+    }
+    hint(mut v, if c.status == "D" { card_gone(c.path, if hash.is_empty() { "Deleted in the working tree" } else { "Removed in this commit" }) } else if hash.is_empty() { card_of("${m.path}/${c.path}") } else { card_at(m.path, hash, c.path) }, 0)
+}
+
+priv fn draw_changes(m: Model, p: Palette, git: Git, icons: Vec<str>, mut v: ui.View<Msg>) {
+    let tree: bool = m.prefs.on("changes_tree")
+    for staged in [true, false] {
+        let picks: Vec<u64> = []
+        for i in 0..git.changes.len() { if git.changes[i].staged == staged { picks.push(i) } }
+        if picks.is_empty() { continue }
+        let scope: str = if staged { "staged" } else { "unstaged" }
+        let closed: bool = m.parts_folded.contains(scope)
+        let hovered: bool = v.hover_within(v.scope_id().child(scope))
+        v.stack(scope, ui.Box { h: fixed(ROW), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.row_hover), clip_children: true }) }) { mut v =>
+            v.on_click(.FoldPart(scope.clone()))
+            v.describe_label(scope)
+            v.row("r", ui.Box { h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                lucide(m, mut v, "c", if closed { "chevron-right" } else { "chevron-down" }, 11.0, 11.0, "f")
+                v.text_box("t", "${if staged { "Staged" } else { "Uncommitted" }} (${picks.len()})", .Fill, .Hug, ink(mut v, p.muted, 10.5, ui.FACE_REGULAR))
+            }
+            let paths: Vec<str> = paths_of(git, staged)
+            if hovered && m.doing.is_empty() && !paths.is_empty() {
+                over_end(mut v, p.row_hover, 6.0) { mut v =>
+                    if staged { icon_button(m, mut v, p, "all", "minus", "Unstage all", 20.0, .Unstage(paths.clone())) }
+                    else {
+                        icon_button(m, mut v, p, "none", "rotate-ccw", "Discard all changes", 20.0, .AskDiscard(paths.clone()))
+                        icon_button(m, mut v, p, "all", "plus", "Stage all", 20.0, .Stage(paths.clone()))
+                    }
+                }
+            }
+        }
+        if closed { continue }
+        let rows: Vec<TreeRow> = []
+        if tree { tree_rows(git.changes, picks, "", 0, [], scope, m.parts_folded, mut rows) } else { for i in picks { rows.push(TreeRow { at: i }) } }
+        for k in 0..std.num.min(rows.len(), 400) {
+            let r = rows[k]
+            if r.dir.is_empty() { draw_change(m, p, git.changes[r.at], if r.at < icons.len() { icons[r.at].clone() } else { "" }, r, tree, r.at, "", mut v); continue }
+            let shut: bool = m.parts_folded.contains("$scope:${r.dir}")
+            v.stack("d$scope${r.dir}", ui.Box { h: fixed(ROW), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.row_hover) }) }) { mut v =>
+                v.on_click(.FoldPart("$scope:${r.dir}"))
+                v.describe_label(r.name)
+                draw_guides(mut v, p, r)
+                v.row("r", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0 + r.depth.to_f32() * 14.0, right: 8.0 } }) { mut v =>
+                    lucide(m, mut v, "c", if shut { "chevron-right" } else { "chevron-down" }, 11.0, 11.0, "f")
+                    lucide(m, mut v, "i", if shut { "folder" } else { "folder-open" }, 14.0, 14.0, "i")
+                    v.text_box("t", r.name, .Fill, .Hug, ink(mut v, p.text, 12.0, ui.FACE_REGULAR))
+                    counts(mut v, p, r.added, r.removed)
+                }
+            }
+        }
+        if rows.len() > 400 { note(mut v, p, "more$scope", "${rows.len() - 400} more") }
+    }
+    if git.changes.is_empty() {
+        v.row("none", ui.Box { h: fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", "No uncommitted changes", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) }
+    }
+}
+
+/// A place the button ships to: 0 git, 1 a server that takes the changed files, 2 a tool's main command.
+pub struct ShipTo { key: str, name: str, kind: u64 }
+
+pub fn Model.ship_targets(m: Model, git: Git) -> Vec<ShipTo> {
+    let out: Vec<ShipTo> = [ShipTo { key: "git", name: if git.remote { "Commit and push" } else { "Commit" }, kind: 0 }]
+    for s in m.near(m.path) { if s.kind != "ssh" && s.kind != "webdav" { out.push(ShipTo { key: "conn:${s.id}", name: s.name.clone(), kind: 1 }) } }
+    for t in m.tools(m.path) { if t.cmds.any({ c => c.main }) { out.push(ShipTo { key: "deploy:${t.id}", name: t.name.clone(), kind: 2 }) } }
+    out
+}
+
+pub fn Model.ship_choice(m: Model, git: Git) -> ShipTo {
+    let l = m.ship_targets(git)
+    if m.ships.lookup(m.path) is .Some(k) { for t in l { if t.key == k { return ShipTo { key: t.key.clone(), name: t.name.clone(), kind: t.kind } } } }
+    ShipTo { key: "git", name: l[0].name.clone(), kind: 0 }
+}
+
+/// The changed files that can be sent somewhere.
+pub fn Model.changed_paths(m: Model, git: Git) -> Vec<str> {
+    let paths: Vec<str> = []
+    for c in git.changes { let at: str = "${m.path}/${c.path}"; if c.status != "D" && !paths.contains(at) { paths.push(at) } }
+    paths
+}
+
+fn Model.ship_line(m: Model, id: str) -> str {
+    if m.tool(m.path, id) is .Some(t) { for c in t.cmds { if c.main { return c.line.clone() } } }
+    ""
+}
+
+/// Under the list: list or tree, and the one button for what comes next.
+priv fn draw_ship(m: Model, p: Palette, git: Git, mut v: ui.View<Msg>) {
+    let n: u64 = git.changes.len()
+    if n > 0 {
+        let tree: bool = m.prefs.on("changes_tree")
+        v.row("how", ui.Box { h: fixed(26.0), align: .Center, justify: .End, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.row("b", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, bg: if tree { .Some(p.strong) } else { .None }, hover_bg: .Some(p.strong), pressed_bg: .Some(p.hover) }) }) { mut v =>
+                v.on_click(.ChangesTree)
+                v.describe_label("Show as tree")
+                lucide(m, mut v, "i", "list-tree", 12.0, 12.0, if tree { "t" } else { "i" })
+            }
+            hint(mut v, if tree { "Show as list" } else { "Show as tree" }, 0)
+        }
+    }
+    let free: bool = m.doing.is_empty()
+    let here: bool = !free && m.doing_path == m.path
+    let conflicts: u64 = 0
+    let staged: u64 = 0
+    for c in git.changes { if c.conflict { conflicts += 1 }; if c.staged { staged += 1 } }
+    let of: u64 = if staged > 0 { staged } else { n }
+    let to = m.ship_choice(git)
+    let run: str = if to.kind == 2 { "deploy:" } else { "" }
+    let line: str = if run.is_empty() { "" } else { m.ship_line(to.key[run.len()..to.key.len()]) }
+    let (label, icon, msg): (str, str, Msg) = if to.kind == 2 && conflicts == 0 { ("Deploy ${to.name}", "rocket", .Act(.Run { id: to.key[run.len()..to.key.len()].clone(), line: line.clone() })) }
+        else if to.kind == 1 && n > 0 && conflicts == 0 { ("Upload ${plural(n, "file")}", "upload", .ShipFiles(to.key[5u64..to.key.len()].clone())) }
+        else if n > 0 { ("${if git.remote { "Commit and push" } else { "Commit" }} ${plural(of, "file")}", "git-branch", .ShipCommit) }
+        else if git.ahead > 0 && git.behind > 0 { ("Pull and push", "arrow-up-down", .Sync) }
+        else if git.ahead > 0 { ("Push", "arrow-up", .Push) }
+        else if git.behind > 0 { ("Pull", "arrow-down", .Pull) } else { ("", "", .Nothing) }
+    // What comes next on GitHub takes the button; a deploy over failing checks still goes, but says so.
+    let look: u64 = m.ship_look(git)
+    let failed = m.checks(git)
+    let risky: bool = to.kind == 2 && free && m.failing(git)
+    let next = m.next_step(git)
+    if m.step_face(next) is .Some((words, pic, _)) { label = words; icon = pic; msg = .Gh(.Go) }
+    else if risky && !label.is_empty() { label = "$label anyway" }
+    let (bg, fg, tone) = ship_paint(p, look)
+    if label.is_empty() {
+        v.col("ship", ui.Box { pad: ui.Insets { left: 6.0, right: 6.0, top: 2.0, bottom: 4.0 } }) { mut v => draw_pull_line(m, p, git, mut v) }
+        return
+    }
+    v.col("ship", ui.Box { gap: 6.0, pad: ui.Insets { left: 6.0, right: 6.0, top: 2.0, bottom: 4.0 } }) { mut v =>
+        draw_pull_line(m, p, git, mut v)
+        if risky && failed is .Some(c) { v.row("risky", ui.Box { h: fixed(16.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text_box("t", "${c.label()} on this branch: ${c.name}", .Fill, .Hug, ink(mut v, p.danger, 10.5, ui.FACE_REGULAR)) } }
+        v.row("bar", ui.Box { h: fixed(26.0), align: .Center, style: v.style(ui.Style { radius: 6.0, bg: .Some(bg), border_w: if look == 1 { 1.0 } else { 0.0 }, border: .Some(p.border), clip_children: true, opacity: if free { 1.0 } else { 0.85 } }) }) { mut v =>
+            let over: ui.Color = ui.Color.over_srgb(bg, if look == 1 { p.text } else { white() }, if look == 1 { 0.05 } else { 0.10 })
+            v.row("go", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(if free { over } else { bg }), pressed_bg: .Some(over) }) }) { mut v =>
+                if free { v.on_click(msg.clone()) }
+                v.describe_label(label)
+                if here { ui.kit.spinner(mut v, "s", 11.0, fg) } else { lucide(m, mut v, "i", icon, 12.0, 12.0, tone) }
+                v.text("t", if here { m.doing.clone() } else { label }, ink(mut v, fg, 11.5, ui.FACE_REGULAR))
+            }
+            let tip: str = route_tip(m, next, n > 0 && to.kind == 0, git.remote)
+            if free && !tip.is_empty() { hint(mut v, tip, 0) }
+            v.rect("l", ui.Box { w: fixed(1.0), h: fixed(14.0), style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(bg, fg, 0.25)) }) })
+            v.row("more", ui.Box { w: fixed(29.0), h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(over), pressed_bg: .Some(over) }) }) { mut v =>
+                v.on_click(.ShipMenu)
+                v.describe_label("More")
+                lucide(m, mut v, "i", "chevron-up", 13.0, 13.0, tone)
+            }
+            hint(mut v, "More · ships to ${if to.kind == 0 { "Git" } else { to.name }}", 0)
+        }
+    }
+}
+
+/// The commits of `list` that the search and the range keep.
+pub fn commits_shown(git: Git, find: str, range: u64) -> Vec<Commit> {
+    let out: Vec<Commit> = []
+    let word: str = find.trim().lower()
+    let from: u64 = if !word.is_empty() || range >= 2 { 0 } else if range == 0 { git.today } else { git.today.saturating_sub(6 * 86400) }
+    for c in git.commits {
+        if c.unpushed || c.at < from { continue }
+        if word.is_empty() || commit_has(c, word) { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn commit_has(c: Commit, word: str) -> bool { c.subject.lower().contains(word) || c.author.lower().contains(word) || c.hash.starts_with(word) }
+
+/// 0 today, 1 the last seven days, 2 everything.
+pub fn history_range(m: Model) -> u64 { match m.prefs.text("history_range") { "0" => 0, "1" => 1, _ => 2 } }
+
+/// Over the history: how far back it goes, and the search.
+priv fn draw_history_top(m: Model, p: Palette, git: Git, mut v: ui.View<Msg>) {
+    if git.commits.is_empty() && git.incoming.is_empty() { return }
+    if m.asking >= 5 { draw_files_bar(m, p, mut v); return }
+    let quiet: str = if !git.remote { "No remote · commits stay here" } else if !git.upstream { "Branch not on the remote yet" } else { "" }
+    if !quiet.is_empty() { v.row("quiet", ui.Box { h: fixed(24.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => v.text_box("t", quiet, .Fill, .Hug, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR)) } }
+    v.stack("range", ui.Box { h: fixed(30.0) }) { mut v =>
+        v.row("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => tracked(mut v, p, "seg", 10.0, p.soft, ["Today", "Week", "All"], history_range(m), { i => Msg.HistoryRange(i) }) }
+        v.row("end", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => icon_button(m, mut v, p, "find", "search", "Search commits", 22.0, .Ask(5)); icon_button(m, mut v, p, "graph", "maximize-2", "Open the Commit Graph", 22.0, .Graph(.Open)) }
+    }
+}
+
+priv fn draw_history(m: Model, p: Palette, git: Git, icons: Vec<str>, mut v: ui.View<Msg>) {
+    if m.asking != 5 { draw_hub(m, p, git, mut v) }
+    if git.commits.is_empty() && git.incoming.is_empty() {
+        v.row("none", ui.Box { h: fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", "No Git history", ink(mut v, p.faint, 12.0, ui.FACE_REGULAR)) }
+        return
+    }
+    let find: str = if m.asking == 5 { m.answer.value.trim().lower() } else { "" }
+    let searching: bool = !find.is_empty()
+    let range: u64 = history_range(m)
+    // The lines run through incoming, waiting and shared commits in the order they show.
+    let rows: Map<str, GraphRow> = Map.new()
+    let lanes: u64 = 0
+    if !searching {
+        let all: Vec<Commit> = git.incoming.clone()
+        for c in git.commits { if c.unpushed { all.push(c.clone()) } }
+        for c in git.commits { if !c.unpushed { all.push(c.clone()) } }
+        let (laid, wide) = lay_out(all)
+        lanes = wide
+        for i in 0..laid.len() { rows.insert(all[i].hash.clone(), laid[i].clone()) }
+    }
+    let below: Vec<(u64, u64)> = []
+    let grouped: bool = false
+    if !git.incoming.is_empty() {
+        draw_group(m, mut v, p, "down", "arrow-down", "t", p.text, "${git.incoming.len()} new on the remote", if git.changes.is_empty() { "Pull" } else { "" }, .Pull, below, lanes)
+        if !git.changes.is_empty() { v.row("first", ui.Box { h: fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text_box("t", "Commit or set aside your changes to pull these.", .Fill, .Hug, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR)) } }
+        for c in git.incoming { if !searching || commit_has(c, find) { draw_commit(m, p, c, 2, rows, lanes, mut v); if rows.get_view(c.hash) is .Some(r) { below = r.below.clone() } } }
+        grouped = true
+    }
+    let waiting: u64 = 0
+    for c in git.commits { if c.unpushed && (!searching || commit_has(c, find)) { waiting += 1 } }
+    if waiting > 0 {
+        draw_group(m, mut v, p, "up", "arrow-up", "s", p.ship, "$waiting not pushed yet", if git.incoming.is_empty() { "Push" } else { "" }, .Push, below, lanes)
+        for c in git.commits { if c.unpushed && (!searching || commit_has(c, find)) { draw_commit(m, p, c, 1, rows, lanes, mut v); if rows.get_view(c.hash) is .Some(r) { below = r.below.clone() } } }
+        grouped = true
+    }
+    let shared: u64 = 0
+    for c in git.commits { if !c.unpushed { shared += 1 } }
+    let list: Vec<Commit> = commits_shown(git, find, range)
+    if grouped && shared > 0 {
+        v.row("rest", ui.Box { h: fixed(28.0) }) { mut v =>
+            if !below.is_empty() { v.spacer("in", fixed(2.0), .Fill); draw_gutter(mut v, below, lanes, p.dark) }
+            v.row("r", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0 } }) { mut v =>
+                v.text("t", if git.upstream { "On the remote" } else { "Earlier" }, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR))
+                v.rect("l", ui.Box { w: .Fill, h: fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+            }
+        }
+    }
+    if list.is_empty() && shared > 0 { v.row("empty", ui.Box { h: fixed(26.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", if searching { "No commits match." } else if range == 0 { "No commits today." } else { "No commits this week." }, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR)) } }
+    let page: u64 = PAGE * (m.history_more + 1)
+    for i in 0..std.num.min(list.len(), page) { draw_commit(m, p, list[i], 0, rows, lanes, mut v) }
+    if list.len() > page { draw_more(mut v, p, "page", "${plural(list.len() - page, "more commit")} · Show more", .HistoryMore) }
+    let hidden: u64 = if searching { 0 } else { shared - list.len() }
+    if hidden > 0 {
+        let week: u64 = commits_shown(git, "", 1).len()
+        let next: u64 = if range == 0 && week > list.len() { 1 } else { 2 }
+        draw_more(mut v, p, "hidden", "$hidden earlier · ${if next == 1 { "Show this week" } else { "Show all" }}", .HistoryRange(next))
+    }
+}
+
+priv fn draw_more(mut v: ui.View<Msg>, p: Palette, key: str, label: str, msg: Msg) {
+    v.row(key, ui.Box { h: fixed(26.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.row("b", ui.Box { w: .Fill, h: fixed(20.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.soft), pressed_bg: .Some(p.strong) }) }) { mut v =>
+            v.on_click(msg.clone())
+            v.describe_label(label)
+            v.text("t", label, ink(mut v, p.muted, 10.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// The heading of commits that wait: what they are and the one thing to do.
+priv fn draw_group(m: Model, mut v: ui.View<Msg>, p: Palette, key: str, icon: str, tone: str, color: ui.Color, label: str, button: str, msg: Msg, below: Vec<(u64, u64)>, lanes: u64) {
+    v.row(key, ui.Box { h: fixed(30.0) }) { mut v =>
+        if !below.is_empty() { v.spacer("in", fixed(2.0), .Fill); draw_gutter(mut v, below, lanes, p.dark) }
+        v.row("r", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0 } }) { mut v =>
+            lucide(m, mut v, "i", icon, 12.0, 12.0, tone)
+            v.text_box("t", label, .Fill, .Hug, ink(mut v, color, 10.0, ui.FACE_REGULAR))
+            if !m.doing.is_empty() { ui.kit.spinner(mut v, "s", 12.0, p.muted) }
+            else if !button.is_empty() {
+                v.row("b", ui.Box { w: .Hug, h: fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 5.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.border), hover_bg: .Some(p.card_hover), pressed_bg: .Some(p.card_press) }) }) { mut v =>
+                    v.on_click(msg.clone())
+                    v.describe_label(button)
+                    v.text("t", button, ink(mut v, p.text, 10.5, ui.FACE_REGULAR))
+                }
+            }
+        }
+    }
+}
+
+/// One commit: 0 shared, 1 not pushed yet, 2 not pulled yet. Unfolded it shows all of its message and its files.
+priv fn draw_commit(m: Model, p: Palette, c: Commit, mark: u64, rows: Map<str, GraphRow>, lanes: u64, mut v: ui.View<Msg>) {
+    let open: bool = m.commit_open == c.hash
+    let key: str = "c${c.hash}"
+    let hovered: bool = v.hover_within(v.scope_id().child(key))
+    let row = rows.get_view(c.hash)
+    let hue: ui.Color = match row { .Some(r) => lane_color(r.hue, p.dark), .None => p.muted }
+    v.stack(key, ui.Box { h: if open { .Hug } else { fixed(52.0) } }) { mut v =>
+        v.on_click(.OpenCommit(c.hash.clone()))
+        v.on_right_click(.CommitMenu(c.hash.clone()))
+        v.describe_label(c.subject)
+        v.col("shade", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 1.0) }) { mut v => v.rect("s", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 6.0, bg: if open || hovered { .Some(p.soft) } else { .None } }) }) }
+        if row is .Some(r) {
+            if open { v.row("go", ui.Box { h: .Fill, pad: ui.Insets { left: 2.0, top: 51.0 } }) { mut v => draw_gutter(mut v, r.below, lanes, p.dark) } }
+            v.row("g", ui.Box { h: fixed(52.0), pad: ui.Insets { left: 2.0 } }) { mut v => draw_graph(mut v, r, lanes, 16.5, 52.0, mark == 2, p.dark, p.window) }
+        }
+        let left: f32 = match row { .Some(_) => 6.0 + lanes_wide(lanes), .None => 8.0 }
+        v.col("body", ui.Box { gap: 5.0, pad: ui.Insets { left, right: 8.0, top: if open { 8.0 } else { 12.0 }, bottom: 9.0 } }) { mut v =>
+            if open { v.text_box("m", if m.commit_text.is_empty() { c.subject.clone() } else { m.commit_text.clone() }, .Fill, .Hug, prose(mut v, p.text, 12.0, ui.FACE_REGULAR, 17.0)) }
+            else {
+                v.row("s", ui.Box { h: fixed(14.0), gap: 6.0, align: .Center }) { mut v =>
+                    for k in 0..std.num.min(c.refs.len(), 3) {
+                        let tag: bool = c.refs[k].starts_with("tag: ")
+                        let name: str = if tag { c.refs[k][5u64..c.refs[k].len()].clone() } else { c.refs[k].clone() }
+                        let w: f32 = std.num.min(v.measure_text(name, ui.Font.sized(9.5, ui.FACE_REGULAR)) + 1.0, 119.0)
+                        v.row("p$k", ui.Box { w: .Hug, h: fixed(17.0), gap: 3.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.with_alpha(hue, 0.14)) }) }) { mut v =>
+                            lucide(m, mut v, "i", if tag { "tag" } else { "git-branch" }, 10.0, 10.0, "i")
+                            v.text_box("t", name, fixed(w), .Hug, ink(mut v, p.text, 9.5, ui.FACE_REGULAR))
+                        }
+                    }
+                    v.text_box("t", c.subject, .Fill, .Hug, ink(mut v, if mark == 2 { p.muted } else { p.text }, 12.0, ui.FACE_REGULAR))
+                }
+            }
+            v.row("k", ui.Box { h: fixed(12.0), gap: 8.0, align: .Center }) { mut v =>
+                if mark == 1 { v.rect("d", ui.Box { w: fixed(6.0), h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.ship) }) }) }
+                v.text("h", c.hash, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR))
+                if !c.author.is_empty() { v.text("a", c.author, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR)) }
+                v.text("w", c.when, ink(mut v, p.faint, 10.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+    if !open { return }
+    v.row("files${c.hash}", ui.Box { h: .Hug }) { mut v =>
+        if row is .Some(r) { v.spacer("in", fixed(2.0), .Fill); draw_gutter(mut v, r.below, lanes, p.dark) }
+        v.col("l", ui.Box { w: .Fill, pad: ui.Insets { left: 8.0 } }) { mut v =>
+            for f in m.commit_files { draw_change(m, p, f, "lu:${file_symbol(base_name(f.path), false, false)}", TreeRow {}, false, 0, c.hash, mut v) }
+        }
+    }
+}
+
+/// How the ship button looks now (see `step_face`): the step that comes next, a deploy over failing checks, a deploy.
+pub fn Model.ship_look(m: Model, git: Git) -> u64 {
+    if m.step_face(m.next_step(git)) is .Some((_, _, k)) { return k }
+    let kind: u64 = m.ship_choice(git).kind
+    if kind == 2 && m.doing.is_empty() && m.failing(git) { 2 } else if kind == 0 { 0 } else { 5 }
+}
+
+/// The ship button's ground, its letters and the tone of its icons; its menu wears the same.
+pub fn ship_paint(p: Palette, look: u64) -> (ui.Color, ui.Color, str) {
+    match look {
+        1 => (p.card, p.text, "t")
+        2 => (p.danger, white(), "x")
+        3 => (p.success, white(), "x")
+        4 => (hsl(262.0, 0.42, if p.dark { 0.58 } else { 0.52 }), white(), "x")
+        5 => (ui.Color.over_srgb(p.window, p.text, if p.dark { 0.86 } else { 0.84 }), p.card, if p.dark { "k" } else { "x" })
+        _ => (p.amber, white(), "x")
+    }
+}
+
+/// What a click and a ⌘-click on the button do, when an agent can take the step.
+priv fn route_tip(m: Model, next: Next, commits: bool, remote: bool) -> str {
+    let action: str = match next { .Resolve => "resolve_conflicts", .FixCi(_) => "fix_ci", .FixComments(_) => "fix_comments", .Investigate(_) => "fix_merge_blocked", .CreatePr => "create_pr", .None => if !commits { "" } else if remote { "commit_push" } else { "commit" }, _ => "" }
+    if action.is_empty() { return "" }
+    let r = m.route(action)
+    "Click: ${mode_name(r.click)} · ⌘-click: ${mode_name(r.cmd)}"
+}

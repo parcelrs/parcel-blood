@@ -1,0 +1,311 @@
+/// What a file looks like when it isn't opened in the editor: its picture, a Quick Look thumbnail, its first lines, or a
+/// word on what it is. Its ending says which; an ending not known here is text, unless its first bytes say otherwise.
+namespace parcel
+
+/// Lines of text on the card, and in a tab; the sizes pictures are made in for each.
+pub const CARD_LINES: u64 = 12
+pub const LOOK_LINES: u64 = 400
+pub const CARD_PX: u64 = 600
+pub const LOOK_PX: u64 = 1600
+/// Read from the start of a file for its text.
+pub const HEAD_BYTES: u64 = 65536
+/// Pictures a page shows.
+pub const PAGE_PICS: u64 = 10
+
+@derive(Copy, Eq) pub enum Family { Image, Vector, Shot, Design, Page, Video, Audio, Font, Archive, Program, Data, Text }
+@derive(Copy, Eq) pub enum SightIs { Wait, Picture, Words, Note, Empty }
+
+/// What is known of a file to look at. `w` and `h` are the picture's own size.
+pub struct Sight { is: SightIs = .Wait, w: f32 = 0.0, h: f32 = 0.0, lines: Vec<str> = [], note: str = "", size: Option<u64> = Option.None, stamp: i64 = 0 }
+
+pub fn ending(name: str) -> str {
+    let part: Vec<str> = base_name(name).split(".")
+    if part.len() < 2 { "" } else { part[part.len() - 1].lower() }
+}
+
+pub fn family_of(name: str) -> Family {
+    match ending(name) {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => .Image
+        "svg" => .Vector
+        "tif" | "tiff" | "heic" | "heif" | "avif" | "ico" | "icns" | "jfif" | "jpe" | "raw" | "cr2" | "nef" | "dng" | "arw" => .Shot
+        "psd" | "ai" | "sketch" | "fig" | "xd" => .Design
+        "pdf" | "doc" | "docx" | "odt" | "pages" | "xls" | "xlsx" | "xlsm" | "ods" | "numbers" | "ppt" | "pptx" | "odp" | "xps" | "epub" | "mobi" => .Page
+        "mp4" | "mov" | "avi" | "mkv" | "webm" | "m4v" | "wmv" | "flv" | "3gp" | "mpg" | "mpeg" => .Video
+        "mp3" | "wav" | "aac" | "flac" | "ogg" | "m4a" | "aiff" | "wma" | "opus" => .Audio
+        "ttf" | "otf" | "ttc" | "woff" | "woff2" | "eot" => .Font
+        "zip" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "tar" | "dmg" | "iso" | "pkg" | "jar" | "war" | "aar" | "apk" | "ipa" => .Archive
+        "exe" | "dll" | "so" | "dylib" | "o" | "a" | "lib" | "class" | "wasm" | "pyc" | "pyd" | "node" => .Program
+        "db" | "sqlite" | "sqlite3" | "bin" => .Data
+        _ => .Text
+    }
+}
+
+/// "PDF document", "ZIP archive", "MP4 video".
+pub fn kind_words(name: str) -> str {
+    let e: str = ending(name)
+    if e.is_empty() { return "File" }
+    let up: str = e.upper()
+    match family_of(name) {
+        .Image | .Shot => "$up image"
+        .Vector => "SVG image"
+        .Design => "$up design"
+        .Page => match e {
+            "pdf" => "PDF document"
+            "xls" | "xlsx" | "xlsm" | "ods" | "numbers" => "$up spreadsheet"
+            "ppt" | "pptx" | "odp" => "$up presentation"
+            "epub" | "mobi" => "$up book"
+            _ => "$up document"
+        }
+        .Video => "$up video"
+        .Audio => "$up audio"
+        .Font => "$up font"
+        .Archive => match e {
+            "dmg" | "iso" => "$up disk image"
+            "pkg" | "jar" | "war" | "aar" | "apk" | "ipa" => "$up package"
+            _ => "$up archive"
+        }
+        .Program => "$up program"
+        .Data => "$up database"
+        .Text => "$up file"
+    }
+}
+
+/// Files that can be read as a page as well as a source: 1 Markdown, 2 HTML, 0 neither.
+pub fn rich_kind(name: str) -> u64 { match ending(name) { "md" | "markdown" | "mdx" => 1, "html" | "htm" => 2, _ => 0 } }
+
+/// Opens to be looked at rather than edited.
+pub fn looked_at(name: str) -> bool { family_of(name) != .Text || rich_kind(name) > 0 }
+
+/// One line to show: tabs as spaces, no control or hidden characters, and never too long.
+pub fn clean_line(line: str) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for c in line.chars() {
+        if n >= 200 { out.push("…"); break }
+        let k: u32 = c
+        if k == 9u32 { out.push("    "); n += 4; continue }
+        if k < 32u32 || k >= 127u32 && k < 160u32 || k >= 0x200Bu32 && k <= 0x200Fu32 || k >= 0x202Au32 && k <= 0x202Eu32 || k >= 0x2066u32 && k <= 0x2069u32 || k == 0xFEFFu32 { continue }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}
+
+/// A zero, many control characters, or many bytes that aren't text.
+pub fn not_text(head: [u8]) -> bool {
+    let odd: u64 = 0
+    for b in head {
+        if b == 0u8 { return true }
+        if (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 && b != 12u8 && b != 27u8) || b == 127u8 { odd += 1 }
+    }
+    if odd * 20 > head.len() { return true }
+    let bad: u64 = 0
+    let all: u64 = 0
+    for c in std.text.from_utf8_lossy(head).chars() { all += 1; if c == 0xFFFDu32 { bad += 1 } }
+    bad * 20 > all
+}
+
+/// The first `most` lines in the start of a file; `more` when the file goes on after it.
+pub fn words_of(head: [u8], more: bool, most: u64) -> Sight {
+    if head.is_empty() { return Sight { is: .Empty } }
+    if not_text(head) { return Sight { is: .Note, note: "Binary file · no text preview · open it in the default app" } }
+    let text: str = std.text.from_utf8_lossy(head)
+    let out: Vec<str> = []
+    let all: Vec<str> = text.split("\n")
+    // A cut may have fallen inside the last line.
+    let last: u64 = if (more || text.ends_with("\n")) && all.len() > 1 { all.len() - 1 } else { all.len() }
+    for i in 0..std.num.min(last, most) { out.push(clean_line(all[i])) }
+    Sight { is: .Words, lines: move out }
+}
+
+/// A picture of `w` by `h` in a room, as large as fits.
+pub fn fit(w: f32, h: f32, room_w: f32, room_h: f32) -> (f32, f32) {
+    if w <= 0.0 || h <= 0.0 { return (0.0, 0.0) }
+    let k: f32 = std.num.min(room_w / w, room_h / h)
+    (std.num.max(w * k, 1.0), std.num.max(h * k, 1.0))
+}
+
+/// `$$1` where copies are kept, `$$2` the file, `$$3` the longest side, `$$4` how its picture is made (`pic`, `ql`, or `no`
+/// for none), `$$5` a repository and `$$6` one of its commits, when it is the file as that commit has it.
+/// Prints the file to read and its picture, if there is one. Quick Look is given six seconds.
+pub const LOOK_SCRIPT: str = r##"d=$1; mkdir -p "$d" || exit
+find "$d" -type f -mtime +7 -delete 2>/dev/null
+f=$2
+if [ -n "$6" ]; then
+  n=${2##*/}; case $n in *.*) e=.${n##*.};; *) e=;; esac
+  f=$d/$(printf '%s' "$6:$2" | shasum | cut -c1-40)$e
+  if [ ! -f "$f" ]; then
+    if git -C "$5" show "$6:$2" > "$f.part" 2>/dev/null; then mv "$f.part" "$f"; else printf '\035\036'; exit; fi
+  fi
+fi
+o=
+if [ "$4" != no ]; then
+  o=$d/$(printf '%s' "$f|$(stat -f '%m|%z' "$f")|$3" | shasum | cut -c1-40).png
+  if [ ! -s "$o" ] && [ ! -f "$o.none" ]; then
+    if [ "$4" = pic ]; then
+      s=$(sips -g pixelWidth -g pixelHeight "$f" 2>/dev/null | awk '/pixel/ { if ($2 + 0 > m) m = $2 + 0 } END { print m + 0 }')
+      if [ "$s" -gt "$3" ]; then sips -Z "$3" -s format png "$f" --out "$o" >/dev/null 2>&1; else sips -s format png "$f" --out "$o" >/dev/null 2>&1; fi
+    elif t=$(mktemp -d "$d/ql.XXXXXX"); then
+      qlmanage -t -s "$3" -o "$t" "$f" >/dev/null 2>&1 & p=$!; k=0
+      while kill -0 $p 2>/dev/null && [ $k -lt 120 ]; do sleep 0.05; k=$((k + 1)); done
+      kill -9 $p 2>/dev/null; wait $p 2>/dev/null
+      for x in "$t"/*.png; do [ -s "$x" ] && mv "$x" "$o"; done
+      rmdir "$t" 2>/dev/null
+    fi
+    [ -s "$o" ] || : > "$o.none"
+  fi
+  [ -s "$o" ] || o=
+fi
+printf '%s\035%s\036' "$f" "$o""##
+
+/// A page of HTML as Markdown, close enough to be read: headings, lists, tables, quotes, code and what is bold.
+pub fn from_html(text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let n: u64 = text.len()
+    let code: bool = false
+    let cells: bool = false
+    let deep: u64 = 0
+    // The number the next item of each open list has; 0 when they aren't numbered.
+    let ones: Vec<u64> = []
+    while at < n {
+        let a: u64 = std.text.find_sub_in(text, at, n, "<") ?? n
+        if a > at {
+            let bit: str = text[at..a].clone()
+            if code { out.push(plain_marks(bit)) }
+            else {
+                let words: str = std.text.join(bit.split_whitespace(), " ")
+                let open: bool = out.is_empty() || out.ends_with("\n") || out.ends_with(" ")
+                if words.is_empty() { if !open { out.push(" ") } }
+                else {
+                    if !open && (bit.starts_with(" ") || bit.starts_with("\n") || bit.starts_with("\t")) { out.push(" ") }
+                    out.push(plain_marks(words))
+                    if bit.ends_with(" ") || bit.ends_with("\n") { out.push(" ") }
+                }
+            }
+        }
+        if a >= n { break }
+        if text[a..n].starts_with("<!--") { at = match std.text.find_sub_in(text, a, n, "-->") { .Some(k) => k + 3, .None => n }; continue }
+        let b: u64 = std.text.find_sub_in(text, a, n, ">") ?? n
+        let inner: str = text[(a + 1u64)..b].lower()
+        at = std.num.min(b + 1, n)
+        let shut: bool = inner.starts_with("/")
+        let words: Vec<str> = std.text.replace(std.text.replace(inner, "/", " "), "\n", " ").trim().split(" ")
+        let tag: str = words[0].clone()
+        match tag {
+            "script" | "style" | "head" | "svg" | "template" | "noscript" => if !shut && !inner.ends_with("/") {
+                // Nothing in these is read; the end may be written either way.
+                let end: Option<u64> = std.text.find_sub_in(text, at, n, "</$tag")
+                if end is .None { end = std.text.find_sub_in(text, at, n, "</${tag.upper()}") }
+                at = match end { .Some(k) => match std.text.find_sub_in(text, k, n, ">") { .Some(e) => e + 1, .None => n }, .None => n }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                out.push("\n\n")
+                if !shut { out.push("${std.text.repeat("#", std.num.parse_u64(tag[1u64..2u64]) ?? 1)} ") }
+            }
+            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "table" | "form" | "figure" | "dl" | "dd" | "dt" => if !cells && !out.ends_with("- ") { out.push("\n\n") }
+            "img" => {
+                let src: str = attr_of(text[(a + 1u64)..b], "src")
+                let alt: str = attr_of(text[(a + 1u64)..b], "alt")
+                if cells { out.push(alt) } else { out.push("\n\n![$alt]($src)\n\n") }
+            }
+            "br" => out.push(if cells { " " } else { "\n" })
+            "hr" => out.push("\n\n---\n\n")
+            "ul" | "ol" => if shut {
+                if !ones.is_empty() { let _ = ones.try_remove(ones.len() - 1) }
+                deep = deep.saturating_sub(1)
+                if deep == 0 { out.push("\n\n") }
+            } else { ones.push(if tag == "ol" { 1 } else { 0 }); deep += 1; out.push("\n") }
+            "li" => if !shut {
+                out.push("\n${std.text.repeat("  ", std.num.max(deep, 1) - 1)}")
+                let last: u64 = ones.len()
+                let k: u64 = if last == 0 { 0 } else { ones[last - 1] }
+                if k > 0 { out.push("$k. "); ones[last - 1] = k + 1 } else { out.push("- ") }
+            }
+            "blockquote" => out.push(if shut { "\n\n" } else { "\n\n> " })
+            "pre" => { code = !shut; out.push(if shut { "\n```\n\n" } else { "\n\n```\n" }) }
+            "code" | "kbd" | "samp" => if !code { out.push("`") }
+            "b" | "strong" => if !code { out.push("**") }
+            "tr" => { cells = !shut; out.push(if shut { "\n" } else { "\n|" }) }
+            "td" | "th" => if shut { out.push("|") }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The signs HTML spells out.
+priv fn plain_marks(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let out: str = text.clone()
+    for k in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&nbsp;", " "), ("&copy;", "©"), ("&mdash;", "—"), ("&ndash;", "–"), ("&hellip;", "…"), ("&rarr;", "→"), ("&larr;", "←"), ("&middot;", "·"), ("&amp;", "&")] { out = std.text.replace(out, k.0, k.1) }
+    out
+}
+
+/// What stands behind `name=` in a tag.
+priv fn attr_of(tag: str, name: str) -> str {
+    let low: str = tag.lower()
+    let .Some(a) = std.text.find_sub_in(low, 0, low.len(), " $name=") else { return "" }
+    let from: u64 = a + name.len() + 2
+    if from >= tag.len() || low.len() != tag.len() { return "" }
+    let mark: str = if tag[from..tag.len()].starts_with("\"") { "\"" } else if tag[from..tag.len()].starts_with("'") { "'" } else { " " }
+    let at: u64 = if mark == " " { from } else { from + 1 }
+    let end: u64 = std.text.find_sub_in(tag, at, tag.len(), mark) ?? tag.len()
+    plain_marks(tag[at..end].clone())
+}
+
+/// HTML that stands in a Markdown file as what it means; code stays as it is.
+priv fn without_tags(text: str) -> str {
+    if !text.contains("<") { return text.clone() }
+    let out: Vec<str> = []
+    let fence: bool = false
+    for line in text.split("\n") {
+        let t: str = line.trim()
+        if t.starts_with("```") { fence = !fence }
+        if !fence && (t.starts_with("<") && !t.starts_with("<http") || t.contains("<br") || t.contains("<img ")) { out.push(from_html(line)) } else { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// A picture that has a line to itself, in a form no other text has.
+priv fn lone_pictures(text: str) -> str {
+    if !text.contains("![") { return text.clone() }
+    let out: Vec<str> = []
+    let fence: bool = false
+    for line in text.split("\n") {
+        let t: str = line.trim()
+        if t.starts_with("```") { fence = !fence }
+        // One that is also a link: what it leads to is left out.
+        if t.starts_with("[![") { if std.text.find_sub_in(t, 0, t.len(), ")](") is .Some(k) { t = t[1u64..(k + 1u64)].clone() } }
+        let mid: Option<u64> = std.text.find_sub_in(t, 0, t.len(), "](")
+        if !fence && t.starts_with("![") && t.ends_with(")") && std.text.find_sub_in(t, 0, t.len(), ")") == .Some(t.len() - 1) && mid is .Some(k) {
+            out.push("\n!\x02${t[(k + 2u64)..(t.len() - 1u64)].trim().split(" ")[0]}\x02${t[2u64..k]}\n")
+        } else { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The page a file is read as. Its own pictures are named by their full path; ones from elsewhere are only words.
+pub fn page_of(name: str, text: str) -> Vec<Block> {
+    let list = blocks_of(lone_pictures(if rich_kind(name) == 2 { from_html(text) } else { without_tags(without_front(text)) }))
+    let out: Vec<Block> = []
+    let pics: u64 = 0
+    for b in move list {
+        let word: str = if b.shape == .Para && b.runs.len() == 1 { b.runs[0].text.trim() } else { "" }
+        // The name is left of what was "![name](address)".
+        if !word.starts_with("!\x02") { out.push(move b); continue }
+        let part: Vec<str> = word[2u64..word.len()].clone().split("\x02")
+        let src: str = part[0].split("#")[0].split("?")[0].clone()
+        let alt: str = if part.len() > 1 { part[1].clone() } else { "" }
+        if src.is_empty() || src.contains("://") || src.starts_with("data:") || family_of(src) != .Image && family_of(src) != .Vector || pics >= PAGE_PICS { if !alt.is_empty() { out.push(Block { shape: .Para, runs: [Run { text: alt, face: .Plain }] }) }; continue }
+        pics += 1
+        out.push(Block { shape: .Pic, mark: joined(parent_of(name), src), runs: [Run { text: alt, face: .Plain }] })
+    }
+    out
+}
+
+/// Markdown without the settings some files begin with.
+priv fn without_front(text: str) -> str {
+    if !text.starts_with("---\n") { return text.clone() }
+    match std.text.find_sub_in(text, 4, text.len(), "\n---\n") { .Some(k) => text[(k + 5u64)..text.len()].clone(), .None => text.clone() }
+}

@@ -1,0 +1,341 @@
+/// What the agents cost and how much of their plans is left: the sums, the pace through a limit's window and the saved
+/// accounts, by the same rules as the Rust Parcel's. The logs themselves are counted by the other Parcel.
+namespace parcel
+
+/// What one agent cost in one folder on one day (days since 1970).
+@derive(Copy) pub struct Cell { day: i64, folder: u64, tool: u64, cost: f64 }
+
+pub struct Spent { folders: Vec<str> = [], tools: Vec<str> = [], cells: Vec<Cell> = [], sessions: Map<str, f64> = Map.new() }
+
+/// The spend the other Parcel worked out, from its `usage-cache.json`.
+pub fn parse_spent(text: str) -> Spent {
+    let out = Spent {}
+    let at: Map<str, u64> = Map.new()
+    let seen: Map<str, u64> = Map.new()
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return out }
+    for part in ["files", "kept"] {
+        let .Some(files) = root.get_view(part) else { continue }
+        let .Object { values: logs, .. } = files else { continue }
+        for f in 0..logs.len() {
+            let said: str = word_at(logs[f], "tool")
+            let name: str = if said.is_empty() { "Claude Code" } else { said }
+            let tool: u64 = out.tools.len()
+            for t in 0..out.tools.len() { if out.tools[t] == name { tool = t } }
+            if tool == out.tools.len() { out.tools.push(name) }
+            if logs[f].get_view("sessions") is .Some(s) {
+                if s is .Object { keys: ids, values: much } { for i in 0..ids.len() { out.sessions.insert(ids[i].clone(), (out.sessions.lookup(ids[i]) ?? 0.0) + (much[i].as_f64() ?? 0.0)) } }
+            }
+            let .Some(days) = logs[f].get_view("days") else { continue }
+            let .Object { keys: names, values: sums } = days else { continue }
+            for d in 0..names.len() {
+                let .Some(day) = day_number(names[d]) else { continue }
+                let .Object { keys: folders, values: much } = sums[d] else { continue }
+                for c in 0..folders.len() {
+                    let k: u64 = at.lookup(folders[c]) ?? out.folders.len()
+                    if k == out.folders.len() { at.insert(folders[c].clone(), k); out.folders.push(folders[c].clone()) }
+                    let cost: f64 = much[c].as_f64() ?? 0.0
+                    let key: str = "$day/$k/$tool"
+                    match seen.lookup(key) {
+                        .Some(i) => out.cells[i].cost += cost
+                        .None => { seen.insert(key, out.cells.len()); out.cells.push(Cell { day, folder: k, tool, cost }) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn in_root(folder: str, root: str) -> bool { root.is_empty() || folder == root || folder.starts_with("$root/") }
+
+/// Which of the folders are `root` or in it; all of them when it is empty.
+pub fn Spent.under(s: Spent, root: str) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for f in s.folders { out.push(in_root(f, root)) }
+    out
+}
+
+/// Everything a project ever cost.
+pub fn Spent.total(s: Spent, root: str) -> f64 {
+    let mine = s.under(root)
+    let sum: f64 = 0.0
+    for c in s.cells { if mine[c.folder] { sum += c.cost } }
+    sum
+}
+
+/// What each agent cost there, the most first; the ones that cost nothing are left out.
+pub fn Spent.by_tool(s: Spent, root: str) -> Vec<(str, f64)> {
+    let mine = s.under(root)
+    let sums: Vec<f64> = []
+    for _t in s.tools { sums.push(0.0) }
+    for c in s.cells { if mine[c.folder] { sums[c.tool] += c.cost } }
+    let out: Vec<(str, f64)> = []
+    for t in 0..s.tools.len() { if sums[t] >= 0.01 { out.push((s.tools[t].clone(), sums[t])) } }
+    out.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    out
+}
+
+/// What each of the last `n` days cost, the oldest first and `today` last.
+pub fn Spent.daily(s: Spent, n: u64, root: str, today: i64) -> Vec<f64> {
+    let mine = s.under(root)
+    let out: Vec<f64> = []
+    for _i in 0..n { out.push(0.0) }
+    let first: i64 = today + 1 - n.to_i64()
+    for c in s.cells { if mine[c.folder] && c.day >= first && c.day <= today { out[(c.day - first).to_u64()] += c.cost } }
+    out
+}
+
+/// How many days a range covers: 0 a week, 1 thirty, 2 ninety, 3 since the first day anything was spent, a week at least and a year at most.
+pub fn Spent.reach(s: Spent, range: u64, today: i64) -> u64 {
+    if range == 0 { return 7 }
+    if range == 1 { return 30 }
+    if range == 2 { return 90 }
+    if s.cells.is_empty() { return 30 }
+    let first: i64 = today
+    for c in s.cells { first = std.num.min(first, c.day) }
+    std.num.clamp(today - first + 1, 7, 365).to_u64()
+}
+
+/// What each project cost in the last `n` days, the most first; `at` holds a project's folders (its worktrees too), each with
+/// the project's number. A folder counts for the one that holds it most closely. The rest comes back as the second.
+pub fn Spent.by_project(s: Spent, n: u64, today: i64, at: Vec<(str, u64)>, count: u64) -> (Vec<(u64, f64)>, f64) {
+    let owner: Vec<u64> = []
+    for f in s.folders {
+        let (best, long): (u64, u64) = (count, 0)
+        for r in at { if !r.0.is_empty() && r.0.len() >= long && in_root(f, r.0) { best = r.1; long = r.0.len() } }
+        owner.push(best)
+    }
+    let sums: Vec<f64> = []
+    for _i in 0..(count + 1) { sums.push(0.0) }
+    let first: i64 = today + 1 - n.to_i64()
+    for c in s.cells { if c.day >= first && c.day <= today { sums[owner[c.folder]] += c.cost } }
+    let out: Vec<(u64, f64)> = []
+    for i in 0..count { if sums[i] >= 0.01 { out.push((i, sums[i])) } }
+    out.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    (out, sums[count])
+}
+
+priv const MONTH_NAMES: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv const WEEK_NAMES: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+
+/// "Oct 5".
+pub fn day_short(day: i64) -> str {
+    let f = day_of(day * 86400).split("-")
+    let mo: u64 = std.num.parse_u64(f[1]) ?? 1
+    "${MONTH_NAMES[std.num.clamp(mo, 1, 12) - 1]} ${std.num.parse_u64(f[2]) ?? 0}"
+}
+
+pub fn week_day(day: i64) -> str { WEEK_NAMES[(((day % 7) + 7) % 7).to_u64()].clone() }
+
+/// "6:10 PM" today, else "Sun 3 AM", in the time zone `off` seconds east.
+pub fn clock_at(at: i64, now: i64, off: i64) -> str {
+    let local: i64 = at + off
+    let day: i64 = local / 86400
+    let h: i64 = local % 86400 / 3600
+    let mi: i64 = local / 60 % 60
+    let today: bool = day == (now + off) / 86400
+    let h12: i64 = if h % 12 == 0 { 12 } else { h % 12 }
+    let half: str = if h < 12 { "AM" } else { "PM" }
+    let time: str = if mi == 0 && !today { "$h12 $half" } else { "$h12:${if mi < 10 { "0" } else { "" }}$mi $half" }
+    if today { time } else { "${week_day(day)} $time" }
+}
+
+/// "in 4h 18m", "in 1d 13h", "in 12m".
+pub fn in_time(at: i64, now: i64) -> str {
+    let m: i64 = std.num.max(at - now, 0) / 60
+    if m >= 1440 { "in ${m / 1440}d ${m / 60 % 24}h" } else if m >= 60 { "in ${m / 60}h ${m % 60}m" } else { "in ${m}m" }
+}
+
+/// "just now", "12 min ago", "5 h ago", "3 days ago".
+pub fn ago_at(at: i64, now: i64) -> str {
+    let m: i64 = std.num.max(now - at, 0) / 60
+    if m < 1 { "just now" } else if m < 60 { "$m min ago" } else if m < 2880 { "${m / 60} h ago" } else { "${m / 1440} days ago" }
+}
+
+/// "38%" and the like, without the sign.
+pub fn percent_of(v: f64) -> u64 { (std.num.max(v, 0.0) + 0.5).to_u64() }
+
+pub fn Limit.left(l: Limit, now: i64) -> f64 { if l.resets > 0 && l.resets <= now { 100.0 } else { std.num.clamp(100.0 - l.used, 0.0, 100.0) } }
+
+/// Where a limit stands against an even pace: the share of its window gone by, the points used beyond that (below zero: ahead),
+/// and when it would run out at the rate so far; 0 when it lasts until it starts over.
+@derive(Copy) pub struct Pace { elapsed: f64, over: f64, runs_out: i64 }
+
+pub fn Limit.pace(l: Limit, now: i64) -> Option<Pace> {
+    if l.resets <= now || l.window <= 0 { return .None }
+    let start: i64 = l.resets - l.window
+    let gone: f64 = std.num.max(now - start, 1).to_f64()
+    let elapsed: f64 = std.num.clamp(gone / l.window.to_f64(), 0.0, 1.0)
+    let used: f64 = std.num.clamp(l.used, 0.0, 100.0)
+    let rate: f64 = used / gone
+    let ends: i64 = if rate > 0.0 { start + std.num.min(100.0 / rate, 4000000000.0).to_i64() } else { l.resets }
+    .Some(Pace { elapsed, over: used - elapsed * 100.0, runs_out: if ends < l.resets { ends } else { 0 } })
+}
+
+/// The one closest to running out.
+pub fn binding(list: Vec<Limit>, now: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i].resets > 0 && list[i].resets <= now { continue }
+        match best { .Some(b) => if list[i].used >= list[b].used { best = .Some(i) }, .None => best = .Some(i) }
+    }
+    best
+}
+
+/// How much of an account's limits is used, below zero where nobody said; when they start over, 0 when unknown.
+@derive(Copy, Eq) pub struct Quota { five: f64 = -1.0, five_at: i64 = 0, week: f64 = -1.0, week_at: i64 = 0, free: u64 = 0 }
+
+/// As it stands now: a window that started over since it was read (`as_of`, 0 for just now) counts as unused.
+pub fn Quota.aged(q: Quota, as_of: i64, now: i64) -> Quota {
+    let out: Quota = q
+    if q.five >= 0.0 && (q.five_at > 0 && q.five_at <= now || q.five_at == 0 && as_of > 0 && now - as_of >= 18000) { out.five = 0.0 }
+    if q.week >= 0.0 && (q.week_at > 0 && q.week_at <= now || q.week_at == 0 && as_of > 0 && now - as_of >= 604800) { out.week = 0.0 }
+    out
+}
+
+pub fn Quota.limits(q: Quota) -> Vec<Limit> {
+    let out: Vec<Limit> = []
+    if q.five >= 0.0 { out.push(Limit { label: "5-hour", used: q.five, resets: q.five_at, window: 18000 }) }
+    if q.week >= 0.0 { out.push(Limit { label: "Weekly", used: q.week, resets: q.week_at, window: 604800 }) }
+    out
+}
+
+/// A login that was saved. `refused`: the provider doesn't take it; `why` in its own words.
+pub struct Login { profile: str, account: str, active: bool = false, quota: Option<Quota> = Option.None, as_of: i64 = 0, needs_login: bool = false, why: str = "" }
+
+/// One agent's accounts, as `aisw` tells them.
+pub struct Accounts { tool: str, account: str = "", quota: Option<Quota> = Option.None, saved: Vec<Login> = [] }
+
+priv fn pair_at(s: str, from: u64) -> i64 { (std.num.parse_u64(s[from..(from + 2u64)]) ?? 0).to_i64() }
+
+/// Seconds since 1970 for "2026-11-03T15:00:00.123+00:00" or "…Z"; 0 when it isn't one.
+pub fn moment(s: str) -> i64 {
+    if s.len() < 19 { return 0 }
+    let .Some(day) = day_number(s[0u64..10u64]) else { return 0 }
+    let at: i64 = day * 86400 + pair_at(s, 11) * 3600 + pair_at(s, 14) * 60 + pair_at(s, 17)
+    let n: u64 = s.len()
+    if n >= 25 && s[(n - 3)..(n - 2)] == ":" {
+        let way: str = s[(n - 6)..(n - 5)]
+        let off: i64 = pair_at(s, n - 5) * 3600 + pair_at(s, n - 2) * 60
+        if way == "+" { at -= off } else if way == "-" { at += off }
+    }
+    at
+}
+
+priv fn quota_of(v: std.json.Value) -> Option<Quota> {
+    let .Some(u) = v.get_view("usage") else { return .None }
+    quota_in(u)
+}
+
+priv fn much_at(u: std.json.Value, key: str) -> f64 { match u.get_view(key) { .Some(n) => n.as_f64() ?? -1.0, .None => -1.0 } }
+
+priv fn quota_in(u: std.json.Value) -> Option<Quota> {
+    let q = Quota { five: much_at(u, "five_hour_percent"), week: much_at(u, "week_percent"), five_at: moment(word_at(u, "five_hour_resets_at")), week_at: moment(word_at(u, "week_resets_at")), free: std.num.max(much_at(u, "reset_credits"), 0.0).to_u64() }
+    // The other Parcel keeps the week's start as a number.
+    if q.week_at == 0 { q.week_at = std.num.max(much_at(u, "week_resets"), 0.0).to_i64() }
+    if q.five < 0.0 && q.week < 0.0 { .None } else { .Some(q) }
+}
+
+/// What `aisw status --json` says; the agents without a saved login are left out.
+pub fn parse_accounts(text: str) -> Vec<Accounts> {
+    let out: Vec<Accounts> = []
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return out }
+    for i in 0..root.len() {
+        let .Some(t) = root.at_view(i) else { continue }
+        let a = Accounts { tool: word_at(t, "tool"), account: word_at(t, "account"), quota: quota_of(t) }
+        if t.get_view("saved") is .Some(list) {
+            for k in 0..list.len() {
+                let .Some(s) = list.at_view(k) else { continue }
+                a.saved.push(Login { profile: word_at(s, "profile"), account: word_at(s, "account"), active: yes_at(s, "active"), quota: quota_of(s), needs_login: yes_at(s, "needs_login"), why: word_at(s, "problem") })
+            }
+        }
+        if !a.saved.is_empty() { out.push(move a) }
+    }
+    out
+}
+
+/// The limits the other Parcel last knew of each account, by "tool|account", and when it read them.
+pub fn parse_remembered(text: str) -> Vec<(str, Quota, i64)> {
+    let out: Vec<(str, Quota, i64)> = []
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return out }
+    let .Some(list) = root.get_view("account_limits") else { return out }
+    let .Object { keys, values } = list else { return out }
+    for i in 0..keys.len() {
+        let .Some(u) = values[i].at_view(0) else { continue }
+        let at: i64 = match values[i].at_view(1) { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+        if quota_in(u) is .Some(q) { out.push((keys[i].clone(), q, at)) }
+    }
+    out
+}
+
+/// How the limits moved, by "tool|limit": when, and the share used.
+pub fn parse_history(text: str) -> Map<str, Vec<(i64, f64)>> {
+    let out: Map<str, Vec<(i64, f64)>> = Map.new()
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return out }
+    let .Some(all) = root.get_view("samples") else { return out }
+    let .Object { keys, values } = all else { return out }
+    for i in 0..keys.len() {
+        let list: Vec<(i64, f64)> = []
+        for k in 0..values[i].len() {
+            let .Some(s) = values[i].at_view(k) else { continue }
+            let (t, v) = (s.at_view(0), s.at_view(1))
+            if t is .Some(a) { if v is .Some(b) { list.push((a.as_i64() ?? 0, b.as_f64() ?? 0.0)) } }
+        }
+        out.insert(keys[i].clone(), move list)
+    }
+    out
+}
+
+/// The line of what was left through a limit's window, from 0 to 1 across and in percent: one point for each step across,
+/// so a week of samples isn't more lines than there is room for. The last is now.
+pub fn pace_line(samples: Vec<(i64, f64)>, l: Limit, now: i64) -> Vec<(f64, f64)> {
+    let start: i64 = l.resets - l.window
+    let out: Vec<(f64, f64)> = []
+    let step: i64 = -1
+    for s in samples {
+        if s.0 < start || s.0 >= now { continue }
+        let x: f64 = (s.0 - start).to_f64() / l.window.to_f64()
+        let left: f64 = 100.0 - std.num.clamp(s.1, 0.0, 100.0)
+        let at: i64 = (x * 56.0).to_i64()
+        if at == step { let last: u64 = out.len() - 1; out[last] = (x, left) } else { out.push((x, left)); step = at }
+    }
+    out.push((std.num.clamp((now - start).to_f64() / l.window.to_f64(), 0.0, 1.0), 100.0 - std.num.clamp(l.used, 0.0, 100.0)))
+    out
+}
+
+priv fn room_in(q: Quota) -> f64 { std.num.min(100.0 - std.num.max(q.five, 0.0), 100.0 - std.num.max(q.week, 0.0)) }
+
+/// The saved login to move to when the one in use is near its limit (its 5 hours at 90 %, its week at 95 %): the one with the
+/// most left, when that is clearly more. One never seen counts as half left; one the provider refuses can't take over.
+pub fn near_limit(a: Accounts, now: i64) -> bool {
+    match a.quota { .Some(q) => { let u: Quota = q.aged(0, now); u.five >= 90.0 || u.week >= 95.0 }, .None => false }
+}
+
+/// Nothing at all is left of one of its windows.
+pub fn used_up(a: Accounts, now: i64) -> bool {
+    match a.quota { .Some(q) => room_in(q.aged(0, now)) < 0.5, .None => false }
+}
+
+pub fn next_login(a: Accounts, now: i64) -> Option<(str, f64)> {
+    let .Some(raw) = a.quota else { return .None }
+    if a.saved.len() < 2 || !near_limit(a, now) { return .None }
+    let best: Option<(str, f64)> = .None
+    for s in a.saved {
+        if s.active || s.account == a.account || s.needs_login || !s.why.is_empty() { continue }
+        let left: f64 = match s.quota { .Some(q) => room_in(q.aged(s.as_of, now)), .None => 50.0 }
+        let more: bool = match best { .Some(b) => left >= b.1, .None => true }
+        if more { best = .Some((s.profile.clone(), left)) }
+    }
+    if best is .Some(b) { if b.1 >= room_in(raw.aged(0, now)) + 10.0 { return .Some(b) } }
+    .None
+}
+
+/// A name that is safe to give to a command.
+pub fn login_name(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 95 || b == 46) { return false }
+    }
+    true
+}

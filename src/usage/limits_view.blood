@@ -1,0 +1,355 @@
+/// The panel's Limits: how much of an agent's plan is left, the pace through its window, and the saved accounts.
+namespace parcel
+
+priv const LIMITS_W: f32 = 308.0
+
+priv fn limit_note(mut v: ui.View<Msg>, p: Palette, key: str, text: str) {
+    v.row(key, ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text_box("t", text, .Fill, .Hug, prose(mut v, p.muted, 11.5, ui.FACE_REGULAR, 16.0)) }
+}
+
+priv fn draw_limits(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let s = m.spend
+    let plans = m.plans()
+    let pick: u64 = 0
+    for i in 0..plans.len() { if s.provider == 1 && plans[i].0 == "codex" { pick = i } }
+    let (key, name, list) = plans[pick].clone()
+    let grow: f32 = s.grown(m.now_ns)
+    v.col("limits", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            let several: bool = plans.len() > 1
+            v.row("who", ui.Box { w: .Hug, h: fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 7.0, hover_bg: if several { .Some(peek_soft(p)) } else { .None } }) }) { mut v =>
+                if several { v.on_click(.Spend(.Page(3))); v.describe_label("Accounts") }
+                agent_icon(m, mut v, "i", kind_named(key), 15.0)
+                say_line(mut v, "n", name, p.text, 13.5, ui.FACE_BOLD)
+                if several { lucide(m, mut v, "c", "chevron-down", 12.0, 12.0, "f") }
+            }
+            if several { hint(mut v, "Accounts", 0) }
+            v.space()
+            if !list.is_empty() { tracked(mut v, p, "view", 11.0, peek_soft(p), ["Now", "Pace"], if s.chart { 1 } else { 0 }, { i => .Spend(.Chart(i)) }) }
+        }
+        let known: bool = false
+        for a in s.accounts { if a.tool == key { known = true; draw_saved(m, p, mut v, a) } }
+        if key == "claude" {
+            limit_note(mut v, p, "note", if known { "Limits come from aisw. Parcel never uses Claude Code's sign-in. Spend comes from Claude Code's own logs." } else { "Claude's plan limits aren't shown: Parcel never uses Claude Code's sign-in. Spend comes from Claude Code's own logs." })
+            return
+        }
+        if list.is_empty() { limit_note(mut v, p, "note", "No limits reported for this account."); return }
+        let bind = binding(list, m.clock)
+        if bind is .Some(b) {
+            let l = list[b].clone()
+            let left: f64 = l.left(m.clock)
+            let chart: bool = s.chart && l.pace(m.clock) is .Some(_)
+            if !chart { v.row("mid", ui.Box { justify: .Center }) { mut v => draw_gauge(m, p, mut v, l, grow) } }
+            v.col("how", ui.Box { gap: 2.0, align: if chart { .Start } else { .Center }, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                if chart { v.row("big", ui.Box { w: .Hug, gap: 8.0, align: .End }) { mut v => say_line(mut v, "p", "${percent_of(left)}%", p.text, 23.0, ui.FACE_BOLD); v.row("l", ui.Box { w: .Hug, pad: ui.Insets { bottom: 4.0 } }) { mut v => say_line(mut v, "t", "${l.label} left", p.muted, 13.0, ui.FACE_REGULAR) } } }
+                if l.pace(m.clock) is .Some(pc) {
+                    v.row("pace", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let text: str = if pc.over > 2.0 { "${percent_of(pc.over)}% behind pace" } else if pc.over < -2.0 { "${percent_of(0.0 - pc.over)}% ahead of pace" } else { "On pace" }
+                        say_line(mut v, "a", text, if pc.over > 2.0 { p.warning } else { p.muted }, 12.0, ui.FACE_REGULAR)
+                        if pc.runs_out > 0 { say_line(mut v, "b", "Runs out ${clock_at(pc.runs_out, m.clock, s.off)}", p.muted, 12.0, ui.FACE_REGULAR) }
+                    }
+                }
+            }
+            if chart { draw_pace(m, p, mut v, key, l, grow) }
+        }
+        for i in 0..list.len() { limit_row(m, p, mut v, i, list[i], bind == .Some(i), grow) }
+        rule(mut v, p, "rule", 8.0)
+        v.col("more", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("fold", ui.Box { h: fixed(30.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(peek_soft(p)) }) }) { mut v =>
+                v.on_click(.Spend(.Details))
+                v.describe_label("Usage details")
+                fill_line(mut v, "t", "Usage details", p.text, 12.5, ui.FACE_REGULAR)
+                lucide(m, mut v, "i", if s.details { "chevron-down" } else { "chevron-right" }, 13.0, 13.0, "f")
+            }
+            if s.details {
+                let runs: i64 = 0
+                if bind is .Some(b) { if list[b].pace(m.clock) is .Some(pc) { runs = pc.runs_out } }
+                v.row("say", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v => fill_line(mut v, "t", if runs > 0 { "At this pace, it may run out ${clock_at(runs, m.clock, s.off)}" } else { "At this pace, it lasts until it resets" }, p.text, 12.5, ui.FACE_MEDIUM) }
+                limit_note(mut v, p, "a", "An estimate from your average use since this window began. It moves as your use changes; the reset time doesn't.")
+                limit_note(mut v, p, "b", "Limits and reset times come from $name. A limit shows only when it's reported for this account.")
+            }
+        }
+    }
+}
+
+/// One limit: its name, what is left, a bar with a tick where an even pace would be, and when it starts over.
+priv fn limit_row(m: Model, p: Palette, mut v: ui.View<Msg>, i: u64, l: Limit, bound: bool, grow: f32) {
+    let left: f64 = l.left(m.clock)
+    let color: ui.Color = left_color(p, left)
+    let tick: f64 = match l.pace(m.clock) { .Some(pc) => 1.0 - pc.elapsed, .None => -1.0 }
+    v.col_ix(i, ui.Box { gap: 4.0, pad: ui.Insets.xy(8.0, 6.0), style: v.style(ui.Style { radius: 8.0, bg: if bound && left <= 45.0 { .Some(ui.Color.over_srgb(p.peek, color, 0.10)) } else { .None } }) }) { mut v =>
+        v.row("a", ui.Box { align: .Center }) { mut v => fill_line(mut v, "n", l.label, p.text, 12.5, ui.FACE_REGULAR); say_line(mut v, "l", "${percent_of(left)}% left", if left > 45.0 { p.text } else { color }, 12.5, ui.FACE_BOLD) }
+        meter(mut v, p, "b", LIMITS_W - 16.0, 4.0, left / 100.0 * grow.to_f64(), color, tick)
+        if l.resets > m.clock { v.row("c", ui.Box { align: .Center }) { mut v => fill_line(mut v, "r", "Resets ${clock_at(l.resets, m.clock, m.spend.off)}", p.faint, 11.0, ui.FACE_REGULAR); say_line(mut v, "i", in_time(l.resets, m.clock), p.faint, 11.0, ui.FACE_REGULAR) } }
+    }
+}
+
+/// What is left as half a ring, filled from the left, with a tick where an even pace would be.
+priv fn draw_gauge(m: Model, p: Palette, mut v: ui.View<Msg>, l: Limit, grow: f32) {
+    let left: f32 = l.left(m.clock).to_f32() * grow
+    let color: ui.Color = left_color(p, left.to_f64())
+    let tick: f32 = match l.pace(m.clock) { .Some(pc) => (1.0 - pc.elapsed).to_f32(), .None => -1.0 }
+    let (track, mark): (ui.Color, ui.Color) = (peek_strong(p), p.muted)
+    v.stack("gauge", ui.Box { w: fixed(196.0), h: fixed(108.0) }) { mut v =>
+        v.canvas_static("ring", ui.Size { w: 196.0, h: 108.0 }) { mut c =>
+            let r: f32 = 98.0 - 3.5 - 1.0
+            let o = ui.canvas.Pt.new(c.bounds.x + 98.0, c.bounds.y + 108.0 - 4.5)
+            let pi: f32 = std.f32.PI
+            c.arc(o, r, pi, pi * 2.0, ui.canvas.StrokeStyle { width: 7.0, ink: track })
+            if left > 0.5 { c.arc(o, r, pi, pi + pi * left / 100.0, ui.canvas.StrokeStyle { width: 7.0, ink: color }) }
+            if tick >= 0.0 {
+                let a = ui.canvas.Pt.rotate(ui.canvas.Pt.new(o.x - (r - 6.5), o.y), o, pi * tick)
+                let b = ui.canvas.Pt.rotate(ui.canvas.Pt.new(o.x - (r + 6.5), o.y), o, pi * tick)
+                c.line(a, b, ui.canvas.StrokeStyle { width: 1.5, ink: mark })
+            }
+        }
+        v.col("in", ui.Box { w: fixed(196.0), h: fixed(108.0), align: .Center, justify: .End, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
+            say_line(mut v, "p", "${percent_of(left.to_f64())}%", p.text, 31.0, ui.FACE_BOLD)
+            say_line(mut v, "l", "${l.label} left", p.muted, 11.5, ui.FACE_REGULAR)
+        }
+    }
+}
+
+/// A dashed line, dash by dash.
+priv fn dashes(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, on: f32, off: f32, st: ui.canvas.StrokeStyle) {
+    let far: f32 = a.dist(b)
+    if far < 0.5 { return }
+    let at: f32 = 0.0
+    while at < far {
+        let (k, e): (f32, f32) = (at / far, std.num.min(at + on, far) / far)
+        c.line(ui.canvas.Pt.new(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k), ui.canvas.Pt.new(a.x + (b.x - a.x) * e, a.y + (b.y - a.y) * e), st)
+        at += on + off
+    }
+}
+
+priv struct PaceLook { grid: Vec<f32>, line: Vec<(f32, f32)>, first: (f32, f32), end: (f32, f32), out: bool, color: ui.Color, faint: ui.Color, ground: ui.Color, cut: f32, done: bool }
+
+/// Where a point of the chart (0 to 1 across, percent up) lies.
+priv fn pace_at(b: ui.Rect, q: (f32, f32)) -> ui.canvas.Pt { ui.canvas.Pt.new(b.x + b.w * q.0, b.y + b.h * (1.0 - q.1 / 100.0)) }
+
+priv fn paint_pace(mut c: ui.canvas.Ctx, k: PaceLook) {
+    let (x, y, w, h): (f32, f32, f32, f32) = (c.bounds.x, c.bounds.y, c.bounds.w, c.bounds.h)
+    let b: ui.Rect = c.bounds
+    // Before the first sample it is a guess: a straight line from the window's start, fainter.
+    let whole_line: Vec<(f32, f32, bool)> = []
+    if k.first.0 > 0.01 { whole_line.push((0.0, 100.0, true)) }
+    for q in k.line { whole_line.push((q.0, q.1, false)) }
+    // What is under the line first, then the grid and the even pace, then the line.
+    let last: (f32, f32) = (0.0, 100.0)
+    let lines: Vec<((f32, f32), (f32, f32), bool)> = []
+    for i in 0..whole_line.len() {
+        let q = whole_line[i]
+        if i == 0 { last = (q.0, q.1); continue }
+        if last.0 >= k.cut { break }
+        let to: (f32, f32) = (q.0, q.1)
+        if q.0 > k.cut && q.0 > last.0 { to = (k.cut, last.1 + (q.1 - last.1) * (k.cut - last.0) / (q.0 - last.0)) }
+        lines.push((last, to, whole_line[i - 1].2))
+        last = to
+    }
+    for l in lines {
+        let under: ui.Color = ui.Color.over_srgb(k.ground, k.color, if l.2 { 0.07 } else { 0.16 })
+        c.tri_solid(pace_at(b, l.0), pace_at(b, l.1), pace_at(b, (l.0.0, 0.0)), under, 0u32)
+        c.tri_solid(pace_at(b, l.1), pace_at(b, (l.1.0, 0.0)), pace_at(b, (l.0.0, 0.0)), under, 0u32)
+    }
+    for g in k.grid { c.line(ui.canvas.Pt.new(x + w * g, y), ui.canvas.Pt.new(x + w * g, y + h), ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.with_alpha(k.faint, 0.18) }) }
+    dashes(mut c, pace_at(b, (0.0, 100.0)), pace_at(b, (1.0, 0.0)), 3.0, 3.0, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.with_alpha(k.faint, 0.8) })
+    for l in lines { c.line(pace_at(b, l.0), pace_at(b, l.1), ui.canvas.StrokeStyle { width: if l.2 { 1.25 } else { 1.5 }, ink: ui.Color.with_alpha(k.color, if l.2 { 0.35 } else { 1.0 }) }) }
+    if !k.done { return }
+    dashes(mut c, pace_at(b, last), pace_at(b, k.end), 1.5, 3.0, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.with_alpha(k.color, 0.8) })
+    c.arc(pace_at(b, last), 1.75, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 3.5, ink: k.color })
+    if k.out { c.arc(pace_at(b, k.end), 3.75, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 1.5, ink: k.color }) }
+}
+
+priv fn along(l: Limit, t: i64) -> f32 { std.num.clamp((t - l.resets + l.window).to_f64() / l.window.to_f64(), 0.0, 1.0).to_f32() }
+
+/// The limit through its window: what was left as it was used, the even pace, and where this pace leads.
+priv fn draw_pace(m: Model, p: Palette, mut v: ui.View<Msg>, tool: str, l: Limit, grow: f32) {
+    let now: i64 = m.clock
+    let start: i64 = l.resets - l.window
+    let none: Vec<(i64, f64)> = []
+    let line: Vec<(f32, f32)> = []
+    for q in pace_line(m.spend.history.lookup("$tool|${l.label}") ?? none, l, now) { line.push((q.0.to_f32(), q.1.to_f32())) }
+    let here = line[line.len() - 1]
+    let color: ui.Color = left_color(p, here.1.to_f64())
+    let (end, out): ((f32, f32), bool) = ((1.0, std.num.max(here.1 - (100.0 - here.1) / std.num.max(here.0, 0.0001) * (1.0 - here.0), 0.0)), false)
+    if l.pace(now) is .Some(pc) { if pc.runs_out > 0 { end = (along(l, pc.runs_out), 0.0); out = true } }
+    // The days of a week, the hours of a shorter window.
+    let marks: Vec<(f32, str)> = []
+    let off: i64 = m.spend.off
+    if l.window >= 172800 {
+        for day in ((start + off) / 86400)..=((l.resets + off) / 86400) {
+            let t: i64 = day * 86400 - off
+            if t >= start && t <= l.resets { marks.push((along(l, t), week_day(day))) }
+        }
+    } else {
+        let t: i64 = (start + off) / 3600 * 3600 - off + 3600
+        while t < l.resets { let h: i64 = (t + off) % 86400 / 3600; marks.push((along(l, t), "${if h % 12 == 0 { 12 } else { h % 12 }}${if h < 12 { "a" } else { "p" }}")); t += 3600 }
+    }
+    let grid: Vec<f32> = []
+    for k in marks { grid.push(k.0) }
+    let guessed: bool = line[0].0 > 0.01
+    let look = PaceLook { grid, line: line.clone(), first: line[0], end, out, color, faint: p.faint, ground: p.peek, cut: here.0 * grow, done: grow >= 0.999 }
+    let wide: f32 = LIMITS_W - 16.0
+    v.col("chart", ui.Box { gap: 4.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0 } }) { mut v =>
+        v.canvas_static("c", ui.Size { w: wide, h: 104.0 }) { mut c => paint_pace(mut c, look) }
+        v.stack("marks", ui.Box { w: fixed(wide), h: fixed(14.0) }) { mut v =>
+            let every: u64 = if marks.len() > 8 { 2 } else { 1 }
+            for i in 0..marks.len() {
+                if i % every != 0 { continue }
+                let w: f32 = v.measure_text(marks[i].1, ui.Font.sized(10.5, ui.FACE_REGULAR))
+                v.row_ix(i, ui.Box { h: fixed(14.0), align: .Center, pad: ui.Insets { left: std.num.clamp(marks[i].0 * wide - w / 2.0, 0.0, wide - w) } }) { mut v => v.text("t", marks[i].1, ink(mut v, p.faint, 10.5, ui.FACE_REGULAR)) }
+            }
+        }
+        v.row("keys", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            pace_key(mut v, p, "you", "You", color, 0)
+            if guessed { pace_key(mut v, p, "est", "Estimated", ui.Color.over_srgb(p.peek, color, 0.35), 0) }
+            pace_key(mut v, p, "even", "Even pace", p.faint, 2)
+            pace_key(mut v, p, "proj", "Projection", color, 3)
+        }
+    }
+}
+
+priv fn pace_key(mut v: ui.View<Msg>, p: Palette, key: str, name: str, color: ui.Color, parts: u64) {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        if parts == 0 { v.rect("l", ui.Box { w: fixed(10.0), h: fixed(2.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(color) }) }) }
+        else { v.row("l", ui.Box { w: fixed(10.0), justify: .SpaceBetween }) { mut v => for i in 0..parts { v.row_ix(i, ui.Box { w: fixed(if parts > 2 { 1.5 } else { 3.0 }), h: fixed(1.5), style: v.style(ui.Style { bg: .Some(color) }) }) { _v => } } } }
+        say_line(mut v, "n", name, p.muted, 10.5, ui.FACE_REGULAR)
+    }
+}
+
+/// The saved logins of one agent with the limits of each. A click changes to one.
+priv fn draw_saved(m: Model, p: Palette, mut v: ui.View<Msg>, a: Accounts) {
+    let s = m.spend
+    v.row("saved", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.col("box", ui.Box { style: v.style(ui.Style { radius: 8.0, bg: .Some(peek_soft(p)), clip_children: true }) }) { mut v =>
+            for i in 0..a.saved.len() {
+                if i > 0 { rule(mut v, p, "r$i", 0.0) }
+                draw_login(m, p, mut v, a, i)
+            }
+            rule(mut v, p, "ra", 0.0)
+            let on: bool = m.prefs.on("auto_switch_accounts")
+            v.row("auto", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0), style: v.style(ui.Style { hover_bg: .Some(peek_strong(p)) }) }) { mut v =>
+                v.on_click(.Spend(.Auto))
+                v.describe_label("Switch automatically near a limit")
+                v.row("tick", ui.Box { w: fixed(13.0), h: fixed(13.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 3.5, border_w: 1.0, border: .Some(if on { p.text } else { p.faint }), bg: if on { .Some(p.text) } else { .None } }) }) { mut v => if on { lucide(m, mut v, "i", "check", 11.0, 9.0, "k") } }
+                fill_line(mut v, "t", "Switch automatically near a limit", p.text, 11.5, ui.FACE_REGULAR)
+            }
+            hint(mut v, "At 90% of the 5 hours or 95% of the week, the login with the most left takes over", 0)
+        }
+    }
+}
+
+priv fn used_color(p: Palette, used: f64) -> ui.Color { if used >= 85.0 { p.danger } else if used >= 60.0 { p.warning } else { p.success } }
+
+priv fn draw_login(m: Model, p: Palette, mut v: ui.View<Msg>, a: Accounts, i: u64) {
+    let s = m.spend
+    let l = a.saved[i]
+    let now: i64 = m.clock
+    let key: str = "${a.tool}|${l.profile}"
+    let refused: bool = l.needs_login || !l.why.is_empty()
+    let live: bool = l.active && a.quota is .Some(_)
+    let quota: Option<Quota> = if live { match a.quota { .Some(q) => .Some(q.aged(0, now)), .None => .None } } else { match l.quota { .Some(q) => .Some(q.aged(l.as_of, now)), .None => .None } }
+    let five: Vec<(str, ui.Color)> = []
+    let week: Vec<(str, ui.Color)> = []
+    if refused { five.push((if l.needs_login { "Signed out: sign in to this account again" } else { "Can't be used now: the provider refuses this login" }, p.warning)) }
+    else if quota is .Some(q) {
+        if q.five >= 0.0 { five.push(("5h ${percent_of(q.five)}% used", used_color(p, q.five))); if q.five_at > now { five.push(("resets ${clock_at(q.five_at, now, s.off)}", p.faint)) } }
+        if q.week >= 0.0 { week.push(("week ${percent_of(q.week)}% used", used_color(p, q.week))); if q.week_at > now { week.push(("resets ${clock_at(q.week_at, now, s.off)}", p.faint)) } }
+        let more: Vec<(str, ui.Color)> = []
+        if q.free > 0 { more.push((if q.free == 1 { "1 free reset" } else { "${q.free} free resets" }, p.success)) }
+        if !live && l.as_of > 0 { more.push((ago_at(l.as_of, now), p.faint)) }
+        for x in more { if week.is_empty() { five.push(x.clone()) } else { week.push(x.clone()) } }
+    }
+    else { five.push((if l.active { "No limits reported" } else { "Limits show once it has been in use" }, p.faint)) }
+    let open: bool = s.unfolded.contains(key)
+    let may: bool = !l.active && s.going.is_empty()
+    v.row("l$i", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.xy(10.0, 6.0), style: v.style(ui.Style { hover_bg: if may { .Some(peek_strong(p)) } else { .None } }) }) { mut v =>
+        if may { v.on_click(.Spend(.Login { tool: a.tool.clone(), profile: l.profile.clone() })); v.describe_label("Switch to ${l.profile}") }
+        v.row("i", ui.Box { w: fixed(13.0), h: fixed(19.0), align: .Center }) { mut v =>
+            if s.going == key { ui.kit.spinner(mut v, "s", 13.0, p.muted) } else { lucide(m, mut v, "i", if l.active { "user-round-check" } else { "user-round" }, 13.0, 13.0, if l.active { "g" } else { "f" }) }
+        }
+        v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+            v.row("n", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                say_line(mut v, "p", l.profile, p.text, 12.0, if l.active { ui.FACE_BOLD } else { ui.FACE_MEDIUM })
+                if l.active { v.row("use", ui.Box { w: .Hug, h: fixed(16.0), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.over_srgb(peek_soft(p), p.success, 0.14)) }) }) { mut v => v.text("t", "in use", ink(mut v, p.success, 10.0, ui.FACE_REGULAR)) } }
+                fill_line(mut v, "a", l.account, p.muted, 11.5, ui.FACE_REGULAR)
+            }
+            login_line(mut v, p, "five", five)
+            login_line(mut v, p, "week", week)
+            if open {
+                v.col("more", ui.Box { gap: 1.0, pad: ui.Insets { top: 3.0 } }) { mut v =>
+                    login_fact(mut v, p, "a", "Account", l.account)
+                    if !l.why.is_empty() { login_fact(mut v, p, "p", "Provider", l.why) }
+                    login_fact(mut v, p, "r", "Read", if live { "just now" } else if l.as_of > 0 { ago_at(l.as_of, now) } else { "not yet" })
+                }
+            }
+        }
+        v.row("m", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.hover) }) }) { mut v =>
+            v.on_click(.Spend(.LoginMore(key)))
+            v.describe_label(if open { "Hide details" } else { "Details" })
+            lucide(m, mut v, "i", if open { "chevron-down" } else { "chevron-right" }, 12.0, 12.0, "i")
+        }
+        hint(mut v, if open { "Hide details" } else { "Details" }, 0)
+    }
+    if may { hint(mut v, if refused { "Switch to this account (the provider refuses it now)" } else { "Switch to this account" }, 0) }
+}
+
+priv fn login_line(mut v: ui.View<Msg>, p: Palette, key: str, parts: Vec<(str, ui.Color)>) {
+    if parts.is_empty() { return }
+    v.row(key, ui.Box { h: fixed(18.0), align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in 0..parts.len() { v.row_ix(i, ui.Box { w: .Hug, align: .Center }) { mut v => if i > 0 { v.row("d", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text("t", "·", ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) } }; v.text_box("t", parts[i].0, fixed(v.measure_text(parts[i].0, ui.Font.sized(11.0, ui.FACE_REGULAR)) + 1.0), .Hug, ink(mut v, parts[i].1, 11.0, ui.FACE_REGULAR)) } }
+    }
+}
+
+priv fn login_fact(mut v: ui.View<Msg>, p: Palette, key: str, name: str, value: str) {
+    v.row(key, ui.Box { gap: 8.0, align: .Start }) { mut v =>
+        v.row("k", ui.Box { w: fixed(64.0), h: fixed(18.0), align: .Center }) { mut v => v.text("t", name, ink(mut v, p.faint, 11.0, ui.FACE_REGULAR)) }
+        v.text_box("v", value, .Fill, .Hug, prose(mut v, p.muted, 11.0, ui.FACE_REGULAR, 18.0))
+    }
+}
+
+/// Every agent with the limit that binds it, the one shown marked.
+priv fn draw_logins(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let s = m.spend
+    let now: i64 = m.clock
+    let grow: f32 = s.grown(m.now_ns)
+    back_head(m, p, mut v, "Accounts", true)
+    v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+        for x in m.plans() {
+            let (key, name, list) = x
+            let codex: bool = key == "codex"
+            let on: bool = (s.provider == 1) == codex
+            let (from, age): (Vec<Limit>, i64) = (list.clone(), 0)
+            let known: bool = false
+            if !codex {
+                for a in s.accounts {
+                    if a.tool != "claude" { continue }
+                    known = true
+                    if a.quota is .Some(q) { from = q.aged(0, now).limits() }
+                    else { for l in a.saved { if l.active { if l.quota is .Some(q) { from = q.aged(l.as_of, now).limits(); age = l.as_of } } } }
+                }
+            }
+            let left: f64 = -1.0
+            let sub: str = if codex { "No limits reported" } else if known { "Limits can't be read right now" } else { "Plan limits aren't shown" }
+            if binding(from, now) is .Some(b) {
+                left = from[b].left(now)
+                sub = "${from[b].label}${if from[b].resets > now { ", until ${clock_at(from[b].resets, now, s.off)}" } else { "" }}${if age > 0 { " · ${ago_at(age, now)}" } else { "" }}"
+            } else if !from.is_empty() { left = 100.0; sub = "Limits have reset" }
+            v.row(key, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.all(8.0), style: v.style(ui.Style { radius: 8.0, bg: if on { .Some(peek_soft(p)) } else { .None }, hover_bg: .Some(peek_strong(p)) }) }) { mut v =>
+                v.on_click(.Spend(.Provider(if codex { 1 } else { 0 })))
+                v.describe_label(name)
+                agent_icon(m, mut v, "i", kind_named(key), 22.0)
+                v.col("t", ui.Box {}) { mut v =>
+                    v.row("n", ui.Box { gap: 6.0, align: .Center }) { mut v => say_line(mut v, "t", name, p.text, 13.0, ui.FACE_REGULAR); if on { v.rect("d", ui.Box { w: fixed(6.0), h: fixed(6.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.success) }) }) } }
+                    fill_line(mut v, "s", sub, p.muted, 11.5, ui.FACE_REGULAR)
+                }
+                if left >= 0.0 {
+                    v.col("p", ui.Box { w: fixed(68.0), gap: 4.0, align: .End }) { mut v =>
+                        say_line(mut v, "n", "${percent_of(left)}%", if left > 45.0 { p.text } else { left_color(p, left) }, 13.0, ui.FACE_BOLD)
+                        meter(mut v, p, "b", 68.0, 3.0, left / 100.0 * grow.to_f64(), left_color(p, left), -1.0)
+                    }
+                }
+            }
+        }
+    }
+}

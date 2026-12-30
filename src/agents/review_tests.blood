@@ -1,0 +1,84 @@
+namespace parcel
+
+test "a verdict is read however it is dressed, and never from the instruction" {
+    assert verdict("Fine.\nVERDICT: OK").0 == .Ok && verdict("**VERDICT**: OK — looks right").0 == .Ok && verdict("- verdict: issues 0").0 == .Ok
+    let v = verdict("⏺ VERDICT: ISSUES: 2")
+    assert v.0 == .Issues && v.1 == "2"
+    assert verdict("VERDICT: ISSUE 1.").1 == "1" && verdict("VERDICT: ISSUES").0 == .Issues
+    assert verdict("VERDICT: OK when nothing needs to change, or").0 == .None && verdict("VERDICT: ISSUES 2).").0 == .None && verdict("no verdict").0 == .None && verdict("").0 == .None
+    assert verdict("VERDICT: ISSUES 2\nlater\nVERDICT: OK").0 == .Ok
+    assert verdict(review_prompt("Codex", "", "", "")).0 == .None
+}
+
+test "the review prompt says what was done and how to look" {
+    let s: str = review_prompt("Claude Code", "Add CSV import", "Added src/csv.rs; 3 tests pass.", "main\n\x1d M src/main.rs\nA  src/csv.rs\n?? new.txt\n\x1dabc\n")
+    assert s.starts_with("Second opinion: Claude Code just worked in this repository (branch main).")
+    assert s.contains("Don't edit any files") && s.contains("What it was asked:\nAdd CSV import") && s.contains("M src/main.rs\nA src/csv.rs\nU new.txt")
+    let none: str = review_prompt("Codex", "", "", "")
+    assert none.contains("git log -3 --stat") && !none.contains("What it was asked")
+    assert stamp_in("main\n\x1d\x1dabc\n") == "abc" && stamp_in("").is_empty()
+}
+
+test "a review goes back without its verdict, long ones cut at a line" {
+    let s: str = handback_prompt("Codex", "src/a.rs:3 is wrong\nVERDICT: ISSUES 1")
+    assert s.starts_with("A second opinion from Codex on your last change:\n\nsrc/a.rs:3 is wrong\n\nCheck each point") && !s.contains("VERDICT")
+    assert recheck_prompt("Claude Code", "Fixed.\nVERDICT: OK").starts_with("Claude Code went through your review and answered:\n\nFixed.\n\nCheck what")
+    assert cut_at("one line\ntwo lines\nthree", 20) == "one line\ntwo lines\n[…]" && cut_at("şşşşşş", 5) == "şş\n[…]" && cut_at(" short ", 20) == "short"
+    assert gist("## Short\n- **src/a.rs:3** drops the last row\nVERDICT: ISSUES 1") == "src/a.rs:3 drops the last row" && gist("ok").is_empty()
+    assert problems("1") == "a problem" && problems("3") == "3 problems" && problems("") == "problems"
+}
+
+test "the last turn is what was asked last and all that was said since" {
+    let l: Vec<str> = [
+        r#"{"type":"user","uuid":"1","message":{"role":"user","content":"First"}}"#
+        r#"{"type":"assistant","uuid":"2","message":{"id":"a","content":[{"type":"text","text":"Old"}]}}"#
+        r#"{"type":"user","uuid":"3","message":{"role":"user","content":"Second"}}"#
+        r#"{"type":"assistant","uuid":"4","message":{"id":"b","content":[{"type":"text","text":"One"}]}}"#
+        r#"{"type":"assistant","uuid":"5","message":{"id":"c","content":[{"type":"text","text":"Two"}]}}"#
+    ]
+    let text: str = ""
+    for x in l { text.push("$x\n") }
+    let (asked, said) = last_turn(text, false)
+    assert asked == "Second" && said == "One\n\nTwo"
+}
+
+test "a second opinion stays with the agent it reviewed over a restart" {
+    let tab: fn(str) -> OwnTab = { a => OwnTab { project: "/p", cwd: "", title: "", agent: a.clone(), session: "", origin: "", front: false } }
+    let tabs: Vec<OwnTab> = [tab("shell"), tab("claude"), tab("codex")]
+    keep_reviews([Review { source: 7, reviewer: 9, agent: .Codex, stage: .Fixing }, Review { source: 7, reviewer: 40, agent: .Codex }], [5, 7, 9], mut tabs)
+    assert tabs[2].review_of == 2 && !tabs[2].review_sent && tabs[1].review_of == 0
+    let back = kept_reviews(tabs, 11)
+    assert back.len() == 1 && back[0].source == 12 && back[0].reviewer == 13 && back[0].agent == .Codex && back[0].stage == .Ready && !back[0].auto
+    tabs[2].review_of = 9
+    assert kept_reviews(tabs, 11).is_empty()
+}
+
+test "every agent here can be asked, the last one first and a new session of the same one last" {
+    let here: Vec<Agent> = [.Claude, .Codex, .OpenCode, .Kimi]
+    assert reviewers(here, "", .Claude) == [Agent.Codex, Agent.OpenCode, Agent.Kimi, Agent.Claude]
+    assert reviewers(here, "kimi", .Codex) == [Agent.Kimi, Agent.Claude, Agent.OpenCode, Agent.Codex]
+    assert reviewers([.Kimi], "kimi", .Kimi) == [Agent.Kimi] && reviewers([], "", .Claude).is_empty()
+}
+
+test "a screen is read from the last message put in" {
+    let asked: str = review_prompt("Codex", "", "", "")
+    let screen: str = "> $asked\n1. a\nVERDICT: ISSUES 3\n> ${recheck_prompt("Codex", "Fixed.")}\nlooking"
+    let rest: str = after_prompt(screen, reviewer_heads())
+    assert verdict(rest).0 == .None
+    assert verdict(after_prompt("$screen\nAll good.\nVERDICT: OK\n", reviewer_heads())).0 == .Ok
+    // Broken over lines by the program that shows it, the example still isn't a verdict.
+    assert verdict(after_prompt("> ${std.text.replace(asked, "example VERDICT", "example\nVERDICT")}", reviewer_heads())).0 == .None
+}
+
+test "a turn of an agent that doesn't tell is drawing for a while and then nothing" {
+    let s: u64 = 1_000_000_000
+    let t = Tab { id: 1, path: "/p", title: "", agent: .Kimi, pane: ui.terminal.PaneState.new(2, 10, .Dark), last_out_ns: 10 * s }
+    assert !t.hums(false, 10 * s)
+    t.last_out_ns = 13 * s
+    assert !t.hums(false, 14 * s) && t.turns == 0
+    assert !t.hums(true, 18 * s)
+    assert t.hums(false, 18 * s) && t.turns == 1 && !t.hums(false, 19 * s)
+    // An echo of what was typed is no turn.
+    t.last_out_ns = 30 * s
+    assert !t.hums(false, 30 * s) && !t.hums(false, 40 * s) && t.turns == 1
+}

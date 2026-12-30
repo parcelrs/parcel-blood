@@ -1,0 +1,101 @@
+/// The work behind keeping the Mac awake: asks whether it may, holds the switch while there is work, and lets go.
+namespace parcel
+
+/// `mark` is empty in a check without stand-ins: nothing is asked or switched then.
+pub struct AwakeWork { ask: Quiet, hold: Quiet, mark: str = "", tools: str = "", looked: bool = false, worked_ns: u64 = 0, next_ns: u64 = 0, want: str = "" }
+
+priv fn do_awake(mut m: Model, mut side: Side, act: AwakeDo) {
+    m.dirty = true
+    if m.awake.busy || side.awake.mark.is_empty() { return }
+    match act {
+        .Toggle => {
+            if m.prefs.on("keep_awake") { m.prefs.put("keep_awake", "false"); return }
+            if m.awake.ready { m.prefs.put("keep_awake", "true"); return }
+            side.awake.want = "allow"
+        }
+        .Forget => { m.prefs.put("keep_awake", "false"); side.awake.want = "forget" }
+    }
+    m.awake.busy = true
+}
+
+/// Something runs that the Mac should stay awake for, and an agent asks something the phone can answer.
+priv fn awake_needed(m: Model) -> (bool, bool) {
+    let (work, asks): (bool, bool) = (!m.started.is_empty(), false)
+    for t in m.tabs {
+        if t.exited || t.asleep || t.agent == .Viewer { continue }
+        if t.busy(m.now_ns) { work = true }
+        if t.agent.smart() && t.asks_now() { asks = true }
+    }
+    (work, asks && m.phone.paired)
+}
+
+priv fn look_at_awake(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env } {
+    if side.awake.mark.is_empty() { return }
+    if !side.awake.ask.run.is_empty() {
+        if drain(mut side.awake.ask.run, mut side.awake.ask.out, mut rx) {
+            end_session(mut side.awake.ask.run, 0, false)
+            let said: str = awake_said(std.text.from_utf8_lossy(side.awake.ask.out.view_of()))
+            let what: str = side.awake.ask.what.clone()
+            side.awake.looked = true
+            m.awake.busy = false
+            if said == "ready" || said == "locked" { m.awake.ready = said == "ready" }
+            if what == "allow" {
+                if m.awake.ready { m.prefs.put("keep_awake", "true") }
+                else if said != "cancelled" { say(mut m, "The Mac didn't take the permission, so keep awake stays off", true, now) }
+            }
+            if what == "forget" && m.awake.ready && said != "cancelled" { say(mut m, "Could not remove it: it is still allowed", true, now) }
+            m.dirty = true
+        }
+    } else {
+        let what: str = if !side.awake.looked { "look" } else { std.mem.replace(mut side.awake.want, "") }
+        if !what.is_empty() {
+            let user: str = std.sys.Env.var("USER") ?? ""
+            let args: Vec<str> = [what.clone(), side.awake.mark.clone(), side.awake.tools.clone(), if what == "forget" { for_dialog("/bin/rm -f $AWAKE_RULE") } else { for_dialog(rule_script(user)) }]
+            let fits: bool = what != "allow" || plain_user(user)
+            // What is held is let go of first: without the rule it couldn't be.
+            if what == "forget" { let_sleep(mut m, mut side, now) }
+            if !fits { m.awake.busy = false; say(mut m, "This account's name can't be used for it", true, now) }
+            else if !side.awake.ask.start(sh, AWAKE_SCRIPT, args, "/", what, now) { m.awake.busy = false; side.awake.looked = true }
+            return
+        }
+    }
+    let on: bool = m.prefs.on("keep_awake")
+    if !side.awake.hold.run.is_empty() {
+        let ended: bool = drain(mut side.awake.hold.run, mut side.awake.hold.out, mut rx)
+        let said: str = awake_said(std.text.from_utf8_lossy(side.awake.hold.out.view_of()))
+        if said == "held" && !m.awake.holding { m.awake.holding = true; m.dirty = true }
+        if ended {
+            end_session(mut side.awake.hold.run, 0, false)
+            if m.awake.holding && said == "low" { say(mut m, "Low battery: the Mac can sleep again now", false, now) }
+            m.awake.holding = false
+            m.dirty = true
+            side.awake.next_ns = now + 60_000_000_000
+            // The rule was taken away by hand: asked again before anything is said.
+            if said == "refused" { side.awake.looked = false; side.awake.next_ns = now + 5_000_000_000 }
+            return
+        }
+    }
+    if on && side.awake.looked && !m.awake.ready && !m.awake.busy && side.awake.want.is_empty() && side.awake.ask.run.is_empty() {
+        m.prefs.put("keep_awake", "false")
+        say(mut m, "Keep awake is off: Parcel can't change the sleep setting. Turn it on in Settings to allow it", false, now)
+        return
+    }
+    if !on && side.awake.hold.run.is_empty() { side.awake.worked_ns = 0; return }
+    let (work, asks) = awake_needed(m)
+    if work { side.awake.worked_ns = now }
+    let stay: bool = stay_awake(on, asks, if side.awake.worked_ns == 0 { .None } else { .Some(now - side.awake.worked_ns) })
+    if stay && side.awake.hold.run.is_empty() && m.awake.ready && now >= side.awake.next_ns {
+        let args: Vec<str> = ["hold", side.awake.mark.clone(), side.awake.tools.clone()]
+        if !side.awake.hold.start(sh, AWAKE_SCRIPT, args, "/", "hold", now) { side.awake.next_ns = now + 60_000_000_000 }
+    }
+    if !stay { let_sleep(mut m, mut side, now) }
+}
+
+/// Lets go: the command's terminal goes, and it switches sleep on again as its last act. Not held again before it did.
+priv fn let_sleep(mut m: Model, mut side: Side, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if side.awake.hold.run.is_empty() { return }
+    end_session(mut side.awake.hold.run, 0, false)
+    side.awake.next_ns = now + 3_000_000_000
+    m.awake.holding = false
+    m.dirty = true
+}

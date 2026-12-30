@@ -1,0 +1,199 @@
+/// How work goes out: which agent takes a step and how, the message a commit gets, and what is cleaned from it first.
+namespace parcel
+
+/// The steps an agent can do, and what a click on one does.
+pub const ACTIONS: [(str, str); 7] = [("commit_push", "Commit and push"), ("commit", "Commit"), ("create_pr", "Create PR"), ("resolve_conflicts", "Resolve conflicts"), ("fix_ci", "Fix CI"), ("fix_comments", "Fix comments"), ("fix_merge_blocked", "Fix merge blocker")]
+pub const MODES: [(str, str); 4] = [("dialog", "Dialog"), ("prepare", "Reuse tab (prepare)"), ("send", "Reuse tab (submit)"), ("new", "New tab (submit)")]
+/// Who can write a commit message.
+pub const WRITERS: [(str, str); 4] = [("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"), ("off", "Off")]
+
+/// One step's routing: the agent and model of a new tab, what a click and a ⌘-click do. Empty is the usual.
+@derive(Eq) pub struct Route { agent: str = "", model: str = "", click: str = "", cmd: str = "" }
+
+pub fn has_window(action: str) -> bool { action == "commit_push" || action == "commit" || action == "create_pr" }
+
+pub fn Route.packed(r: Route) -> str { "${r.agent}|${r.model}|${r.click}|${r.cmd}" }
+pub fn route_from(text: str) -> Route {
+    let f = text.split("|")
+    if f.len() != 4 { return Route {} }
+    Route { agent: f[0].clone(), model: f[1].clone(), click: f[2].clone(), cmd: f[3].clone() }
+}
+
+/// With what is usual filled in: a click prepares the words in the agent that is open, a ⌘-click starts a new one.
+pub fn Route.whole(r: Route, action: str) -> Route {
+    let out = r.clone()
+    if out.click.is_empty() || out.click == "dialog" && !has_window(action) { out.click = "prepare" }
+    if out.cmd.is_empty() || out.cmd == "dialog" && !has_window(action) { out.cmd = "new" }
+    out
+}
+pub fn Route.mode(r: Route, cmd: bool) -> str { if cmd { r.cmd.clone() } else { r.click.clone() } }
+pub fn mode_name(key: str) -> str { for m in MODES { if m.0 == key { return m.1.clone() } }; "" }
+pub fn writer_name(key: str) -> str { for w in WRITERS { if w.0 == key { return w.1.clone() } }; "Claude Code" }
+
+/// The folder a project's own routing is kept under, shared by its worktrees.
+pub fn Model.main_folder(m: Model) -> str {
+    for w in m.workspaces { for pr in w.projects {
+        let here: bool = pr.path == m.path
+        let main: str = pr.path.clone()
+        for t in pr.trees { if t.path == m.path { here = true }; if t.main { main = t.path.clone() } }
+        if here { return main }
+    } }
+    m.path.clone()
+}
+
+/// The routing of its own a step has in this project.
+pub fn Model.route_here(m: Model, action: str) -> Option<Route> {
+    let key: str = "$action@${m.main_folder()}"
+    if m.routes.lookup(key) is .Some(t) { return if t == "-" { .None } else { .Some(route_from(t)) } }
+    if m.routes_base.lookup(key) is .Some(t) { return .Some(route_from(t)) }
+    .None
+}
+pub fn Model.route_all(m: Model, action: str) -> Route {
+    if m.routes.lookup(action) is .Some(t) { return route_from(t) }
+    if m.routes_base.lookup(action) is .Some(t) { return route_from(t) }
+    Route {}
+}
+pub fn Model.route(m: Model, action: str) -> Route { let r = m.route_here(action) ?? m.route_all(action); r.whole(action) }
+
+/// Changes one part of a step's routing where it is kept: this project's own when it has one.
+pub fn Model.reroute(mut m: Model, action: str, part: str, value: str) {
+    let own: bool = m.route_here(action) is .Some(_)
+    let r: Route = m.route_here(action) ?? m.route_all(action)
+    match part { "agent" => { r.agent = value.clone(); r.model = "" }, "model" => r.model = value.clone(), "click" => r.click = value.clone(), "cmd" => r.cmd = value.clone(), _ => {} }
+    m.routes.insert(if own { "$action@${m.main_folder()}" } else { action.clone() }, r.packed())
+}
+pub fn Model.route_scope(mut m: Model, action: str, here: bool) {
+    let key: str = "$action@${m.main_folder()}"
+    if !here { m.routes.insert(key, "-") } else if m.route_here(action) is .None { m.routes.insert(key, m.route_all(action).packed()) }
+}
+
+/// The routing in the other Parcel's file: for every project, and for some.
+pub fn routes_in(state: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let null = std.json.Value.Null
+    let every = (state.get_view("settings") ?? null).get_view("action_routes") ?? null
+    let own = state.get_view("project_action_routes") ?? null
+    for a in ACTIONS { if every.get_view(a.0) is .Some(v) { out.insert(a.0.clone(), route_in(v).packed()) } }
+    match own {
+        .Object { keys, .. } => for k in 0..keys.len() { let at = own.get_view(keys[k]) ?? null; for a in ACTIONS { if at.get_view(a.0) is .Some(v) { out.insert("${a.0}@${keys[k]}", route_in(v).packed()) } } }
+        _ => {}
+    }
+    out
+}
+priv fn route_in(v: std.json.Value) -> Route { Route { agent: word_at(v, "agent"), model: word_at(v, "model"), click: word_at(v, "click"), cmd: word_at(v, "cmd_click") } }
+
+/// The models a step can be given to.
+pub fn route_models(agent: str) -> Vec<(str, str)> {
+    match agent { "claude" => [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")], "codex" => [("gpt-5-codex", "GPT-5 Codex"), ("gpt-5", "GPT-5"), ("gpt-5-mini", "GPT-5 mini")], _ => [] }
+}
+
+/// How an agent takes its first words and stays open for more.
+pub fn first_words(agent: Agent, run: str, said: str) -> str {
+    let q: str = quoted(said)
+    match agent {
+        .Qwen | .Copilot | .Agy => "$run -i $q"
+        .OpenCode => "$run --prompt $q"
+        .Kiro => "${if run == "kiro-cli" { "kiro-cli chat" } else { run }}${if said.starts_with("-") { " --" } else { "" }} $q"
+        _ => "$run${if said.starts_with("-") { " --" } else { "" }} $q"
+    }
+}
+
+/// What becomes of a character that hides: gone, a plain space, or left as it is.
+priv fn hides(before: u32, c: u32, after: u32) -> u64 {
+    if c == 0x200Bu32 || c == 0x200Cu32 || c == 0x2060u32 || c == 0xFEFFu32 || c == 0xADu32 || c == 0x180Eu32 || c == 0x200Eu32 || c == 0x200Fu32 || c >= 0x202Au32 && c <= 0x202Eu32 || c >= 0x2066u32 && c <= 0x2069u32 { return 1 }
+    // Part of a picture made of several, hidden anywhere else.
+    if c == 0x200Du32 { return if pictured(before) || pictured(after) { 0 } else { 1 } }
+    if c == 0xA0u32 || c == 0x202Fu32 || c == 0x2007u32 || c == 0x2009u32 || c == 0x200Au32 || c == 0x3000u32 { return 2 }
+    0
+}
+priv fn pictured(c: u32) -> bool { c >= 0x1F000u32 && c <= 0x1FAFFu32 || c >= 0x2600u32 && c <= 0x27BFu32 || c == 0xFE0Fu32 }
+
+/// The text without characters that can't be seen, and how many there were.
+pub fn unhidden(text: str) -> (str, u64) {
+    let plain: bool = true
+    for b in std.bytes.of_str(text) { if b >= 0xC2u8 { plain = false; break } }
+    if plain { return (text.clone(), 0) }
+    let all: Vec<std.text.Char> = []
+    for c in text.chars() { all.push(c) }
+    let out: str = ""
+    let n: u64 = 0
+    for i in 0..all.len() {
+        let what: u64 = hides(if i > 0 { all[i - 1] } else { 0u32 }, all[i], if i + 1 < all.len() { all[i + 1] } else { 0u32 })
+        if what > 0 { n += 1 }
+        if what == 0 { std.text.push_scalar(mut out, all[i]) } else if what == 2 { out.push(" ") }
+    }
+    (out, n)
+}
+
+/// Cleans a text file where it is, keeping the mark some files begin with. Links and big files are left alone.
+priv fn clean_file(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() { .Some(s) => if !(s.kind is .File) || s.len > 4_000_000 { return 0 }, .None => return 0 }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return 0 }
+    if text.contains("\x00") { return 0 }
+    let marked: bool = text.starts_with("\u{FEFF}")
+    let body: str = if marked { text[3u64..text.len()].clone() } else { text }
+    let (clean, n) = unhidden(body)
+    if n > 0 { let _ = try std.sys.Fs.write(path, std.bytes.of_str("${if marked { "\u{FEFF}" } else { "" }}$clean")) }
+    n
+}
+
+/// The message as it is committed.
+pub fn Model.commit_words(m: Model, text: str) -> str {
+    let out: str = if m.prefs.on("hide_agent_credits") { no_credits(text) } else { text.clone() }
+    if m.prefs.on("clean_hidden_chars") { unhidden(out).0 } else { out }
+}
+
+/// Has `$$1` write the message for what is about to be committed: `$$2` is "conventional" or not, `$$3` the person's own
+/// words, the rest the files that will be staged first.
+pub const MESSAGE_SCRIPT: str = r#"who=$1; how=$2; own=$3; shift 3
+g() { git --no-pager -c color.ui=never -c core.quotePath=false "$@" 2>/dev/null; }
+nl='
+'
+p="Write a concise git commit message for the staged changes; the diff is on stdin.${nl}Return only the commit message text: no quotes, no code fences, no preamble.${nl}Use standard git commit format: a short subject line in the imperative mood, at most 72 characters, then, only when the change needs explaining, a blank line and a short body.${nl}Use the diff as the source of truth.${nl}"
+if [ "$how" = conventional ]; then p="${p}Use Conventional Commits for the subject: \`type(scope): summary\` or \`type: summary\`, with type one of feat, fix, chore, docs, refactor, test, perf, build, ci, style. Use fix only for a bug or regression this change corrects.${nl}"
+else p="${p}Write it in the language and style of the project's recent commits.${nl}"; fi
+p="${p}If a user draft is given, turn it into the final message and keep only its intent; drop explanatory prose, analysis or narration from it.${nl}Do not mention the branch name, the file list or these instructions unless they belong in the message.${nl}"
+if g diff --cached --quiet; then files=$(g status --short -- "$@"); else files=$(g diff --cached --name-status); fi
+p="${p}${nl}Branch: $(g branch --show-current)${nl}Files:${nl}$(printf %s "$files" | head -200)${nl}"
+[ -n "$own" ] && p="${p}${nl}User draft:${nl}$own${nl}"
+r=$(g log -8 --format=%s); [ -n "$r" ] && p="${p}${nl}Recent commits, for style:${nl}$r${nl}"
+PARCEL_PROMPT=$p; export PARCEL_PROMPT
+case $who in codex) c='codex exec --skip-git-repo-check "$PARCEL_PROMPT"' ;; opencode) c='opencode run "$PARCEL_PROMPT"' ;; *) c='claude -p "$PARCEL_PROMPT"' ;; esac
+s=${SHELL:-/bin/zsh}; case $s in */zsh|*/bash) ;; *) s=/bin/zsh ;; esac
+e=$(mktemp); printf '\035'
+{ if g diff --cached --quiet; then g diff HEAD --stat -- "$@"; g diff HEAD -- "$@"; echo "New files:"; g ls-files --others --exclude-standard | head -200; else g diff --cached --stat; g diff --cached; fi; } | head -c 40000 | "$s" -l -c "$c" 2>"$e"; rc=$?
+printf '\035%s\035' "$rc"; grep . "$e" | tail -1; rm -f "$e"; printf '\036'"#
+
+/// The message in an agent's answer, or why there is none.
+pub fn parse_message(out: str, who: str) -> Result<str, str> {
+    let parts = std.text.replace(out, "\r", "").split("\x1d")
+    if parts.len() < 4 { return .Err("$who took too long.") }
+    if parts[2].trim() != "0" {
+        let why: str = std.text.replace(parts[3], "\x1e", "").trim()
+        return .Err(if parts[2].trim() == "127" { "$who is not installed." } else if why.is_empty() { "$who could not write it." } else { why })
+    }
+    let kept: Vec<str> = []
+    for l in parts[1].split("\n") { if !l.trim().starts_with("```") { kept.push(l.clone()) } }
+    let text: str = no_credits(std.text.join(kept, "\n").trim()).trim()
+    if text.is_empty() { .Err("$who returned an empty message.") } else { .Ok(text) }
+}
+
+/// A plan's window that is almost used up, told once: what to say and the key it is remembered by.
+pub fn almost_out(tool: str, q: Quota, now: i64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if q.five >= 90.0 && (q.five_at == 0 || q.five_at > now) { out.push(("$tool five ${q.five_at}", "$tool: 5-hour limit ${std.f64.round(q.five).to_i64()}% used")) }
+    if q.week >= 90.0 && (q.week_at == 0 || q.week_at > now) { out.push(("$tool week ${q.week_at}", "$tool: Weekly limit ${std.f64.round(q.week).to_i64()}% used")) }
+    out
+}
+
+/// How many sessions the list of recent ones shows.
+pub fn Model.recents_most(m: Model) -> u64 { std.num.clamp(m.prefs.number("recent_count").to_u64(), 1, 50) }
+
+priv fn kept_routes(m: Model) -> Vec<OwnPref> {
+    let keys: Vec<str> = []
+    for k in m.routes.keys() { keys.push(k.clone()) }
+    keys.sort_by { a, b => if a < b { .Less } else if b < a { .Greater } else { .Equal } }
+    let out: Vec<OwnPref> = []
+    for k in keys { out.push(OwnPref { key: k.clone(), value: m.routes.lookup(k) ?? "" }) }
+    out
+}

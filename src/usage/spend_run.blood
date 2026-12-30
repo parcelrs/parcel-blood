@@ -1,0 +1,296 @@
+/// The work behind the spending panel: the sums the other Parcel counted, Codex's own limits, and the saved accounts, which
+/// `aisw` knows. A login is only changed when it was clicked, or when the settings say so near a limit.
+namespace parcel
+
+/// How often the accounts are asked for, and the ones not in use, which cost their provider a request each.
+/// How often the login in use is asked about, the others with it, and how long an agent stays where it was moved by itself.
+priv const LOGINS_NS: u64 = 120_000_000_000
+priv const LOGINS_ALL_NS: u64 = 590_000_000_000
+priv const LOGINS_STAY_NS: u64 = 600_000_000_000
+priv const LOGINS_SOON_NS: u64 = 120_000_000_000
+
+/// Finds `aisw` (or the stand-in a check names) and runs it; first it says how far this computer is from UTC.
+priv const LOGINS_SCRIPT: str = r#"date +%z; printf '\035'
+bin=$1; shift
+if [ -z "$bin" ]; then for b in "$HOME/.local/bin/aisw" /opt/homebrew/bin/aisw /usr/local/bin/aisw; do [ -x "$b" ] && { bin=$b; break; }; done; fi
+if [ -x "$bin" ]; then
+  # What went wrong is told by a switch only; one that hangs is ended.
+  if [ "$1" = status ]; then "$bin" "$@" </dev/null 2>/dev/null & t=90; else "$bin" "$@" </dev/null 2>&1 >/dev/null & t=45; fi
+  p=$!; ( sleep $t; kill $p ) </dev/null >/dev/null 2>&1 & w=$!
+  wait $p; c=$?; kill $w 2>/dev/null; printf '\035%s' $c; else printf '\035127'; fi; printf '\036'"#
+
+/// `next_ns` is when the accounts are asked for again, `saved_ns` when the ones not in use were read last, `want` 1 to ask now and
+/// 2 with those too. `later` are the Codex tabs that start again once they are done, `moved_ns` when a login was changed by itself.
+/// `turn` is the switch that runs beside the asking, `old` that what is being read is from before a switch, `files` the saved
+/// logins and Codex's own as they were on disk.
+pub struct Logins { q: Quiet, turn: Quiet, old: bool = false, files: i64 = 0, next_ns: u64 = 0, saved_ns: u64 = 0, want: u64 = 0, later: Vec<u64> = [], moved_ns: Map<str, u64> = Map.new(), state_stamp: i64 = 0, history_stamp: i64 = 0 }
+
+/// "+0300" in seconds.
+pub fn zone_of(s: str) -> i64 {
+    let t: str = s.trim()
+    if t.len() != 5 { return 0 }
+    let n: i64 = (std.num.parse_u64(t[1u64..3u64]) ?? 0).to_i64() * 3600 + (std.num.parse_u64(t[3u64..5u64]) ?? 0).to_i64() * 60
+    if t.starts_with("-") { 0 - n } else { n }
+}
+
+/// What the panel's buttons do.
+priv fn do_spend(mut m: Model, mut side: Side, what: SpendMsg, now: u64) {
+    let grow: bool = true
+    let was: bool = m.spend.open
+    match what {
+        .Pill => { m.spend.open = !(m.spend.open && m.spend.tab == 0); m.spend.tab = 0; m.spend.page = 0 }
+        .Ring => { m.spend.open = !(m.spend.open && m.spend.tab == 1); m.spend.tab = 1; m.spend.page = 0 }
+        .Shut => { m.spend.open = false; grow = false }
+        .Tab(t) => { grow = m.spend.tab != t; m.spend.tab = t }
+        .Page(k) => m.spend.page = k
+        .Range(r) => { m.spend.range = r; grow = false }
+        .Chart(c) => m.spend.chart = c == 1
+        .Provider(k) => { m.spend.provider = k; m.spend.page = 0; m.spend.tab = 1 }
+        .Details => { m.spend.details = !m.spend.details; grow = false }
+        .Read => { m.spend.reading = true; side.usage_ns = 0; side.costs_stamp = 0; side.limits_stamp = 0; side.logins.want = 2 }
+        .Auto => { m.prefs.put("auto_switch_accounts", if m.prefs.on("auto_switch_accounts") { "false" } else { "true" }); grow = false }
+        .Login { tool, profile } => { grow = false; ask_login(mut m, tool, profile) }
+        .LoginMore(key) => { grow = false; if m.spend.unfolded.contains(key) { m.spend.unfolded.retain { k => k != key } } else { m.spend.unfolded.push(key.clone()) } }
+        .Go { path, tab } => { m.spend.open = false; grow = false; m.queue.push(.Go { path: path.clone(), tab }) }
+    }
+    if grow { m.spend.since_ns = now }
+    if m.spend.open && !was { side.usage_ns = 0 }
+    // The limits of the logins not in use, when they are about to be looked at.
+    if m.spend.open && (m.spend.tab == 1 || m.spend.page == 3) && now.saturating_sub(side.logins.saved_ns) > LOGINS_SOON_NS { side.logins.want = 2 }
+    m.dirty = true
+}
+
+/// Changes to a login a person chose; while another change is under way it follows that one.
+priv fn ask_login(mut m: Model, tool: str, profile: str) -> bool {
+    if !login_name(tool) || !login_name(profile) { return false }
+    let key: str = "$tool|$profile"
+    m.spend.chosen.insert(tool.clone(), profile.clone())
+    if m.spend.going.is_empty() { m.spend.going = key }
+    else { m.spend.after = if m.spend.going == key { "" } else { key } }
+    true
+}
+
+/// Puts a login first in what is known, until `aisw` is asked again.
+pub fn Spend.switched(mut s: Spend, tool: str, profile: str) {
+    if !s.accounts.any({ a => a.tool == tool && a.saved.any({ l => l.profile == profile }) }) { return }
+    for a in mut s.accounts {
+        if a.tool != tool { continue }
+        for l in mut a.saved { l.active = l.profile == profile; if l.active { a.account = l.account.clone() } }
+        a.quota = .None
+    }
+}
+
+/// The spend the other Parcel counted, how the limits moved and Codex's own word on them; looked at twice a minute and read when changed.
+priv fn look_at_usage(mut m: Model, mut side: Side, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if side.usage_ns > 0 && now.saturating_sub(side.usage_ns) < 30_000_000_000 { return }
+    side.usage_ns = now
+    m.clock = std.sys.Clock.wall().ns / 1_000_000_000
+    // Signing in to an account again, in a terminal, is seen by its file.
+    let files: i64 = login_files(m.home)
+    if side.logins.files != 0 && files != side.logins.files && side.logins.q.run.is_empty() && m.spend.going.is_empty() { side.logins.files = files; side.logins.want = 2 }
+    let dir: str = "${m.home}/Library/Application Support/Parcel"
+    let there: i64 = stamp_of("$dir/usage-cache.json")
+    if there != 0 && there != side.costs_stamp {
+        side.costs_stamp = there
+        m.costs_at = there / 1_000_000_000
+        m.spend.spent = parse_spent((try std.sys.Fs.read_text("$dir/usage-cache.json")).ok() ?? "")
+        m.dirty = true
+    }
+    let moved: i64 = stamp_of("$dir/limit-history.json")
+    if moved != 0 && moved != side.logins.history_stamp {
+        side.logins.history_stamp = moved
+        m.spend.history = parse_history((try std.sys.Fs.read_text("$dir/limit-history.json")).ok() ?? "")
+        m.dirty = true
+    }
+    // What was last known of each account; only read while it can show.
+    if m.spend.open || side.logins.state_stamp == 0 {
+        let kept: i64 = stamp_of("$dir/state.json")
+        if kept != 0 && kept != side.logins.state_stamp {
+            side.logins.state_stamp = kept
+            for e in parse_remembered((try std.sys.Fs.read_text("$dir/state.json")).ok() ?? "") {
+                let newer: bool = match m.spend.remembered.lookup(e.0) { .Some(old) => e.2 > old.1, .None => true }
+                if newer { m.spend.remembered.insert(e.0.clone(), (e.1, e.2)) }
+            }
+        }
+    }
+    let newest: str = ""
+    let stamp: i64 = 0
+    for f in codex_files(m.home) { let at: i64 = stamp_of(f); if at > stamp { stamp = at; newest = f.clone() } }
+    if !newest.is_empty() && stamp != side.limits_stamp {
+        side.limits_stamp = stamp
+        let (text, _) = read_from(newest, 0, 400_000)
+        let found = codex_limits(text)
+        if !found.is_empty() { m.limits = move found; m.dirty = true }
+    }
+    if m.spend.open { m.dirty = true }
+}
+
+priv fn login_files(home: str) -> i64 needs { std.sys.Fs } { stamp_of("$home/.aisw/profiles.json") ^ stamp_of("$home/.codex/auth.json") }
+
+/// Takes in what `aisw` said: what is known of a login stays with it until something newer is.
+pub fn Spend.take(mut s: Spend, list: Vec<Accounts>, saved: bool, now: i64) {
+    let known: Vec<Accounts> = []
+    for a in list {
+        let b: Accounts = a.clone()
+        let mine: str = a.account.clone()
+        for l in a.saved { if l.active { mine = l.account.clone() } }
+        if a.quota is .Some(q) { s.keep("${a.tool}|$mine", q, now) }
+        for l in mut b.saved {
+            let key: str = "${a.tool}|${l.account}"
+            if !l.active { if l.quota is .Some(q) { s.keep(key, q, now) } }
+            // Only a round that read the saved logins says which of them are refused; one whose limits came through works.
+            let silent: bool = if l.active { a.quota is .None } else { !saved || l.quota is .None }
+            if silent && !l.needs_login && l.why.is_empty() {
+                for old in s.accounts { if old.tool == a.tool { for o in old.saved { if o.profile == l.profile { l.needs_login = o.needs_login; l.why = o.why.clone() } } } }
+            }
+            if s.remembered.lookup(key) is .Some(r) { l.quota = .Some(r.0); l.as_of = r.1 }
+        }
+        known.push(move b)
+    }
+    s.accounts = move known
+}
+
+priv fn Spend.keep(mut s: Spend, key: str, q: Quota, now: i64) {
+    let n: Quota = q
+    if n.week_at == 0 { if s.remembered.lookup(key) is .Some(old) { if old.0.week_at > now { n.week_at = old.0.week_at } } }
+    s.remembered.insert(key.clone(), (n, now))
+}
+
+/// The phone that asked for a change hears how each one went.
+priv fn tell_login(m: Model, mut side: Side) {
+    if !side.phone.login { return }
+    if m.toast is .Some(t) { side.phone.news.push(t.text.clone()) }
+    if m.spend.going.is_empty() { side.phone.login = false }
+}
+
+/// A change of login has ended: says how it went, starts again what needs it and goes on with the next one asked for.
+priv fn login_changed(mut m: Model, mut side: Side, mut ss: Vec<Session>, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let parts = std.text.replace(std.text.replace(std.text.from_utf8_lossy(side.logins.turn.out.view_of()), "\r", ""), "\x1e", "").split("\x1d")
+    let code: str = if parts.len() > 2 { parts[2].trim() } else { "1" }
+    let went = m.spend.going.split("|")
+    let (tool, profile): (str, str) = (went[0].clone(), went[1].clone())
+    m.dirty = true
+    m.spend.going = std.mem.replace(mut m.spend.after, "")
+    side.logins.old = !side.logins.q.run.is_empty()
+    side.logins.want = std.num.max(side.logins.want, 1u64)
+    let name: str = kind_named(tool).label()
+    if code != "0" {
+        m.spend.chosen.remove(tool)
+        // Its last line says why.
+        let why: str = ""
+        for l in (if parts.len() > 1 { parts[1].clone() } else { "" }).split("\n") { if !l.trim().is_empty() { why = l.trim() } }
+        if code == "127" { why = "aisw isn't installed" } else if why.is_empty() { why = "aisw didn't answer in time" }
+        why = std.text.replace(why, "aisw: ", "")
+        say(mut m, "Couldn't switch $name to $profile: $why", true, now)
+        tell_login(m, mut side)
+        return
+    }
+    m.spend.switched(tool, profile)
+    let (done, later): (u64, u64) = (0, 0)
+    // Codex reads its login only as it starts: its tabs start again in their conversations.
+    if tool == "codex" {
+        for i in 0..m.tabs.len() {
+            let t = m.tabs[i]
+            if t.agent != .Codex || t.asleep || t.exited || t.session.is_empty() { continue }
+            if t.busy(now) { side.logins.later.push(t.id); later += 1 } else { done += 1 }
+        }
+        let ids: Vec<u64> = []
+        for t in m.tabs { if t.agent == .Codex && !t.asleep && !t.exited && !t.session.is_empty() && !t.busy(now) { ids.push(t.id) } }
+        for id in ids { lay_down(mut m, mut ss, id) }
+    }
+    let text: str = "$name: switched to $profile"
+    if done > 0 { text = "$text · $done tab${if done == 1 { "" } else { "s" }} restarted in ${if done == 1 { "its conversation" } else { "their conversations" }}" }
+    if later > 0 { text = "$text · $later at work restart${if later == 1 { "s" } else { "" }} when done" }
+    say(mut m, text, false, now)
+    tell_login(m, mut side)
+}
+
+/// Asks `aisw` for the accounts when it is time, changes to the one that was clicked, and takes in the answers.
+priv fn look_at_logins(mut m: Model, mut side: Side, mut ss: Vec<Session>, sh: ui.Window, mut rx: std.bytes.Bytes, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    if !side.logins.later.is_empty() {
+        let wait: Vec<u64> = []
+        let ready: Vec<u64> = []
+        for id in side.logins.later { if m.index_of(id) is .Some(i) { if m.tabs[i].busy(now) { wait.push(id) } else { ready.push(id) } } }
+        side.logins.later = move wait
+        for id in ready { lay_down(mut m, mut ss, id) }
+    }
+    let bin: str = std.sys.Env.var("PARCEL_AISW") ?? ""
+    // A check never touches the real accounts.
+    let real: bool = std.sys.Env.var("PARCEL_BLOOD_SECS") is .None || !bin.is_empty()
+    // A change doesn't wait for a reading, which can take long; that one is then from before it.
+    if side.logins.turn.run.is_empty() {
+        if !m.spend.going.is_empty() {
+            let parts = m.spend.going.split("|")
+            side.logins.old = !side.logins.q.run.is_empty()
+            if !real || !side.logins.turn.start(sh, LOGINS_SCRIPT, [bin.clone(), parts[0].clone(), parts[1].clone()], m.home, "switch", now) { m.spend.going = ""; m.spend.after = "" }
+        }
+    } else if drain(mut side.logins.turn.run, mut side.logins.turn.out, mut rx) {
+        end_session(mut side.logins.turn.run, 0, false)
+        login_changed(mut m, mut side, mut ss, now)
+    }
+    if side.logins.q.run.is_empty() {
+        if !m.spend.going.is_empty() { return }
+        if side.logins.next_ns == 0 { side.logins.next_ns = now + 3_000_000_000 }
+        if side.logins.want == 0 && now < side.logins.next_ns { return }
+        let saved: bool = side.logins.want == 2 || side.logins.saved_ns == 0 || now.saturating_sub(side.logins.saved_ns) > LOGINS_ALL_NS
+        side.logins.want = 0
+        side.logins.next_ns = now + LOGINS_NS
+        if saved { side.logins.saved_ns = now }
+        side.logins.old = false
+        side.logins.files = login_files(m.home)
+        let args: Vec<str> = [if real { bin.clone() } else { "/nonexistent" }, "status", "--json"]
+        if saved { args.push("--saved") }
+        if !side.logins.q.start(sh, LOGINS_SCRIPT, args, m.home, if saved { "saved" } else { "status" }, now) { m.spend.reading = false }
+        return
+    }
+    if !drain(mut side.logins.q.run, mut side.logins.q.out, mut rx) { return }
+    end_session(mut side.logins.q.run, 0, false)
+    let what: str = std.mem.replace(mut side.logins.q.what, "")
+    let parts = std.text.replace(std.text.replace(std.text.from_utf8_lossy(side.logins.q.out.view_of()), "\r", ""), "\x1e", "").split("\x1d")
+    m.dirty = true
+    if parts.len() > 0 { m.spend.off = zone_of(parts[0]) }
+    let code: str = if parts.len() > 2 { parts[2].trim() } else { "1" }
+    // Read before or during a change: it would show the login from before again.
+    if side.logins.old || !m.spend.going.is_empty() { side.logins.old = false; side.logins.want = std.num.max(side.logins.want, if what == "saved" { 2u64 } else { 1u64 }); return }
+    // Reading the saved logins may write them itself: that is no news.
+    if what == "saved" { side.logins.saved_ns = now; side.logins.files = login_files(m.home) }
+    m.spend.reading = false
+    if code != "0" { return }
+    let list = parse_accounts(if parts.len() > 1 { parts[1].clone() } else { "" })
+    if list.is_empty() { return }
+    m.spend.take(list, what == "saved", m.clock)
+    // Told of once for each window, and only of the login in use.
+    for a in m.spend.accounts { if a.quota is .Some(q) { for w in almost_out(a.tool, q, m.clock) { if !m.warned.contains(w.0) { m.warned.push(w.0.clone()); tell_of(m, mut side, "notify_limits", 3, w.1, "Work may pause until the limit resets.", now) } } } }
+    if m.spend.accounts.len() > 0 {
+        // This computer's own look at the limits is part of how they moved.
+        for a in m.spend.accounts { if a.tool == "codex" { if a.quota is .Some(q) { for l in q.limits() {
+            let line: Vec<(i64, f64)> = m.spend.history.lookup("codex|${l.label}") ?? []
+            if line.is_empty() || m.clock - line[line.len() - 1].0 >= 240 { line.push((m.clock, l.used)); m.spend.history.insert("codex|${l.label}", move line) }
+        } } } }
+    }
+    if !m.prefs.on("auto_switch_accounts") { return }
+    for a in m.spend.accounts {
+        if a.saved.len() < 2 || !near_limit(a, m.clock) { continue }
+        // Chosen by hand: it stays until it is used up.
+        if m.spend.chosen.lookup(a.tool) is .Some(mine) { if !used_up(a, m.clock) && a.saved.any({ l => l.active && l.profile == mine }) { continue } }
+        if side.logins.moved_ns.lookup(a.tool) is .Some(at) { if now.saturating_sub(at) < LOGINS_STAY_NS { continue } }
+        // One that has reset, or was signed in to again, must be seen as it is now.
+        if what != "saved" { side.logins.want = 2; return }
+        let .Some(n) = next_login(a, m.clock) else { continue }
+        if !login_name(a.tool) || !login_name(n.0) { continue }
+        side.logins.moved_ns.insert(a.tool.clone(), now)
+        m.spend.chosen.remove(a.tool)
+        m.spend.going = "${a.tool}|${n.0}"
+        say(mut m, "${kind_named(a.tool).label()} is near its limit: switching to ${n.0} (${percent_of(n.1)}% left)", false, now)
+        return
+    }
+}
+
+/// Ends what runs in a tab but keeps its conversation; it goes on when the tab is looked at.
+priv fn lay_down(mut m: Model, mut ss: Vec<Session>, id: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let .Some(i) = m.index_of(id) else { return }
+    if session_of(ss, id) is .Some(k) { end_session(mut ss, k, true) }
+    m.tabs[i].asleep = true
+    m.tabs[i].live = 0
+    m.dirty = true
+}

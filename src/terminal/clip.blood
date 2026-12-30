@@ -1,0 +1,94 @@
+/// The clipboard for the terminals and the conversation. What is copied out of an agent's screen is put back into the
+/// words it was made of, and files and pictures paste as paths. Trials keep to a file, so the real one stays as it is.
+namespace parcel
+
+const BARS: [str; 5] = ["▎", "▏", "▍", "▌", "┃"]
+
+/// Bytes of the bar with its indent and the space after it, 0 when the line starts with none.
+fn gutter(line: str) -> u64 {
+    let t: str = std.text.trim_start(line)
+    for b in BARS { if t.starts_with(b) { let n: u64 = line.len() - t.len() + b.len(); return if t[b.len()..t.len()].starts_with(" ") { n + 1 } else { n } } }
+    0
+}
+
+/// A line that begins something of its own is never the rest of the one above it.
+fn starts_block(s: str) -> bool {
+    if s.starts_with(" ") || s.starts_with("```") { return true }
+    let w: Vec<str> = s.split_whitespace()
+    if w.is_empty() { return false }
+    let marks: Vec<str> = ["-", "*", "•", "–", ">", "#", "##", "###"]
+    if marks.contains(w[0]) { return true }
+    let f: str = w[0].clone()
+    (f.ends_with(".") || f.ends_with(")")) && (try std.num.parse_u64(f[0u64..(f.len() - 1)])).ok() is .Some(_)
+}
+
+fn letters_in(s: str) -> u64 { let n: u64 = 0; for _c in std.text.chars(s) { n += 1 }; n }
+
+/// A quoted block an agent drew loses its bar, and its lines come together again where the terminal's width had cut them.
+pub fn tidy_copied(text: str, cols: u64) -> str {
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(l.trim_end()) }
+    let bars: Vec<u64> = []
+    for l in lines { bars.push(gutter(l)) }
+    if cols == 0 || !bars.any({ b => b > 0 }) { return text.clone() }
+    // The bar is on every line but the first, when the selection began inside it.
+    for i in 1..lines.len() { if bars[i] == 0 && !lines[i].is_empty() { return text.clone() } }
+    let body: Vec<str> = []
+    for i in 0..lines.len() { body.push(lines[i][bars[i]..lines[i].len()].trim_end()) }
+    let out: str = body[0].clone()
+    for i in 1..body.len() {
+        let words: Vec<str> = body[i].split_whitespace()
+        let first: u64 = if words.is_empty() { 0 } else { letters_in(words[0]) }
+        let above: u64 = letters_in(lines[i - 1])
+        let carry: bool = (i > 1 || bars[0] > 0) && !body[i].is_empty() && !body[i - 1].is_empty() && above + 1 + first > cols && above >= cols / 2 && !starts_block(body[i])
+        out.push(if carry { " " } else { "\n" })
+        out.push(body[i])
+    }
+    out
+}
+
+/// What the keys of a Mac's text fields do in a shell's line and in an agent's: ⌘⌫ ⌘← ⌘→ ⌥← ⌥→ ⇧⏎ ⌥⏎. `plain` is false
+/// once the program asked for the exact keys (kitty's protocol); then only the ⌘ ones are ours.
+pub fn line_key(code: i32, mods: u32, plain: bool) -> str {
+    if mods == 1u32 {
+        return if code == ui.engine.HOST_KEY_BACKSPACE { "\x15" } else if code == ui.engine.HOST_KEY_LEFT { "\x01" } else if code == ui.engine.HOST_KEY_RIGHT { "\x05" } else { "" }
+    }
+    if !plain { return "" }
+    if mods == 4u32 && code == ui.engine.HOST_KEY_LEFT { return "\x1bb" }
+    if mods == 4u32 && code == ui.engine.HOST_KEY_RIGHT { return "\x1bf" }
+    if (mods == 2u32 || mods == 4u32) && code == ui.engine.HOST_KEY_ENTER { return "\x1b\r" }
+    ""
+}
+
+/// `trial` is a file that stands for the clipboard while something is tried out, empty otherwise.
+pub fn put_clip(sh: ui.Window, trial: str, text: str) needs { ui.WindowHost, std.sys.Fs } {
+    if trial.is_empty() { let _ = sh.clipboard_write(text) } else { let _ = try std.sys.Fs.write(trial, std.bytes.of_str(text)) }
+}
+
+/// What the clipboard holds as words: files by their path, text as it is, a picture as a file of its own.
+pub fn read_clip(home: str, sh: ui.Window, trial: str) -> str needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+    let files: Vec<str> = []
+    if trial.is_empty() { files = (try ui.desktop.clipboard_read_files()).ok() ?? [] }
+    else {
+        let text: str = (try std.sys.Fs.read_text(trial)).ok() ?? ""
+        if !text.starts_with("files:") { return text }
+        files = text[6u64..text.len()].trim().split("\n")
+    }
+    if !files.is_empty() {
+        let out: str = ""
+        for f in files { out.push("${typed_path(f)} ") }
+        return out
+    }
+    if sh.clipboard_read() is .Some(text) { if !text.is_empty() { return text } }
+    let .Some(png) = (try ui.desktop.clipboard_read_png()).ok() ?? .None else { return "" }
+    // No space in it: some agents take a path with a sign before its spaces for two.
+    let dir: str = "$home/Library/Caches/parcel-pictures"
+    let path: str = "$dir/picture-${std.sys.Clock.wall().ns / 1_000_000}.png"
+    let kept: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write(path, png)? }
+    if kept is .Ok(_) { "${typed_path(path)} " } else { "" }
+}
+
+/// Opens an address with the Mac's own app for it; trials only note it.
+pub fn open_out(what: str, trial: str) needs { std.sys.Fs, std.sys.Process } {
+    if trial.is_empty() { let _ = try std.sys.run_argvs([["/usr/bin/open", what.clone()]], 1) } else { let _ = try std.sys.Fs.write("$trial.opened", std.bytes.of_str(what)) }
+}

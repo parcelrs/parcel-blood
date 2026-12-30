@@ -1,0 +1,37 @@
+namespace parcel
+
+test "a drop swells, falls to the card and is gone" {
+    let d = Drip {}
+    assert !d.step(1_000_000_000, true, false)
+    let begins: u64 = d.due(true)
+    assert !d.step(begins - 1, true, false) && d.step(begins, true, false) && d.since_ns == begins
+    let (now, frames, last): (u64, u64, f32) = (begins, 0, 0.0)
+    while d.since_ns > 0 && frames < 1000 {
+        now = std.num.max(d.due(true), now + 1_000_000)
+        assert d.step(now, true, false)
+        frames += 1
+        let f = fall_at(25.0, now.saturating_sub(begins).to_f32() / 1.0e9)
+        if f.low > 0.0 { assert f.low >= last; last = f.low }
+    }
+    assert last > 35.0 && frames > 20 && frames < 140 && d.turn == 1 && d.next_ns > now
+}
+
+test "nothing drips behind other windows or with motion reduced" {
+    let d = Drip { next_ns: 5 }
+    assert !d.step(10, false, false) && d.since_ns == 0 && d.due(false) == std.u64.MAX
+    d = Drip { next_ns: 5 }
+    assert !d.step(10, true, true) && d.since_ns == 0 && d.next_ns > 1_000_000_000
+    // One on its way ends when the window goes behind.
+    d = Drip { next_ns: 5 }
+    assert d.step(10, true, false) && d.step(20, false, false) && d.since_ns == 0
+}
+
+test "in a window each drop is handed over once and the next one waits for it" {
+    let d = Drip {}
+    assert d.let_go(1_000_000_000, true, false) is .None
+    let first: u64 = d.due(true)
+    assert d.let_go(first - 1, true, false) is .None && d.let_go(first, true, false) == .Some(4) && d.let_go(first + 1, true, false) is .None
+    assert d.due(true) > first + 3_500_000_000 && d.since_ns == 0
+    // Behind other windows nothing is due.
+    assert d.let_go(d.due(true), false, false) is .None && d.due(false) == std.u64.MAX && d.let_go(d.next_ns, true, true) is .None
+}

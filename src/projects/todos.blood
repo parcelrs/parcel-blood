@@ -1,0 +1,145 @@
+/// A project's to-dos and notes, in its `.parcel/notes.md` after the Rust Parcel, so agents working there read them
+/// too. Read leniently; a change touches only the lines it is about.
+namespace parcel
+
+pub struct Todo { done: bool, text: str, line: u64 }
+/// `day` is "2026-12-30" when the note starts with one; its lines in the file are `from` up to `to`.
+pub struct Jot { day: str, text: str, from: u64, to: u64 }
+pub struct Todos { items: Vec<Todo> = [], notes: Vec<Jot> = [] }
+
+pub fn Todos.open(t: Todos) -> u64 { let n: u64 = 0; for x in t.items { if !x.done { n += 1 } }; n }
+
+pub const NOTES_TEMPLATE: str = "# Notes\n\n## To do\n\n## Notes\n"
+pub fn notes_file(project: str) -> str { "$project/.parcel/notes.md" }
+
+/// 1 the to-dos, 2 the notes, 0 anything else.
+priv fn part_of(heading: str) -> u64 {
+    let h: str = heading.lower()
+    if h.contains("to do") || h.contains("todo") || h.contains("to-do") || h.contains("task") { 1 } else if h.contains("note") || h.contains("idea") { 2 } else { 0 }
+}
+
+priv fn tail_of(text: str, n: u64) -> str { text[n..text.len()].clone() }
+
+priv fn bullet(line: str) -> Option<str> {
+    let t: str = line.trim()
+    if t.starts_with("- ") || t.starts_with("* ") { .Some(tail_of(t, 2).trim()) } else { .None }
+}
+
+priv fn todo_in(line: str) -> Option<(bool, str)> {
+    let .Some(b) = bullet(line) else { return .None }
+    if b.starts_with("[ ]") { return .Some((false, tail_of(b, 3).trim())) }
+    if b.starts_with("[x]") || b.starts_with("[X]") { return .Some((true, tail_of(b, 3).trim())) }
+    .None
+}
+
+/// Whether the text starts with a day.
+priv fn has_day(text: str) -> bool {
+    if text.len() < 10 { return false }
+    let b = std.bytes.of_str(text)
+    for i in 0..10u64 { let c: u8 = b.byte(i); if i == 4 || i == 7 { if c != 45u8 { return false } } else if c < 48u8 || c > 57u8 { return false } }
+    true
+}
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.split("\n") { out.push(l.clone()) }
+    if out.len() > 0 && out[out.len() - 1].is_empty() { let _ = out.try_remove(out.len() - 1) }
+    out
+}
+priv fn whole(lines: Vec<str>) -> str { let s: str = ""; for l in lines { s.push(l); s.push("\n") }; s }
+
+/// To-dos are `- [ ]` items anywhere; notes are the other bullets under "## Notes", with the indented lines after one.
+pub fn parse_todos(text: str) -> Todos {
+    let out = Todos {}
+    let part: u64 = 0
+    let lines = lines_of(std.text.replace(text, "\r", ""))
+    let i: u64 = 0
+    while i < lines.len() {
+        let l: str = lines[i].clone()
+        i += 1
+        if l.starts_with("## ") || l.starts_with("# ") { part = part_of(l); continue }
+        if todo_in(l) is .Some(t) { if !t.1.is_empty() { out.items.push(Todo { done: t.0, text: t.1.clone(), line: i - 1 }) }; continue }
+        if part != 2 { continue }
+        let .Some(b) = bullet(l) else { continue }
+        let from: u64 = i - 1
+        while i < lines.len() && (lines[i].starts_with("  ") || lines[i].starts_with("\t")) && bullet(lines[i]) is .None { b = "$b\n${lines[i].trim()}"; i += 1 }
+        let day: str = ""
+        if has_day(b) {
+            day = b[0u64..10u64].clone()
+            b = tail_of(b, 10).trim()
+            for sep in ["·", "—", "-", ":"] { if b.starts_with(sep) { b = tail_of(b, sep.len()).trim(); break } }
+        }
+        if !b.is_empty() || !day.is_empty() { out.notes.push(Jot { day, text: b, from, to: i }) }
+    }
+    out
+}
+
+/// The line after the last item of a part; the part is made when it isn't there.
+priv fn part_end(mut lines: Vec<str>, want: u64) -> u64 {
+    let end: u64 = 0
+    let part: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].starts_with("## ") {
+            if end > 0 { break }
+            part = part_of(lines[i])
+            if part == want { end = i + 1 }
+        } else if part == want && !lines[i].trim().is_empty() { end = i + 1 }
+    }
+    if end > 0 { return end }
+    if lines.len() > 0 && !lines[lines.len() - 1].trim().is_empty() { lines.push("") }
+    lines.push(if want == 1 { "## To do" } else { "## Notes" })
+    lines.len()
+}
+
+pub fn add_todo(text: str, item: str) -> str {
+    let lines = lines_of(text)
+    let at: u64 = part_end(mut lines, 1)
+    let _ = try lines.insert(at, "- [ ] ${item.trim()}")
+    whole(lines)
+}
+
+pub fn add_jot(text: str, item: str, day: str) -> str {
+    let lines = lines_of(text)
+    let at: u64 = part_end(mut lines, 2)
+    let _ = try lines.insert(at, "- $day ${item.trim()}")
+    whole(lines)
+}
+
+/// The `i`th to-do ticked, or unticked.
+pub fn tick_todo(text: str, i: u64) -> str {
+    let t = parse_todos(text)
+    if i >= t.items.len() { return text.clone() }
+    let lines = lines_of(text)
+    let at: u64 = t.items[i].line
+    let l: str = lines[at].clone()
+    let k: u64 = l.split("[")[0].len()
+    lines[at] = "${l[0u64..k]}${if t.items[i].done { "[ ]" } else { "[x]" }}${tail_of(l, k + 3)}"
+    whole(lines)
+}
+
+/// The file without the lines `from` up to `to`.
+priv fn without(text: str, from: u64, to: u64) -> str {
+    let lines = lines_of(text)
+    let out: Vec<str> = []
+    for i in 0..lines.len() { if i < from || i >= to { out.push(lines[i].clone()) } }
+    whole(out)
+}
+pub fn drop_todo(text: str, i: u64) -> str { let t = parse_todos(text); if i < t.items.len() { without(text, t.items[i].line, t.items[i].line + 1) } else { text.clone() } }
+pub fn drop_jot(text: str, i: u64) -> str { let t = parse_todos(text); if i < t.notes.len() { without(text, t.notes[i].from, t.notes[i].to) } else { text.clone() } }
+pub fn clear_done(text: str) -> str {
+    let done: Vec<u64> = []
+    for t in parse_todos(text).items { if t.done { done.push(t.line) } }
+    let lines = lines_of(text)
+    let out: Vec<str> = []
+    for i in 0..lines.len() { if !done.contains(i) { out.push(lines[i].clone()) } }
+    whole(out)
+}
+
+/// "2026-12-30" as "Dec 30".
+pub fn short_day(day: str) -> str {
+    let f = day.split("-")
+    if f.len() != 3 { return day.clone() }
+    let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let k: u64 = std.num.parse_u64(f[1]) ?? 0
+    if k == 0 || k > 12 { day.clone() } else { "${names[k - 1]} ${std.num.parse_u64(f[2]) ?? 0}" }
+}
