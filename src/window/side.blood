@@ -154,10 +154,13 @@ priv fn run_tasks(mut m: Model, mut side: Side, sh: ui.Window, mut rx: std.bytes
             "into" => "if [ -n \"$$PARCEL_BLOOD_PICK\" ]; then echo \"$$PARCEL_BLOOD_PICK\"; else osascript -e 'set out to \"\"' -e 'repeat with f in (choose folder with prompt \"Add folders to the workspace\" with multiple selections allowed)' -e 'set out to out & POSIX path of f & linefeed' -e 'end repeat' -e 'out' 2>/dev/null; fi; printf '\\036'"
             _ => "osascript -e 'POSIX path of (choose folder with prompt \"Add a project folder\")' 2>/dev/null; printf '\\036'"
         }
+        // A remembered project whose folder went away: it has nothing in it, and no command can start there.
+        if (kind == "apps" || kind == "files") && !is_there(path) { script = "printf '\\036'" }
         let args: Vec<str> = ["-c", script, "sh"]
         let on_files: bool = kind == "commit" || kind == "graph" || kind == "graphstats" || kind == "graphpick" || kind == "bring" || kind == "openers" || kind == "clients" || kind == "servers" || kind == "dash" || kind == "diff" || kind == "web" || kind == "copy" || kind == "trash" || kind == "codex" || kind == "review"
         if on_files { for a in path.split("\x1f") { args.push(a.clone()) }; path = m.home.clone() }
         if kind == "into" || kind == "models" || kind == "attach" { path = m.home.clone() }
+        if !is_there(path) { path = m.home.clone() }
         // Wide, so no line is ever folded.
         let size: vt.GridSize = ui.terminal.CellMetrics.default_mono().grid_for(1600.0, 600.0)
         let env: Vec<(str, str)> = []
