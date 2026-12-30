@@ -17,6 +17,11 @@ ICON="ParcelBlood.icns"
 [ -f "$ICON" ] && cp "$ICON" "$NEW/Contents/Resources/Parcel.icns"
 # File icons and logos (MIT, see symbols/LICENSE).
 cp -R symbols "$NEW/Contents/Resources/symbols"
+# The licences of what is inside go with the app: ours, the icons', and Blood's with what it is made of.
+LIC="$NEW/Contents/Resources/licenses"; mkdir -p "$LIC"
+cp LICENSE LICENSE-LUCIDE LICENSE-LOBEHUB "$LIC/"
+FROM="$(dirname "$BLOOD")"
+cp "$FROM/LICENSE" "$LIC/LICENSE-BLOOD"; cp "$FROM/THIRD-PARTY-NOTICES.md" "$LIC/BLOOD-THIRD-PARTY-NOTICES.md"; cp "$FROM/UNICODE-LICENSE.txt" "$LIC/"
 cat > "$NEW/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -29,7 +34,7 @@ cat > "$NEW/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <!-- A relay on the own network may have no certificate; what goes through it is encrypted by itself. -->
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>

@@ -1,7 +1,7 @@
 /// The start page: what to open, how every project stands, and the setup.
 namespace parcel
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.0-beta.1"
 /// How long a page takes to rise in.
 pub const START_NS: u64 = 400_000_000
 

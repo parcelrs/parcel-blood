@@ -47,6 +47,13 @@ The two use different interface libraries, so not all of the difference is the l
 
 And now and then a drop runs down from the window's top edge. macOS animates it, so it doesn't make the app redraw; Reduce Motion stops it.
 
+## Install the beta
+
+1. Download `Parcel-Blood-aarch64-apple-darwin.zip` from [Releases](https://github.com/parcelrs/parcel-blood/releases), unzip it and move **Parcel Blood.app** to your Applications folder.
+2. Apple hasn't notarized it, so macOS stops the first launch. Open **System Settings › Privacy & Security**, scroll down to the message about Parcel Blood and press **Open Anyway**.
+
+It needs a Mac with Apple silicon and macOS 15 or later. It installs beside Parcel and only reads its settings.
+
 ## Build it
 
 You need a Mac with Apple silicon, the Xcode Command Line Tools and Blood 0.0.28.
@@ -117,8 +124,8 @@ No telemetry and no account. It talks to your servers, to GitHub through your ow
 
 - [Blood](https://github.com/anomalyco/blood) and its packages
 - [Lucide](https://lucide.dev) icons ([ISC](LICENSE-LUCIDE))
-- [Symbol Icons](https://github.com/miguelsolorio/vscode-symbols) by Miguel Solorio ([MIT](symbols/LICENSE))
-- Agent logos from [LobeHub icons](https://github.com/lobehub/lobe-icons) (MIT); the logos are trademarks of their owners and only name the tool
+- [Symbol Icons](https://github.com/miguelsolorio/vscode-symbols) by Miguel Solorio ([MIT](symbols/LICENSE)), and logos from [Simple Icons](https://simpleicons.org) (CC0)
+- Agent logos from [LobeHub icons](https://github.com/lobehub/lobe-icons) ([MIT](LICENSE-LOBEHUB)); the logos are trademarks of their owners and only name the tool
 - [Anton](film/art/Anton-OFL.txt), the lettering of the banner (OFL)
 
 ## License
