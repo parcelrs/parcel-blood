@@ -8,6 +8,8 @@ This is [Parcel](https://github.com/parcelrs/parcel), first written in Rust, wri
 
 <p align="center"><img src="assets/demo.png" alt="A project in Parcel Blood with an agent's conversation, its files and two changes to commit"></p>
 
+<p align="center"><a href="https://youtu.be/x8RRyhP_i0Q"><img src="assets/film.png" width="640" alt="Watch the film on YouTube, 21 seconds"></a></p>
+
 ## Same app, new blood
 
 Both apps on the same Mac, with the same data:
